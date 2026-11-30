@@ -23,6 +23,7 @@
 #include "smartdns/dns_conf.h"
 #include "smartdns/tlog.h"
 
+#include <endian.h>
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nfnetlink.h>
@@ -51,6 +52,9 @@ enum { PAYLOAD_MAX = 2048 };
 
 /* result of the element lookup; UNKNOWN when the kernel did not answer in time */
 enum { NFTSET_IP_NOT_EXIST = 0, NFTSET_IP_EXIST, NFTSET_IP_UNKNOWN };
+
+/* remaining lifetime of an existing element: milliseconds, or one of these */
+enum { NFTSET_EXPIRATION_UNKNOWN = -1, NFTSET_EXPIRATION_NONE = -2 };
 
 enum { NFTSET_SOCKET_POOL_SIZE = 2 };
 
@@ -702,9 +706,54 @@ static int _nftset_process_setflags(uint32_t flags, const unsigned char addr[], 
 }
 
 /* Check whether the IP address already exists in the nftables collection */
-static int _nftset_test_ip_exists(int nffamily, const char *tablename, const char *setname, const unsigned char addr[],
-								  int addr_len)
+/* The remaining lifetime of the element in a NFT_MSG_NEWSETELEM reply: its expiration in milliseconds,
+ * NFTSET_EXPIRATION_NONE for an element without a timeout, NFTSET_EXPIRATION_UNKNOWN if the reply cannot be
+ * read. */
+static long long _nftset_reply_expiration(struct nlmsghdr *nlh)
 {
+	int len = (int)nlh->nlmsg_len - (int)NLMSG_LENGTH(sizeof(struct nfgenmsg));
+	struct rtattr *attr = (struct rtattr *)((uint8_t *)NLMSG_DATA(nlh) + NLMSG_ALIGN(sizeof(struct nfgenmsg)));
+
+	for (; RTA_OK(attr, len); attr = RTA_NEXT(attr, len)) {
+		if ((attr->rta_type & NLA_TYPE_MASK) != NFTA_SET_ELEM_LIST_ELEMENTS) {
+			continue;
+		}
+
+		int list_len = RTA_PAYLOAD(attr);
+		struct rtattr *elem = (struct rtattr *)RTA_DATA(attr);
+		for (; RTA_OK(elem, list_len); elem = RTA_NEXT(elem, list_len)) {
+			if ((elem->rta_type & NLA_TYPE_MASK) != NFTA_LIST_ELEM) {
+				continue;
+			}
+
+			int elem_len = RTA_PAYLOAD(elem);
+			int has_timeout = 0;
+			struct rtattr *a = (struct rtattr *)RTA_DATA(elem);
+			for (; RTA_OK(a, elem_len); a = RTA_NEXT(a, elem_len)) {
+				int type = a->rta_type & NLA_TYPE_MASK;
+				if (type == NFTA_SET_ELEM_EXPIRATION && RTA_PAYLOAD(a) >= sizeof(uint64_t)) {
+					uint64_t value = 0;
+					memcpy(&value, RTA_DATA(a), sizeof(value));
+					return (long long)be64toh(value);
+				}
+
+				if (type == NFTA_SET_ELEM_TIMEOUT) {
+					has_timeout = 1;
+				}
+			}
+
+			return has_timeout ? NFTSET_EXPIRATION_UNKNOWN : NFTSET_EXPIRATION_NONE;
+		}
+	}
+
+	return NFTSET_EXPIRATION_UNKNOWN;
+}
+
+static int _nftset_test_ip_exists(int nffamily, const char *tablename, const char *setname, const unsigned char addr[],
+								  int addr_len, long long *expiration)
+{
+	*expiration = NFTSET_EXPIRATION_UNKNOWN;
+
 	uint8_t buf[PAYLOAD_MAX];
 	uint8_t result[PAYLOAD_MAX];
 	void *next = buf;
@@ -793,6 +842,7 @@ static int _nftset_test_ip_exists(int nffamily, const char *tablename, const cha
 	/* If a successful response is received, it indicates that the IP already exists */
 	if (nlh->nlmsg_type == (NFNL_SUBSYS_NFTABLES << 8 | NFT_MSG_NEWSETELEM)) {
 		ip_exists = NFTSET_IP_EXIST;
+		*expiration = _nftset_reply_expiration(nlh);
 	}
 
 	/* Received an error message */
@@ -905,7 +955,35 @@ int nftset_add(const char *familyname, const char *tablename, const char *setnam
 		addr_end_len = 0;
 	}
 
-	int ip_exists = _nftset_test_ip_exists(nffamily, tablename, setname, addr, addr_len);
+	long long expiration = NFTSET_EXPIRATION_UNKNOWN;
+	int ip_exists = _nftset_test_ip_exists(nffamily, tablename, setname, addr, addr_len, &expiration);
+
+	/*
+	 * A refresh only ever extends an element. Answers of other record types (an A answer and an HTTPS
+	 * answer's ipv4hint), or of other names resolving to the same address, can compute shorter timeouts,
+	 * and replacing the element with one would drop the address while the longer-lived answer is still
+	 * served from the cache. An element without a timeout is left without one.
+	 */
+	if (ip_exists == NFTSET_IP_EXIST && timeout > 0 &&
+		(expiration == NFTSET_EXPIRATION_NONE ||
+		 (expiration >= 0 && (unsigned long long)expiration >= (unsigned long long)timeout * 1000))) {
+		if (dns_conf.nftset_debug_enable) {
+			char ip_str[INET6_ADDRSTRLEN];
+			if (addr_len == 4) {
+				inet_ntop(AF_INET, addr, ip_str, sizeof(ip_str));
+			} else if (addr_len == 16) {
+				inet_ntop(AF_INET6, addr, ip_str, sizeof(ip_str));
+			} else {
+				snprintf(ip_str, sizeof(ip_str), "unknown");
+			}
+			tlog(TLOG_DEBUG,
+				 "nftset keep existing ip, it lives longer: family=%d, table=%s, set=%s, ip=%s, expiration=%lldms, "
+				 "timeout=%lus",
+				 nffamily, tablename, setname, ip_str, expiration, timeout);
+		}
+		return 0;
+	}
+
 	if (ip_exists == NFTSET_IP_EXIST && timeout == 0) {
 		if (dns_conf.nftset_debug_enable) {
 			char ip_str[INET6_ADDRSTRLEN];
