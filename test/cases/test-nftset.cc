@@ -219,3 +219,52 @@ nftset /a.com/#4:inet#smartdns_test#s
 	/* 3 * 10s + 600s */
 	EXPECT_NE(elements.find("10.0.3.1 timeout 10m30s"), std::string::npos) << elements;
 }
+
+/* The addresses of an HTTPS record's ipv4hint are kept as long as those of an A record: by the TTL after
+ * rr-ttl-min/rr-ttl-max, which is how long the answer is cached, not the upstream's raw TTL. */
+TEST_F(NftSet, HttpsHintTimeoutUsesConfiguredTtl)
+{
+	ASSERT_EQ(system("ip link set lo up"), 0);
+	smartdns::MockServer server_upstream;
+	smartdns::Server server;
+
+	/* two HTTPS records, as Cloudflare-hosted names have: the second one used to put the raw TTL back */
+	server_upstream.Start("udp://0.0.0.0:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_HTTPS) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		for (int i = 0; i < 2; i++) {
+			struct dns_rr_nested svcparam_buffer;
+			dns_add_HTTPS_start(&svcparam_buffer, request->response_packet, DNS_RRS_AN, request->domain.c_str(), 5,
+								i + 1, ".");
+			unsigned char add_v4[] = {10, 0, 4, (unsigned char)(i + 1)};
+			unsigned char *addr[1] = {add_v4};
+			dns_HTTPS_add_ipv4hint(&svcparam_buffer, addr, 1);
+			dns_add_HTTPS_end(&svcparam_buffer);
+		}
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	ASSERT_TRUE(server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+speed-check-mode none
+nftset-timeout yes
+serve-expired no
+rr-ttl-min 100
+nftset /a.com/#4:inet#smartdns_test#s
+)"""));
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.com HTTPS", 60053));
+	std::string elements;
+	for (int i = 0; i < 20; i++) {
+		elements = Elements();
+		if (elements.find("10.0.4.2") != std::string::npos) {
+			break;
+		}
+		usleep(100 * 1000);
+	}
+	/* 3 * 100s, the cached answer's TTL, not 3 * 5s */
+	EXPECT_NE(elements.find("10.0.4.1 timeout 5m"), std::string::npos) << elements;
+	EXPECT_NE(elements.find("10.0.4.2 timeout 5m"), std::string::npos) << elements;
+}
