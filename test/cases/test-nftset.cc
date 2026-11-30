@@ -220,6 +220,27 @@ nftset /a.com/#4:inet#smartdns_test#s
 	EXPECT_NE(elements.find("10.0.3.1 timeout 10m30s"), std::string::npos) << elements;
 }
 
+/* A refresh never shortens an element: another answer, possibly of another record type, may have promised
+ * the address for longer, and is still being served from the cache. */
+TEST_F(NftSet, RefreshNeverShortensTimeout)
+{
+	ASSERT_EQ(Add("10.0.0.5", 30), 0);
+	ASSERT_EQ(Add("10.0.0.5", 3), 0);
+	sleep(4);
+	std::string elements = Elements();
+	EXPECT_NE(elements.find("10.0.0.5"), std::string::npos) << elements;
+}
+
+TEST_F(NftSet, PermanentElementIsKept)
+{
+	ASSERT_EQ(system("nft add element inet smartdns_test s '{ 10.0.0.6 }'"), 0);
+	ASSERT_EQ(Add("10.0.0.6", 3), 0);
+	sleep(4);
+	std::string elements = Elements();
+	EXPECT_NE(elements.find("10.0.0.6"), std::string::npos) << elements;
+	EXPECT_EQ(elements.find("10.0.0.6 timeout"), std::string::npos) << elements;
+}
+
 /* The addresses of an HTTPS record's ipv4hint are kept as long as those of an A record: by the TTL after
  * rr-ttl-min/rr-ttl-max, which is how long the answer is cached, not the upstream's raw TTL. */
 TEST_F(NftSet, HttpsHintTimeoutUsesConfiguredTtl)
