@@ -298,7 +298,13 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	https_svcb->priority = priority;
 	safe_strncpy(https_svcb->target, target, sizeof(https_svcb->target));
 	safe_strncpy(https_svcb->domain, name, sizeof(https_svcb->domain));
-	request->ip_ttl = ttl;
+	/* as for A/AAAA answers: the TTL after rr-ttl-min/rr-ttl-max, the lowest one of all records. Setting the
+	 * raw TTL here overwrote what earlier records and their hints had set, so the cache, the reply and the
+	 * ipset/nftset timeout of the hint addresses got the raw TTL of whichever record came last. */
+	int ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+	if (request->ip_ttl == 0 || ip_ttl < request->ip_ttl) {
+		request->ip_ttl = ip_ttl;
+	}
 
 	_dns_server_request_get(request);
 	for (; p; p = dns_svcparm_next(rrs, p)) {
