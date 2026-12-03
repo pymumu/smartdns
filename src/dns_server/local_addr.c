@@ -218,7 +218,7 @@ int _dns_server_local_addr_cache_destroy(void)
 	server.local_addr_cache.fd_netlink = -1;
 	pthread_rwlock_unlock(&local_addr_cache_lock);
 
-	if (fd_netlink > 0) {
+	if (fd_netlink >= 0) {
 		close(fd_netlink);
 	}
 
@@ -232,9 +232,6 @@ int _dns_server_local_addr_cache_init(void)
 	struct sockaddr_nl sa;
 
 	_dns_server_local_addr_cache_destroy();
-	pthread_rwlock_wrlock(&local_addr_cache_lock);
-	server.local_addr_cache.fd_netlink = -1;
-	pthread_rwlock_unlock(&local_addr_cache_lock);
 
 	if (dns_conf.local_ptr_enable == 0) {
 		return 0;
@@ -294,7 +291,7 @@ errout:
 	if (addr_tree != NULL) {
 		Destroy_Radix(addr_tree, NULL, NULL);
 	}
-	if (fd > 0) {
+	if (fd >= 0) {
 		close(fd);
 	}
 
