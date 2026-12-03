@@ -28,12 +28,37 @@
 #include <mutex>
 #include <signal.h>
 
+#include "dns_conf/dns_conf_group.h"
+#include "dns_conf/qtype_soa.h"
+
 class QtypeSOA : public ::testing::Test
 {
   protected:
 	virtual void SetUp() {}
 	virtual void TearDown() {}
 };
+
+TEST_F(QtypeSOA, RangeEndClampsToMaximum)
+{
+	ASSERT_EQ(_config_rule_group_init(), 0);
+	Defer
+	{
+		_config_rule_group_destroy();
+	};
+	ASSERT_EQ(_config_current_group_push_default(), 0);
+	Defer
+	{
+		_config_current_group_pop_all();
+	};
+	char directive[] = "force-qtype-SOA";
+	char range[] = "65-65536";
+	char *args[] = {directive, range, nullptr};
+	ASSERT_EQ(_config_qtype_soa(nullptr, 2, args), 0);
+	const uint8_t *table = _config_current_rule_group()->soa_table;
+	EXPECT_EQ(table[8] & 1, 0);
+	EXPECT_NE(table[8] & 2, 0);
+	EXPECT_NE(table[MAX_QTYPE_NUM / 8] & (1U << (MAX_QTYPE_NUM % 8)), 0);
+}
 
 TEST_F(QtypeSOA, AAAA_HTTPS)
 {
