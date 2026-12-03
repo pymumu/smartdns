@@ -168,6 +168,13 @@ _dns_server_process_dns64_callback(struct dns_request *request, struct dns_reque
 	return DNS_CHILD_POST_SKIP;
 }
 
+#ifdef TEST
+DNS_CHILD_POST_RESULT dns_server_test_dns64_translate(struct dns_request *request, struct dns_request *child)
+{
+	return _dns_server_process_dns64_callback(request, child, 0);
+}
+#endif
+
 int _dns_server_process_dns64(struct dns_request *request)
 {
 	if (_dns_server_is_dns64_request(request) == 0) {

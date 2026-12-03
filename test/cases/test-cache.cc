@@ -28,6 +28,9 @@
 #include <fstream>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include "dns_server/cache.h"
+#include "dns_server/dns_server.h"
 
 /* clang-format off */
 #include "smartdns/dns_cache.h"
@@ -775,3 +778,39 @@ TEST_F(Cache, PrefetchReplacementEvictsWhenPacketGrows)
 	dns_cache_release(entry);
 }
 
+
+TEST_F(Cache, ShutdownWaitsForCheckpointWithinItsDeadline)
+{
+	for (bool expired : {false, true}) {
+		smartdns::TempFile marker;
+		ASSERT_TRUE(marker.Write(""));
+		const auto path = marker.GetPath();
+		ASSERT_EQ(unlink(path.c_str()), 0);
+		pid_t writer = fork();
+		ASSERT_GE(writer, 0);
+		if (writer == 0) {
+			usleep(300000);
+			int fd = open(path.c_str(), O_WRONLY | O_CREAT, 0600);
+			_exit(fd < 0 ? EXIT_FAILURE : EXIT_SUCCESS);
+		}
+		::server.cache_save_pid = writer;
+		::server.cache_save_time = time(nullptr) - (expired ? 31 : 0);
+		_dns_server_cache_wait_checkpoint();
+		EXPECT_EQ(::server.cache_save_pid, 0);
+		EXPECT_EQ(access(path.c_str(), F_OK) == 0, !expired);
+		EXPECT_EQ(waitpid(writer, nullptr, WNOHANG), -1);
+		EXPECT_EQ(errno, ECHILD);
+	}
+}
+
+TEST_F(Cache, CheckpointPreservesFileMode)
+{
+	smartdns::TempFile snapshot;
+	ASSERT_TRUE(snapshot.Write(""));
+	ASSERT_EQ(dns_cache_init(100, 0, nullptr), 0);
+	Defer { dns_cache_destroy(); };
+	ASSERT_EQ(dns_cache_save(snapshot.GetPath().c_str(), 0), 0);
+	struct stat info = {};
+	ASSERT_EQ(stat(snapshot.GetPath().c_str(), &info), 0);
+	EXPECT_EQ(info.st_mode & 0777, 0640);
+}
