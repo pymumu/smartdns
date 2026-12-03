@@ -191,7 +191,7 @@ int _dns_server_process_ip_alias(struct dns_request *request, struct dns_iplist_
 }
 
 int _dns_server_process_ip_rule(struct dns_request *request, unsigned char *addr, int addr_len, dns_type_t addr_type,
-								int result_flag, struct dns_iplist_ip_addresses **alias)
+								int result_flag, struct dns_iplist_ip_addresses **alias, const char **cname_target)
 {
 	struct dns_ip_rules *ip_rules = NULL;
 	int ret = 0;
@@ -205,11 +205,8 @@ int _dns_server_process_ip_rule(struct dns_request *request, unsigned char *addr
 	if (request->no_ip_rule_cname == 0 && (request->qtype == DNS_T_A || request->qtype == DNS_T_AAAA) &&
 		ip_rules != NULL && ip_rules->rules[IP_RULE_CNAME] != NULL) {
 		struct ip_rule_cname *rule = container_of(ip_rules->rules[IP_RULE_CNAME], struct ip_rule_cname, head);
-		if (request->ip_rule_cname[0] == '\0') {
-			safe_strncpy(request->ip_rule_cname, rule->cname, sizeof(request->ip_rule_cname));
-		}
-		if (request->ip_rule_cname_original_count < MAX_IP_NUM) {
-			memcpy(request->ip_rule_cname_originals[request->ip_rule_cname_original_count++], addr, addr_len);
+		if (cname_target != NULL) {
+			*cname_target = rule->cname;
 		}
 		return 0;
 	}

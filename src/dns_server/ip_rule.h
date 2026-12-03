@@ -26,7 +26,7 @@ extern "C" {
 #endif /*__cplusplus */
 
 int _dns_server_process_ip_rule(struct dns_request *request, unsigned char *addr, int addr_len, dns_type_t addr_type,
-								int result_flag, struct dns_iplist_ip_addresses **alias);
+								int result_flag, struct dns_iplist_ip_addresses **alias, const char **cname_target);
 
 int _dns_server_process_ip_alias(struct dns_request *request, struct dns_iplist_ip_addresses *alias,
 								 unsigned char **paddrs, int *paddr_num, int max_paddr_num, int addr_len);

@@ -21,73 +21,115 @@
 #include "request.h"
 #include "rules.h"
 
+static void _dns_server_finish_ip_rule_cname(struct dns_request *request)
+{
+	if (atomic_dec_and_test(&request->ip_rule_cname_wait)) {
+		_dns_server_request_complete_with_all_IPs(request, 1);
+	}
+}
+
 static DNS_CHILD_POST_RESULT _dns_server_process_ip_rule_cname_callback(struct dns_request *request,
 																		struct dns_request *child_request,
 																		int is_first_resp)
 {
-	unsigned long bucket = 0;
-	struct dns_ip_address *addr_map = NULL;
-	struct hlist_node *tmp = NULL;
-	int addr_len = child_request->qtype == DNS_T_A ? DNS_RR_A_LEN : DNS_RR_AAAA_LEN;
-
-	if (child_request->has_ip == 0 || (child_request->qtype != DNS_T_A && child_request->qtype != DNS_T_AAAA)) {
-		return DNS_CHILD_POST_SUCCESS;
+	if (is_first_resp) {
+		return DNS_CHILD_POST_SKIP;
 	}
 
-	pthread_mutex_lock(&child_request->ip_map_lock);
-	hash_for_each(child_request->ip_map, bucket, addr_map, node)
-	{
-		if (addr_map->addr_type != child_request->qtype) {
-			continue;
-		}
-		_dns_ip_address_check_add(request, child_request->domain, addr_map->ip_addr, child_request->qtype,
-								  addr_map->ping_time, NULL);
-	}
-	pthread_mutex_unlock(&child_request->ip_map_lock);
+	if (child_request->rcode == DNS_RC_NOERROR && child_request->has_ip && !child_request->force_soa) {
+		unsigned long bucket;
+		struct dns_ip_address *addr_map;
+		struct dns_ip_address *replacement = NULL;
+		dns_type_t type = child_request->qtype;
+		int addr_len = type == DNS_T_A ? DNS_RR_A_LEN : DNS_RR_AAAA_LEN;
 
-	pthread_mutex_lock(&request->ip_map_lock);
-	hash_for_each_safe(request->ip_map, bucket, tmp, addr_map, node)
-	{
-		if (addr_map->addr_type != child_request->qtype) {
-			continue;
+		pthread_mutex_lock(&child_request->ip_map_lock);
+#ifdef TEST
+		if (dns_server_test_ip_rule_cname_event != NULL) {
+			dns_server_test_ip_rule_cname_event(request, IP_RULE_CNAME_TEST_REPLACE);
 		}
-		for (int i = 0; i < request->ip_rule_cname_original_count; i++) {
-			if (memcmp(addr_map->ip_addr, request->ip_rule_cname_originals[i], addr_len) == 0) {
-				hash_del(&addr_map->node);
-				atomic_dec(&request->ip_map_num);
-				free(addr_map);
-				break;
+#endif
+		pthread_mutex_lock(&request->ip_map_lock);
+		/* The primary address can come from a local answer without an address map. */
+		_dns_ip_address_check_add_locked(request, child_request->domain, child_request->ip_addr, type,
+										 child_request->ping_time, &replacement);
+		if (replacement != NULL) {
+			replacement->ip_rule_cname_replacement = 1;
+			hash_for_each(child_request->ip_map, bucket, addr_map, node)
+			{
+				if (addr_map->addr_type != type || memcmp(addr_map->ip_addr, replacement->ip_addr, addr_len) == 0) {
+					continue;
+				}
+				struct dns_ip_address *added = NULL;
+				_dns_ip_address_check_add_locked(request, child_request->domain, addr_map->ip_addr, type,
+												 addr_map->ping_time, &added);
+				if (added != NULL) {
+					added->ip_rule_cname_replacement = 1;
+				}
 			}
+			for (int i = 0; i < request->ip_rule_cname_original_count; i++) {
+				if (strcasecmp(request->ip_rule_cname_originals[i].target, child_request->domain) != 0) {
+					continue;
+				}
+				addr_map = _dns_ip_address_get_locked(request, request->ip_rule_cname_originals[i].ip, type);
+				if (addr_map != NULL && !addr_map->ip_rule_cname_replacement) {
+					hash_del(&addr_map->node);
+					atomic_dec(&request->ip_map_num);
+					free(addr_map);
+				}
+			}
+			request->has_ip = 1;
+			request->has_ping_result = 1;
+			request->ip_addr_type = type;
+			memcpy(request->ip_addr, replacement->ip_addr, addr_len);
 		}
+		pthread_mutex_unlock(&request->ip_map_lock);
+		pthread_mutex_unlock(&child_request->ip_map_lock);
 	}
-	pthread_mutex_unlock(&request->ip_map_lock);
-	request->ip_rule_cname_original_count = 0;
-	request->has_ip = 1;
-	memcpy(request->ip_addr, child_request->ip_addr, addr_len);
-	return DNS_CHILD_POST_SUCCESS;
+
+	_dns_server_finish_ip_rule_cname(request);
+	return DNS_CHILD_POST_SKIP;
 }
 
 void _dns_server_process_ip_rule_cname(struct dns_request *request)
 {
-	struct dns_request *child_request = NULL;
+	if (request->ip_rule_cname_original_count == 0) {
+		return;
+	}
 
-	if (request->ip_rule_cname[0] == '\0' || (request->qtype != DNS_T_A && request->qtype != DNS_T_AAAA)) {
-		return;
+	for (int i = 0; i < request->ip_rule_cname_original_count; i++) {
+		const char *target = request->ip_rule_cname_originals[i].target;
+		int j = 0;
+		for (; j < i; j++) {
+			if (strcasecmp(request->ip_rule_cname_originals[j].target, target) == 0) {
+				break;
+			}
+		}
+		if (j < i) {
+			continue;
+		}
+
+		struct dns_request *child_request =
+			_dns_server_new_child_request(request, target, request->qtype, _dns_server_process_ip_rule_cname_callback);
+		if (child_request == NULL) {
+			continue;
+		}
+		child_request->no_ip_rule_cname = 1;
+		atomic_inc(&request->ip_rule_cname_wait);
+		_dns_server_request_wait_inc(request);
+		if (_dns_server_do_query(child_request, 0) == 0) {
+			_dns_server_request_release_complete(child_request, 0);
+			continue;
+		}
+		_dns_server_request_wait_dec(request, NULL);
+		request->child_request = NULL;
+		child_request->child_callback = NULL;
+		child_request->parent_request = NULL;
+		_dns_server_request_release(child_request);
+		_dns_server_request_release(request);
+		_dns_server_finish_ip_rule_cname(request);
 	}
-	child_request = _dns_server_new_child_request(request, request->ip_rule_cname, request->qtype,
-												  _dns_server_process_ip_rule_cname_callback);
-	if (child_request == NULL) {
-		return;
-	}
-	child_request->no_ip_rule_cname = 1;
-	_dns_server_request_wait_inc(request);
-	if (_dns_server_do_query(child_request, 0) == 0) {
-		_dns_server_request_release_complete(child_request, 0);
-		return;
-	}
-	_dns_server_request_wait_dec(request, NULL);
-	request->child_request = NULL;
-	_dns_server_request_release(child_request);
+	_dns_server_finish_ip_rule_cname(request);
 }
 
 static int _dns_server_has_exact_local_record(struct dns_request *request)
