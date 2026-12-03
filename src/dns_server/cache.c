@@ -418,15 +418,13 @@ out:
 static int cache_persist_enabled;
 
 #define CACHE_CHECKPOINT_TIMEOUT 30
+#define CACHE_CHECKPOINT_KILL_GRACE_MS 1000
 
-static int _dns_server_cache_reap_checkpoint(int options)
+static int _dns_server_cache_reap_checkpoint(void)
 {
 	int status = 0;
-	pid_t ret;
-	do {
-		ret = waitpid(server.cache_save_pid, &status, options);
-	} while (ret < 0 && errno == EINTR);
-	if (ret == 0) {
+	pid_t ret = waitpid(server.cache_save_pid, &status, WNOHANG);
+	if (ret == 0 || (ret < 0 && errno == EINTR)) {
 		return 0;
 	}
 
@@ -450,11 +448,18 @@ void _dns_server_cache_wait_checkpoint(void)
 		remaining = CACHE_CHECKPOINT_TIMEOUT;
 	}
 	unsigned long start = get_tick_count();
-	while (_dns_server_cache_reap_checkpoint(WNOHANG) == 0) {
+	while (_dns_server_cache_reap_checkpoint() == 0) {
 		if (remaining <= 0 || get_tick_count() - start >= (unsigned long)remaining * 1000) {
 			kill(server.cache_save_pid, SIGKILL);
-			_dns_server_cache_reap_checkpoint(0);
-			break;
+			start = get_tick_count();
+			while (_dns_server_cache_reap_checkpoint() == 0) {
+				if (get_tick_count() - start >= CACHE_CHECKPOINT_KILL_GRACE_MS) {
+					tlog(TLOG_WARN, "cache checkpoint did not exit after SIGKILL");
+					break;
+				}
+				usleep(10000);
+			}
+			return;
 		}
 		usleep(100000);
 	}
@@ -470,7 +475,7 @@ void _dns_server_save_cache_to_file(void)
 	}
 
 	time(&now);
-	if (server.cache_save_pid > 0 && _dns_server_cache_reap_checkpoint(WNOHANG) == 0) {
+	if (server.cache_save_pid > 0 && _dns_server_cache_reap_checkpoint() == 0) {
 		if (now - server.cache_save_time >= CACHE_CHECKPOINT_TIMEOUT) {
 			kill(server.cache_save_pid, SIGKILL);
 		}

@@ -17,18 +17,20 @@
  */
 
 #include "client.h"
-#include "smartdns/dns.h"
 #include "include/utils.h"
 #include "server.h"
-#include "gtest/gtest.h"
-#include <fcntl.h>
-#include <atomic>
-#include <vector>
+#include "smartdns/dns.h"
 #include "smartdns/timer.h"
+#include "gtest/gtest.h"
+#include <atomic>
+#include <chrono>
+#include <fcntl.h>
 #include <fstream>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <vector>
+
 #include "dns_server/cache.h"
 #include "dns_server/dns_server.h"
 
@@ -807,10 +809,100 @@ TEST_F(Cache, CheckpointPreservesFileMode)
 {
 	smartdns::TempFile snapshot;
 	ASSERT_TRUE(snapshot.Write(""));
+	ASSERT_EQ(chmod(snapshot.GetPath().c_str(), 0600), 0);
 	ASSERT_EQ(dns_cache_init(100, 0, nullptr), 0);
 	Defer { dns_cache_destroy(); };
+	struct stat before = {};
+	ASSERT_EQ(stat(snapshot.GetPath().c_str(), &before), 0);
 	ASSERT_EQ(dns_cache_save(snapshot.GetPath().c_str(), 0), 0);
 	struct stat info = {};
 	ASSERT_EQ(stat(snapshot.GetPath().c_str(), &info), 0);
-	EXPECT_EQ(info.st_mode & 0777, 0640);
+	EXPECT_EQ(info.st_mode & 0777, 0600);
+	EXPECT_NE(info.st_ino, before.st_ino);
+}
+
+static thread_local pid_t stuck_checkpoint;
+static thread_local bool tried_blocking_wait;
+
+extern "C" pid_t __real_waitpid(pid_t, int *, int);
+extern "C" pid_t __wrap_waitpid(pid_t pid, int *status, int options)
+{
+	if (stuck_checkpoint > 0 && pid == stuck_checkpoint) {
+		tried_blocking_wait |= (options & WNOHANG) == 0;
+		return 0;
+	}
+	return __real_waitpid(pid, status, options);
+}
+
+TEST_F(Cache, ExpiredCheckpointNeverUsesBlockingWait)
+{
+	pid_t writer = fork();
+	ASSERT_GE(writer, 0);
+	if (writer == 0) {
+		pause();
+		_exit(0);
+	}
+	Defer
+	{
+		kill(writer, SIGKILL);
+		__real_waitpid(writer, nullptr, 0);
+		::server.cache_save_pid = 0;
+	};
+	::server.cache_save_pid = writer;
+	::server.cache_save_time = time(nullptr) - 31;
+	tried_blocking_wait = false;
+	stuck_checkpoint = writer;
+	auto start = std::chrono::steady_clock::now();
+	_dns_server_cache_wait_checkpoint();
+	stuck_checkpoint = 0;
+	EXPECT_FALSE(tried_blocking_wait);
+	EXPECT_EQ(::server.cache_save_pid, writer);
+	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(3));
+}
+
+static thread_local const char *no_temp_file_in;
+extern "C" int __real_mkstemp(char *);
+extern "C" int __wrap_mkstemp(char *path)
+{
+	if (no_temp_file_in && strncmp(path, no_temp_file_in, strlen(no_temp_file_in)) == 0) {
+		/* The isolated suite has CAP_DAC_OVERRIDE in its user namespace. */
+		errno = EACCES;
+		return -1;
+	}
+	return __real_mkstemp(path);
+}
+
+TEST_F(Cache, CheckpointUpdatesWritableFileInReadOnlyDirectory)
+{
+	char directory[] = "/tmp/smartdns-cache-test.XXXXXX";
+	ASSERT_NE(mkdtemp(directory), nullptr);
+	std::string path = std::string(directory) + "/cache";
+	Defer
+	{
+		chmod(directory, 0700);
+		unlink(path.c_str());
+		rmdir(directory);
+	};
+	int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(close(fd), 0);
+	struct stat before = {};
+	ASSERT_EQ(stat(path.c_str(), &before), 0);
+	ASSERT_EQ(chmod(directory, 0500), 0);
+
+	ASSERT_EQ(dns_cache_init(100, 0, nullptr), 0);
+	Defer
+	{
+		dns_cache_destroy();
+	};
+	no_temp_file_in = geteuid() == 0 ? directory : nullptr;
+	int ret = dns_cache_save(path.c_str(), 0);
+	no_temp_file_in = nullptr;
+	ASSERT_EQ(ret, 0);
+	struct stat after = {};
+	ASSERT_EQ(stat(path.c_str(), &after), 0);
+	EXPECT_EQ(after.st_ino, before.st_ino);
+	EXPECT_EQ(after.st_mode & 0777, 0600);
+	EXPECT_GT(after.st_size, 0);
+	EXPECT_EQ(dns_cache_load(path.c_str()), 0);
 }

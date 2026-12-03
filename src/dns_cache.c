@@ -942,6 +942,7 @@ static int _dns_cache_write_records(int fd, uint32_t *cache_number)
 int dns_cache_save(const char *file, int check_lock)
 {
 	int fd = -1;
+	int in_place = 0;
 	uint32_t cache_number = 0;
 	char temp_file[PATH_MAX];
 	tlog(TLOG_DEBUG, "write cache file %s", file);
@@ -960,10 +961,26 @@ int dns_cache_save(const char *file, int check_lock)
 		return -1;
 	}
 
-	fd = mkstemp(temp_file);
-	if (fd < 0) {
-		tlog(TLOG_ERROR, "create file %s failed, %s", file, strerror(errno));
+	struct stat existing;
+	mode_t mode = 0640;
+	if (stat(file, &existing) == 0) {
+		mode = existing.st_mode & 07777;
+	} else if (errno != ENOENT) {
 		return -1;
+	}
+
+	fd = mkstemp(temp_file);
+	if (fd < 0 && (errno == EACCES || errno == EPERM)) {
+		/* A pre-existing cache can be writable even when its directory is not. */
+		in_place = 1;
+		fd = open(file, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+	}
+	if (fd < 0) {
+		tlog(TLOG_ERROR, "open cache file %s failed, %s", file, strerror(errno));
+		return -1;
+	}
+	if (in_place && (fstat(fd, &existing) != 0 || !S_ISREG(existing.st_mode) || ftruncate(fd, 0) != 0)) {
+		goto errout;
 	}
 
 	struct dns_cache_file cache_file;
@@ -993,13 +1010,13 @@ int dns_cache_save(const char *file, int check_lock)
 		goto errout;
 	}
 
-	if (fchmod(fd, 0640) != 0 || fsync(fd) != 0) {
+	if ((!in_place && fchmod(fd, mode) != 0) || fsync(fd) != 0) {
 		goto errout;
 	}
 
 	int close_ret = close(fd);
 	fd = -1;
-	if (close_ret != 0 || rename(temp_file, file) != 0) {
+	if (close_ret != 0 || (!in_place && rename(temp_file, file) != 0)) {
 		goto errout;
 	}
 
@@ -1009,7 +1026,9 @@ errout:
 	if (fd >= 0) {
 		close(fd);
 	}
-	unlink(temp_file);
+	if (!in_place) {
+		unlink(temp_file);
+	}
 
 	return -1;
 }
