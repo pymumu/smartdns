@@ -1,15 +1,22 @@
 /* hosts-file reloads must preserve source priority and remove obsolete records. */
+#include "client.h"
 #include "include/utils.h"
+#include "server.h"
+#include "smartdns/dns_server.h"
 #include "gtest/gtest.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <sys/stat.h>
+#include <thread>
 
 #include "dns_conf/dhcp_lease_dnsmasq.h"
 #include "dns_conf/dns_conf.h"
 #include "dns_conf/host_file.h"
 #include "dns_conf/ptr.h"
+
+static thread_local const char *unreadable_hosts_file;
 
 class HostsReload : public ::testing::Test
 {
@@ -197,26 +204,14 @@ TEST_F(HostsReload, RelativePatternBelongsToIncludedConfiguration)
 
 TEST_F(HostsReload, FailedOpenPreservesRecordsAndRetries)
 {
-	auto first = Write("a.hosts", "192.0.2.1 a.test\n");
+	Write("a.hosts", "192.0.2.1 a.test\n");
 	auto second = Write("b.hosts", "192.0.2.2 b.test\n");
 	Load("hosts-file " + dir + "/*.hosts\n");
 	Write("a.hosts", "192.0.2.3 a.test\n");
 	Write("b.hosts", "192.0.2.4 b.test\n");
-	ASSERT_EQ(chmod(first.c_str(), 0644), 0);
-	ASSERT_EQ(chmod(second.c_str(), 0600), 0);
-
-	uid_t owner = geteuid();
-	if (owner == 0) {
-		ASSERT_EQ(seteuid(65534), 0);
-	} else {
-		ASSERT_EQ(chmod(second.c_str(), 0000), 0);
-	}
+	unreadable_hosts_file = second.c_str();
 	int result = _conf_hosts_file_update(time(nullptr) + 31);
-	if (owner == 0) {
-		ASSERT_EQ(seteuid(owner), 0);
-	} else {
-		ASSERT_EQ(chmod(second.c_str(), 0600), 0);
-	}
+	unreadable_hosts_file = nullptr;
 	EXPECT_EQ(result, -1);
 	ExpectIP("a.test", "192.0.2.1");
 	ExpectIP("b.test", "192.0.2.2");
@@ -269,4 +264,118 @@ TEST_F(HostsReload, ExplicitPtrAndNewConfigurationSurviveReload)
 	EXPECT_EQ(_conf_hosts_file_update(time(nullptr) + 31), -1);
 	EXPECT_EQ(Host("changed.test"), nullptr);
 	EXPECT_TRUE(Ptr("1.2.0.192.in-addr.arpa").empty());
+}
+
+namespace
+{
+struct HostsFileRead {
+	const char *path;
+	std::promise<void> reading;
+	std::future<void> resume;
+	bool fail;
+	bool first = true;
+};
+thread_local HostsFileRead *hosts_file_read;
+
+ssize_t ReadHostsFile(void *cookie, char *buffer, size_t size)
+{
+	auto *read = static_cast<HostsFileRead *>(cookie);
+	const char records[] = "198.51.100.8 reload.example\n";
+	if (read->first) {
+		read->first = false;
+		if (size < sizeof(records) - 1) {
+			errno = EIO;
+			return -1;
+		}
+		memcpy(buffer, records, sizeof(records) - 1);
+		return sizeof(records) - 1;
+	}
+	read->reading.set_value();
+	read->resume.wait();
+	if (read->fail) {
+		errno = EIO;
+		return -1;
+	}
+	return 0;
+}
+
+int ReadInternalAddress(const struct dns_result *result, void *data)
+{
+	static_cast<std::promise<std::string> *>(data)->set_value(result->ip);
+	return 0;
+}
+} // namespace
+
+extern "C" FILE *__real_fopen(const char *path, const char *mode);
+extern "C" FILE *__wrap_fopen(const char *path, const char *mode)
+{
+	if (unreadable_hosts_file != nullptr && strcmp(path, unreadable_hosts_file) == 0) {
+		errno = EACCES;
+		return nullptr;
+	}
+	if (hosts_file_read != nullptr && strcmp(path, hosts_file_read->path) == 0) {
+		cookie_io_functions_t functions = {};
+		functions.read = ReadHostsFile;
+		return fopencookie(hosts_file_read, mode, functions);
+	}
+	return __real_fopen(path, mode);
+}
+
+TEST(HostsReloadQuery, KeepsOldTablesDuringReadAndOnIoError)
+{
+	smartdns::TempFile hosts_file;
+	ASSERT_TRUE(hosts_file.Write("192.0.2.7 reload.example\n"));
+	std::vector<std::unique_ptr<std::promise<std::string>>> results;
+	smartdns::MockServer upstream;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053",
+							   [](struct smartdns::ServerRequestContext *) { return smartdns::SERVER_REQUEST_SOA; }));
+	smartdns::Server server(smartdns::Server::CREATE_MODE_THREAD);
+	ASSERT_TRUE(server.Start(R"(
+bind 127.0.0.1:60053
+server 127.0.0.1:61053
+hosts-file )" + hosts_file.GetPath() +
+							 "\n"));
+	const std::string path = hosts_file.GetPath();
+	{
+		std::ofstream file(path, std::ios::app);
+		file << "# changed\n";
+		ASSERT_TRUE(file.good());
+	}
+	auto lookup = [&]() {
+		results.push_back(std::make_unique<std::promise<std::string>>());
+		auto address = results.back()->get_future();
+		EXPECT_EQ(dns_server_query("reload.example", DNS_T_A, nullptr, ReadInternalAddress, results.back().get()), 0);
+		if (address.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+			ADD_FAILURE() << "Internal hosts lookup did not complete";
+			return std::string();
+		}
+		return address.get();
+	};
+
+	for (bool fail : {true, false}) {
+		std::promise<void> resume;
+		HostsFileRead read{path.c_str(), {}, resume.get_future(), fail};
+		auto reading = read.reading.get_future();
+		int reload_result = -2;
+		std::thread reload([&]() {
+			hosts_file_read = &read;
+			reload_result = _conf_hosts_file_update(time(nullptr) + 60);
+			hosts_file_read = nullptr;
+		});
+		if (reading.wait_for(std::chrono::seconds(2)) == std::future_status::ready) {
+			EXPECT_EQ(lookup(), "192.0.2.7");
+			smartdns::Client client;
+			EXPECT_TRUE(client.Query("7.2.0.192.in-addr.arpa PTR", 60053));
+			EXPECT_EQ(client.GetAnswerNum(), 1);
+			if (client.GetAnswerNum() == 1) {
+				EXPECT_EQ(client.GetAnswer()[0].GetData(), "reload.example.");
+			}
+		} else {
+			ADD_FAILURE() << "Reload did not reach the read hook";
+		}
+		resume.set_value();
+		reload.join();
+		EXPECT_EQ(reload_result, fail ? -1 : 0);
+		EXPECT_EQ(lookup(), fail ? "192.0.2.7" : "198.51.100.8");
+	}
 }
