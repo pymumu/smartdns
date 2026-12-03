@@ -770,14 +770,22 @@ int http_head_parse_http3_0(struct http_head *http_head, const uint8_t *data, in
 				offset += frame_len;
 				continue;
 			}
-			int header_len = 0;
-			header_len = _http3_parse_headers_payload(http_head, data + offset, frame_len);
+			int header_start = http_head->buff_len;
+			int header_len = _http3_parse_headers_payload(http_head, data + offset, frame_len);
 			if (header_len < 0) {
 				return header_len;
 			}
 
 			if (_http_head_setup_http3_0_httpcode(http_head) != 0) {
 				return -1;
+			}
+
+			if (http_head->head_type == HTTP_HEAD_RESPONSE && http_head->code < 200) {
+				_http_head_clear_fields(http_head);
+				http_head->buff_len = header_start;
+				http_head->code = 0;
+				offset += frame_len;
+				continue;
 			}
 
 			headers_received = 1;
@@ -815,6 +823,10 @@ int http_head_parse_http3_0(struct http_head *http_head, const uint8_t *data, in
 			continue;
 		}
 		offset += frame_len;
+	}
+
+	if (!headers_received && http_head->head_type == HTTP_HEAD_RESPONSE) {
+		return -1;
 	}
 
 	if (expect_data_len >= 0) {

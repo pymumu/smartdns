@@ -559,6 +559,47 @@ TEST_F(HTTP, Http3RejectsInvalidMessageFramesAtHeader)
 	}
 }
 
+TEST_F(HTTP, Http3EarlyHintsPrecedeFinalResponse)
+{
+	uint8_t wire[1024];
+	auto *out = http_head_init(512, HTTP_VERSION_3_0);
+	ASSERT_NE(out, nullptr);
+	Defer
+	{
+		http_head_destroy(out);
+	};
+	http_head_set_head_type(out, HTTP_HEAD_RESPONSE);
+	http_head_set_httpcode(out, 103, "Early Hints");
+	ASSERT_EQ(http_head_add_fields(out, "link", "</dns>; rel=preload"), 0);
+	int hints = http_head_serialize(out, wire, sizeof(wire));
+	ASSERT_GT(hints, 0);
+
+	auto *final = http_head_init(512, HTTP_VERSION_3_0);
+	ASSERT_NE(final, nullptr);
+	Defer
+	{
+		http_head_destroy(final);
+	};
+	http_head_set_head_type(final, HTTP_HEAD_RESPONSE);
+	http_head_set_httpcode(final, 200, "OK");
+	ASSERT_EQ(http_head_add_fields(final, "content-length", "3"), 0);
+	ASSERT_EQ(http_head_set_data(final, "dns", 3), 0);
+	int length = http_head_serialize(final, wire + hints, sizeof(wire) - hints);
+	ASSERT_GT(length, 0);
+
+	auto *in = http_head_init(512, HTTP_VERSION_3_0);
+	ASSERT_NE(in, nullptr);
+	Defer
+	{
+		http_head_destroy(in);
+	};
+	ASSERT_EQ(http_head_parse(in, wire, hints + length), hints + length);
+	EXPECT_EQ(http_head_get_httpcode(in), 200);
+	EXPECT_EQ(http_head_get_fields_value(in, "link"), nullptr);
+	ASSERT_EQ(http_head_get_data_len(in), 3);
+	EXPECT_EQ(memcmp(http_head_get_data(in), "dns", 3), 0);
+}
+
 TEST_F(HTTP, Http1BodylessRequestLeavesTheNextRequestBuffered)
 {
 	const std::string first = "GET /dns-query?dns=AA HTTP/1.1\r\nHost: localhost\r\n\r\n";
