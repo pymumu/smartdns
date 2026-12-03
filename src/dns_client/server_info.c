@@ -252,20 +252,6 @@ static int _dns_client_server_exist(const char *server_ip, int port, dns_server_
 	return -1;
 }
 
-static void _dns_client_server_update_ttl(struct ping_host_struct *ping_host, const char *host, FAST_PING_RESULT result,
-										  struct sockaddr *addr, socklen_t addr_len, int seqno, int ttl,
-										  struct timeval *tv, int error, void *userptr)
-{
-	struct dns_server_info *server_info = userptr;
-	if (result != PING_RESULT_RESPONSE || server_info == NULL) {
-		return;
-	}
-
-	double rtt = tv->tv_sec * 1000.0 + tv->tv_usec / 1000.0;
-	tlog(TLOG_DEBUG, "from %s: seq=%d ttl=%d time=%.3f\n", host, seqno, ttl, rtt);
-	server_info->ttl = ttl;
-}
-
 /* get server control block by ip and port, type */
 struct dns_server_info *_dns_client_get_server(const char *server_ip, int port, dns_server_type_t server_type,
 											   const struct client_dns_server_flags *flags)
@@ -309,7 +295,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	struct dns_server_info *server_info = NULL;
 	struct addrinfo *gai = NULL;
 	int spki_data_len = 0;
-	int ttl = 0;
 	char port_s[8];
 	int sock_type = 0;
 	char skip_check_cert = 0;
@@ -317,17 +302,9 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	char default_is_alive = 0;
 
 	switch (server_type) {
-	case DNS_SERVER_UDP: {
-		struct client_dns_server_flag_udp *flag_udp = &flags->udp;
-		ttl = flag_udp->ttl;
-		if (ttl > 255) {
-			ttl = 255;
-		} else if (ttl < -32) {
-			ttl = -32;
-		}
-
+	case DNS_SERVER_UDP:
 		sock_type = SOCK_DGRAM;
-	} break;
+		break;
 	case DNS_SERVER_HTTP3: {
 		struct client_dns_server_flag_https *flag_https = &flags->https;
 		spki_data_len = flag_https->spi_len;
@@ -399,10 +376,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 		goto errout;
 	}
 
-	if (server_type != DNS_SERVER_UDP) {
-		flags->result_flag &= (~DNSSERVER_FLAG_CHECK_TTL);
-	}
-
 	server_info = zalloc(1, sizeof(*server_info));
 	if (server_info == NULL) {
 		goto errout;
@@ -415,8 +388,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	server_info->type = server_type;
 	server_info->fd = -1;
 	server_info->status = DNS_SERVER_STATUS_INIT;
-	server_info->ttl = ttl;
-	server_info->ttl_range = 0;
 	server_info->skip_check_cert = skip_check_cert;
 	server_info->prohibit = 0;
 	server_info->so_mark = flags->set_mark;
@@ -475,22 +446,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	}
 	memcpy(&server_info->addr, gai->ai_addr, gai->ai_addrlen);
 
-	/* start ping task */
-	if (server_type == DNS_SERVER_UDP) {
-		if (ttl <= 0 && (server_info->flags.result_flag & DNSSERVER_FLAG_CHECK_TTL)) {
-			server_info->ping_host =
-				fast_ping_start(PING_TYPE_DNS, server_ip, 0, 60000, 1000, _dns_client_server_update_ttl, server_info);
-			if (server_info->ping_host == NULL) {
-				tlog(TLOG_ERROR, "start ping failed.");
-				goto errout;
-			}
-
-			if (ttl < 0) {
-				server_info->ttl_range = -ttl;
-			}
-		}
-	}
-
 	/* add to list */
 	pthread_mutex_lock(&client.server_list_lock);
 	list_add(&server_info->list, &client.dns_server_list);
@@ -520,10 +475,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	return 0;
 errout:
 	if (server_info) {
-		if (server_info->ping_host) {
-			fast_ping_stop(server_info->ping_host);
-		}
-
 		pthread_mutex_destroy(&server_info->lock);
 		free(server_info);
 	}
@@ -571,14 +522,6 @@ const char *_dns_server_get_type_string(dns_server_type_t type)
 void _dns_client_server_close(struct dns_server_info *server_info)
 {
 	/* stop ping task */
-	if (server_info->ping_host) {
-		if (fast_ping_stop(server_info->ping_host) != 0) {
-			tlog(TLOG_ERROR, "stop ping failed.\n");
-		}
-
-		server_info->ping_host = NULL;
-	}
-
 	_dns_client_close_socket(server_info);
 
 	if (server_info->ssl_session) {

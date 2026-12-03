@@ -19,11 +19,9 @@
 #include "speed_check.h"
 #include "address.h"
 #include "dns_server.h"
-#include "dualstack.h"
 #include "request.h"
 
 #include "smartdns/fast_ping.h"
-#include <errno.h>
 #include <string.h>
 
 static void _dns_server_ping_result(struct ping_host_struct *ping_host, const char *host, FAST_PING_RESULT result,
@@ -48,19 +46,8 @@ static void _dns_server_ping_result(struct ping_host_struct *ping_host, const ch
 	} else if (result == PING_RESULT_TIMEOUT) {
 		tlog(TLOG_DEBUG, "ping %s timeout", host);
 		goto out;
-		return;
 	} else if (result == PING_RESULT_ERROR) {
-		if (addr->sa_family != AF_INET6) {
-			return;
-		}
-
-		if (is_ipv6_ready == 1 && (error == EADDRNOTAVAIL || errno == EACCES)) {
-			if (is_private_addr_sockaddr(addr, addr_len) == 0) {
-				is_ipv6_ready = 0;
-				tlog(TLOG_WARN, "IPV6 is not ready, disable all ipv6 feature, recheck after %ds",
-					 IPV6_READY_CHECK_TIME);
-			}
-		}
+		tlog(TLOG_DEBUG, "ping %s failed, %s", host, strerror(error));
 		return;
 	}
 
@@ -205,7 +192,7 @@ int _dns_server_check_speed(struct dns_request *request, char *ip)
 		return -1;
 	}
 
-	if (request->passthrough) {
+	if (request->passthrough || now - request->send_tick >= DNS_PING_TIMEOUT) {
 		return -1;
 	}
 

@@ -80,7 +80,6 @@ struct dns_server_info {
 	struct list_head list;
 	struct list_head check_list;
 	/* server ping handle */
-	struct ping_host_struct *ping_host;
 
 	char host[DNS_HOSTNAME_LEN];
 	char ip[DNS_MAX_HOSTNAME];
@@ -93,8 +92,6 @@ struct dns_server_info {
 
 	/* client socket */
 	int fd;
-	int ttl;
-	int ttl_range;
 	SSL *ssl;
 	int ssl_write_len;
 	int ssl_want_write;

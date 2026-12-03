@@ -31,6 +31,55 @@ class SpeedCheck : public ::testing::Test
 	virtual void TearDown() {}
 };
 
+#include "dns_server/dualstack.h"
+#include "dns_server/request.h"
+#include "dns_server/speed_check.h"
+#include "smartdns/dns_server.h"
+
+static thread_local int speed_check_connect_error;
+
+extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
+extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t length)
+{
+	if (speed_check_connect_error != 0) {
+		errno = speed_check_connect_error;
+		return -1;
+	}
+	return __real_connect(fd, address, length);
+}
+
+TEST_F(SpeedCheck, ExpiredRequestDoesNotStartProbe)
+{
+	struct dns_domain_check_orders orders = {};
+	orders.orders[0] = {DOMAIN_CHECK_TCP, 1};
+	struct dns_request request = {};
+	request.check_order_list = &orders;
+	request.send_tick = get_tick_count() - DNS_PING_TIMEOUT;
+	char ip[] = "127.0.0.1";
+	EXPECT_EQ(_dns_server_check_speed(&request, ip), -1);
+}
+
+TEST_F(SpeedCheck, Ipv6ProbeFailureKeepsIpv6Ready)
+{
+	ASSERT_EQ(fast_ping_init(), 0);
+	struct dns_domain_check_orders orders = {};
+	orders.orders[0] = {DOMAIN_CHECK_TCP, 1};
+	struct dns_request request = {};
+	request.check_order_list = &orders;
+	char ip[] = "[2001:4860::1]";
+	int previous_ready = is_ipv6_ready;
+	for (int error : {EADDRNOTAVAIL, EACCES}) {
+		is_ipv6_ready = 1;
+		request.send_tick = get_tick_count();
+		speed_check_connect_error = error;
+		EXPECT_EQ(_dns_server_check_speed(&request, ip), -1);
+		speed_check_connect_error = 0;
+		EXPECT_EQ(dns_is_ipv6_ready(), 1);
+	}
+	is_ipv6_ready = previous_ready;
+	fast_ping_exit();
+}
+
 TEST_F(SpeedCheck, response_mode)
 {
 	smartdns::MockServer server_upstream;

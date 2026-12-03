@@ -45,7 +45,6 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	int no_tls_host_verify = 0;
 	const char *group_name = NULL;
 
-	int ttl = 0;
 	/* clang-format off */
 	static struct option long_options[] = {
 		{"drop-packet-latency", required_argument, NULL, 'D'},
@@ -324,7 +323,6 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	server->port = port;
 	server->result_flag = result_flag;
 	server->server_flag = server_flag;
-	server->ttl = ttl;
 	server->drop_packet_latency_ms = drop_packet_latency_ms;
 
 	if (server->type == DNS_SERVER_HTTPS || server->type == DNS_SERVER_HTTP3) {
@@ -345,7 +343,7 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	}
 
 	dns_conf.server_num++;
-	tlog(TLOG_DEBUG, "add server %s, flag: %X, ttl: %d", ip, result_flag, ttl);
+	tlog(TLOG_DEBUG, "add server %s, flag: %X", ip, result_flag);
 
 	if (is_bootstrap_dns) {
 		server->server_flag |= SERVER_FLAG_EXCLUDE_DEFAULT;
