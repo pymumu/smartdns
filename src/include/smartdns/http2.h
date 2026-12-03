@@ -176,6 +176,9 @@ int http2_ctx_want_write(struct http2_ctx *ctx);
  */
 int http2_ctx_is_closed(struct http2_ctx *ctx);
 
+/* The peer sent GOAWAY. Existing streams can finish, but new streams cannot open. */
+int http2_ctx_is_draining(struct http2_ctx *ctx);
+
 /**
  * Stop all I/O on the context: bio_read/bio_write are never called again,
  * pending frames are dropped and streams see the connection as closed.

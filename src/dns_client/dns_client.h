@@ -134,6 +134,7 @@ struct dns_server_info {
 
 	struct dns_server_stats stats;
 	struct list_head conn_stream_list;
+	struct list_head http2_pending_stream_list;
 
 	/* HTTP/2 context - connection level, shared across requests */
 	struct http2_ctx *http2_ctx;
