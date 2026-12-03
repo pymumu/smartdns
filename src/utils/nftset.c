@@ -19,8 +19,9 @@
 #define _GNU_SOURCE
 
 #include "smartdns/lib/nftset.h"
-#include "smartdns/lib/atomic.h"
 #include "smartdns/dns_conf.h"
+#include "smartdns/lib/atomic.h"
+#include "smartdns/lib/hash.h"
 #include "smartdns/tlog.h"
 
 #include <endian.h>
@@ -908,10 +909,9 @@ int nftset_del(const char *familyname, const char *tablename, const char *setnam
 	return ret;
 }
 
-int nftset_add(const char *familyname, const char *tablename, const char *setname, const unsigned char addr[],
-			   int addr_len, unsigned long timeout)
+static int _nftset_add(int nffamily, const char *familyname, const char *tablename, const char *setname,
+					   const unsigned char addr[], int addr_len, unsigned long timeout)
 {
-	int nffamily = _nftset_get_nffamily_from_str(familyname);
 	uint8_t buf[PAYLOAD_MAX];
 	uint8_t addr_end_buff[16] = {0};
 	uint8_t *addr_end = addr_end_buff;
@@ -1052,6 +1052,31 @@ int nftset_add(const char *familyname, const char *tablename, const char *setnam
 		}
 	}
 
+	return ret;
+}
+
+int nftset_add(const char *familyname, const char *tablename, const char *setname, const unsigned char addr[],
+			   int addr_len, unsigned long timeout)
+{
+	enum { LOCK_COUNT = 16 };
+	static pthread_mutex_t locks[LOCK_COUNT] = {
+		[0 ... LOCK_COUNT - 1] = PTHREAD_MUTEX_INITIALIZER,
+	};
+
+	if (addr == NULL || (addr_len != 4 && addr_len != 16)) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	int family = _nftset_get_nffamily_from_str(familyname);
+	uint32_t hash = jhash(addr, addr_len, family);
+	hash = jhash_2words(hash_string(tablename), hash_string(setname), hash);
+	pthread_mutex_t *lock = &locks[hash % LOCK_COUNT];
+
+	/* Serialize the lookup and update for each key, even when they use different netlink sockets. */
+	pthread_mutex_lock(lock);
+	int ret = _nftset_add(family, familyname, tablename, setname, addr, addr_len, timeout);
+	pthread_mutex_unlock(lock);
 	return ret;
 }
 
