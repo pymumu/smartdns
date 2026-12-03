@@ -687,6 +687,7 @@ static void _dns_server_period_run_second(void)
 	sec++;
 
 	_dns_server_tcp_idle_check();
+	_dns_server_expire_pending(get_tick_count());
 	_dns_server_check_need_exit();
 
 	if (sec % IPV6_READY_CHECK_TIME == 0 && is_ipv6_ready == 0) {

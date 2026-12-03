@@ -233,7 +233,7 @@ struct dns_ip_address {
 };
 
 struct dns_request_pending_list {
-	pthread_mutex_t request_list_lock;
+	unsigned long created;
 	unsigned short qtype;
 	char domain[DNS_MAX_CNAME_LEN];
 	uint32_t server_flags;
