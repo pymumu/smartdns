@@ -270,24 +270,31 @@ static int _conf_dhcp_lease_reload(struct dns_conf_dhcp_lease_source *lease)
 	return 0;
 }
 
+static pthread_mutex_t hosts_update_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int dns_server_check_update_hosts(void)
 {
 	time_t now = 0;
 	int hosts_updated = 0;
 
+	pthread_mutex_lock(&hosts_update_lock);
 	time(&now);
 	/* Check hosts independently: a lease change must not bypass their settling period. */
 	hosts_updated = _conf_hosts_file_update(now) == 0;
 	if (_conf_dhcp_lease_need_update(&dns_conf_dnsmasq_lease, now) != 0 &&
 		_conf_dhcp_lease_need_update(&dns_conf_odhcpd_lease, now) != 0 && !hosts_updated) {
+		pthread_mutex_unlock(&hosts_update_lock);
 		return -1;
 	}
 
+	pthread_rwlock_wrlock(&dns_hosts_lock);
 	_config_ptr_table_destroy(1);
 	_config_host_table_destroy(1);
 
 	_conf_dhcp_lease_reload(&dns_conf_dnsmasq_lease);
 	_conf_dhcp_lease_reload(&dns_conf_odhcpd_lease);
+	pthread_rwlock_unlock(&dns_hosts_lock);
+	pthread_mutex_unlock(&hosts_update_lock);
 
 	return 0;
 }
