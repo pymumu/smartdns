@@ -358,6 +358,9 @@ struct dns_group_table {
 };
 extern struct dns_group_table dns_group_table;
 
+/* Keep hosts-file records separate from DHCP records during reloads. */
+#define DNS_HOSTS_FILE_DYNAMIC 2
+
 struct dns_ptr {
 	struct hlist_node node;
 	char ptr_domain[DNS_MAX_PTR_LEN];

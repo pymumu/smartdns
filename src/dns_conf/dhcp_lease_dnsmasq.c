@@ -273,10 +273,13 @@ static int _conf_dhcp_lease_reload(struct dns_conf_dhcp_lease_source *lease)
 int dns_server_check_update_hosts(void)
 {
 	time_t now = 0;
+	int hosts_updated = 0;
 
 	time(&now);
+	/* Check hosts independently: a lease change must not bypass their settling period. */
+	hosts_updated = _conf_hosts_file_update(now) == 0;
 	if (_conf_dhcp_lease_need_update(&dns_conf_dnsmasq_lease, now) != 0 &&
-		_conf_dhcp_lease_need_update(&dns_conf_odhcpd_lease, now) != 0) {
+		_conf_dhcp_lease_need_update(&dns_conf_odhcpd_lease, now) != 0 && !hosts_updated) {
 		return -1;
 	}
 

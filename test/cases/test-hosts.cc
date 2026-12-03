@@ -22,7 +22,9 @@
 #include "server.h"
 #include "smartdns/util.h"
 #include "gtest/gtest.h"
+#include <fcntl.h>
 #include <fstream>
+#include <sys/stat.h>
 
 class Hosts : public ::testing::Test
 {
@@ -184,4 +186,41 @@ hosts-file /tmp/*.hosts
 	EXPECT_EQ(client.GetAnswer()[0].GetName(), "e.com");
 	EXPECT_EQ(client.GetAnswer()[0].GetTTL(), 600);
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "::");
+}
+
+TEST_F(Hosts, reload_without_restart)
+{
+	smartdns::TempFile hosts;
+	ASSERT_TRUE(hosts.Write("192.0.2.1 reload.test old.test\n"));
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053",
+							   [](smartdns::ServerRequestContext *) { return smartdns::SERVER_REQUEST_SOA; }));
+	ASSERT_TRUE(server.Start("bind 127.0.0.1:60053\nserver 127.0.0.1:61053\nspeed-check-mode none\n"
+							 "cache-size 0\nhosts-file " +
+							 hosts.GetPath() + "\n"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("reload.test A", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	ASSERT_EQ(client.GetAnswer()[0].GetData(), "192.0.2.1");
+
+	std::ofstream(hosts.GetPath()) << "192.0.2.2 reload.test\n";
+	struct timespec times[2] = {{time(nullptr) - 60, 0}, {time(nullptr) - 60, 0}};
+	ASSERT_EQ(utimensat(AT_FDCWD, hosts.GetPath().c_str(), times, 0), 0);
+	bool updated = false;
+	for (int i = 0; i < 75; i++) {
+		std::this_thread::sleep_for(std::chrono::seconds(1));
+		ASSERT_TRUE(client.Query("reload.test A", 60053));
+		if (client.GetAnswerNum() == 1 && client.GetAnswer()[0].GetData() == "192.0.2.2") {
+			updated = true;
+			break;
+		}
+	}
+	ASSERT_TRUE(updated);
+	ASSERT_TRUE(server.IsRunning());
+	ASSERT_TRUE(client.Query("old.test A", 60053));
+	EXPECT_EQ(client.GetAnswerNum(), 0);
+	ASSERT_TRUE(client.Query("-x 192.0.2.2", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "reload.test.");
 }
