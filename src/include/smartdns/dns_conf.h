@@ -421,7 +421,6 @@ struct dns_servers {
 	unsigned short port;
 	unsigned int result_flag;
 	unsigned int server_flag;
-	int ttl;
 	dns_server_type_t type;
 	long long set_mark;
 	unsigned int drop_packet_latency_ms;

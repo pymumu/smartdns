@@ -104,6 +104,7 @@ struct ping_host_struct {
 	atomic_t notified;
 	struct hlist_node addr_node;
 	struct list_head action_list;
+	struct list_head retired_list;
 	FAST_PING_TYPE type;
 
 	void *userptr;
@@ -182,6 +183,7 @@ struct fast_ping_struct {
 
 	pthread_mutex_t map_lock;
 	DECLARE_HASHTABLE(addrmap, 6);
+	struct list_head retired_hosts;
 	DECLARE_HASHTABLE(fake, 6);
 	int fake_ip_num;
 };
@@ -197,6 +199,8 @@ int _fast_ping_get_addr_by_type(PING_TYPE type, const char *ip_str, int port, st
 								FAST_PING_TYPE *out_ping_type);
 
 void tv_sub(struct timeval *out, struct timeval *in);
+
+void _fast_ping_gettime(struct timeval *tv);
 
 int _fast_ping_getdomain(const char *host);
 

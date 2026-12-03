@@ -62,7 +62,7 @@ int _fast_ping_sendping_udp(struct ping_host_struct *ping_host)
 	dns_head.q_qtype = htons(2); /* DNS_T_NS */
 	dns_head.q_qclass = htons(1);
 
-	gettimeofday(&ping_host->last, NULL);
+	_fast_ping_gettime(&ping_host->last);
 	len = sendto(fd, &dns_head, sizeof(dns_head), 0, &ping_host->addr, ping_host->addr_len);
 	if (len != sizeof(dns_head)) {
 		int err = errno;

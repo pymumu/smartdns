@@ -190,10 +190,6 @@ static int _smartdns_prepare_server_flags(struct client_dns_server_flags *flags,
 {
 	memset(flags, 0, sizeof(*flags));
 	switch (server->type) {
-	case DNS_SERVER_UDP: {
-		struct client_dns_server_flag_udp *flag_udp = &flags->udp;
-		flag_udp->ttl = server->ttl;
-	} break;
 	case DNS_SERVER_HTTP3:
 	case DNS_SERVER_HTTPS: {
 		struct client_dns_server_flag_https *flag_http = &flags->https;
@@ -228,6 +224,7 @@ static int _smartdns_prepare_server_flags(struct client_dns_server_flags *flags,
 		safe_strncpy(flag_tls->alpn, server->alpn, DNS_MAX_ALPN_LEN);
 		flag_tls->skip_check_cert = server->skip_check_cert;
 	} break;
+	case DNS_SERVER_UDP:
 	case DNS_SERVER_TCP:
 		break;
 	default:
