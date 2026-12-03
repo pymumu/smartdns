@@ -197,7 +197,7 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 							 &tls_client->tcp.addr, tls_client->tcp.addr_len) != 0) {
 			_dns_server_http2_send_response(stream, 400, "text/plain", "Bad Request", 11);
 			_dns_server_conn_release(&stream_conn->head);
-			goto close_out;
+			return;
 		}
 
 		/* Release our reference (request holds one now) */
@@ -253,7 +253,7 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 	if (event->events & EPOLLOUT) {
 		int loop = 0;
 		while (http2_ctx_want_write(ctx) && loop++ < 10) {
-			if (http2_ctx_poll(ctx, NULL, 0, NULL) < 0) {
+			if (http2_ctx_flush_write(ctx) < 0) {
 				break;
 			}
 		}
