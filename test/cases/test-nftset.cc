@@ -375,8 +375,12 @@ TEST_F(NftSet, LookupTimeoutPreservesAnExistingElement)
 }
 
 extern "C" int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
+thread_local void (*observe_mutex_lock)(pthread_mutex_t *);
 extern "C" int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex)
 {
+	if (observe_mutex_lock != nullptr) {
+		observe_mutex_lock(mutex);
+	}
 	if (refresh_race != nullptr && !long_refresh && !refresh_race->short_ready) {
 		int ret = pthread_mutex_trylock(mutex);
 		if (ret == 0) {
