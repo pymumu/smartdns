@@ -419,6 +419,7 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	memcpy(&server_info->flags, flags, sizeof(server_info->flags));
 	INIT_LIST_HEAD(&server_info->list);
 	INIT_LIST_HEAD(&server_info->conn_stream_list);
+	INIT_LIST_HEAD(&server_info->http2_pending_stream_list);
 
 	if (_dns_client_server_add_ecs(server_info, flags) != 0) {
 		tlog(TLOG_ERROR, "add %s ecs failed.", server_ip);

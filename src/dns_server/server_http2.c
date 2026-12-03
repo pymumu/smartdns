@@ -254,7 +254,7 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 		int loop = 0;
 		while (http2_ctx_want_write(ctx) && loop++ < 10) {
 			if (http2_ctx_flush_write(ctx) < 0) {
-				break;
+				return -1;
 			}
 		}
 	}
