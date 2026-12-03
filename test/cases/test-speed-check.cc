@@ -31,6 +31,7 @@ class SpeedCheck : public ::testing::Test
 	virtual void TearDown() {}
 };
 
+#include "dns_conf/speed_check_mode.h"
 #include "dns_server/dualstack.h"
 #include "dns_server/request.h"
 #include "dns_server/speed_check.h"
@@ -464,4 +465,13 @@ domain-rules /b.com/ -c ping
 	EXPECT_EQ(client.GetAnswer()[0].GetTTL(), 600);
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
 	EXPECT_EQ(client.GetAnswer()[1].GetData(), "5.6.7.8");
+}
+TEST_F(SpeedCheck, InvalidModePreservesPreviousCheckOrder)
+{
+	struct dns_domain_check_orders orders = {};
+	ASSERT_EQ(_config_speed_check_mode_parser(&orders, "tcp:6001,tcp:6002"), 0);
+	EXPECT_EQ(_config_speed_check_mode_parser(&orders, "tcp:9001,unknown"), -1);
+	EXPECT_EQ(orders.orders[0].type, DOMAIN_CHECK_TCP);
+	EXPECT_EQ(orders.orders[0].tcp_port, 6001);
+	EXPECT_EQ(orders.orders[1].tcp_port, 6002);
 }

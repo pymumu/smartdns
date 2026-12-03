@@ -27,6 +27,10 @@ struct dns_conf_group_info *dns_conf_current_group_info;
 struct dns_conf_group_info *dns_conf_default_group_info;
 static LIST_HEAD(dns_conf_group_info_list);
 
+static struct dns_conf_group *_config_rule_group_alloc(const char *name);
+static void _config_rule_group_publish(struct dns_conf_group *group);
+static void _config_rule_group_free(struct dns_conf_group *group);
+
 struct dns_conf_rule dns_conf_rule;
 
 int _config_rule_group_init(void)
@@ -230,18 +234,24 @@ static int _config_rule_group_setup_value(struct dns_conf_group_info *group_info
 		tlog(TLOG_WARN, "malloc qtype soa table failed.");
 		return -1;
 	}
-	group_rule->soa_table = soa_table;
+	uint8_t *old_table = group_rule->soa_table;
 
 	if (parent_group != NULL) {
 		/* copy parent group data. */
 		memcpy(&group_rule->copy_data_section_begin, &parent_group->copy_data_section_begin,
 			   offsetof(struct dns_conf_group, copy_data_section_end) -
 				   offsetof(struct dns_conf_group, copy_data_section_begin));
-		memcpy(group_rule->soa_table, parent_group->soa_table, soa_talbe_size);
-		art_iter(&parent_group->domain_rule.tree, _config_domain_rule_iter_copy, &group_rule->domain_rule.tree);
+		memcpy(soa_table, parent_group->soa_table, soa_talbe_size);
+		if (parent_group != group_rule) {
+			art_iter(&parent_group->domain_rule.tree, _config_domain_rule_iter_copy, &group_rule->domain_rule.tree);
+		}
+		group_rule->soa_table = soa_table;
+		free(old_table);
 		return 0;
 	}
 
+	group_rule->soa_table = soa_table;
+	free(old_table);
 	memcpy(&group_rule->check_orders, &dns_conf.default_check_orders, sizeof(group_rule->check_orders));
 	group_rule->dualstack_ip_selection = 1;
 	group_rule->dns_dualstack_ip_selection_threshold = 10;
@@ -265,6 +275,7 @@ int _config_current_group_push(const char *group_name, const char *inherit_group
 {
 	struct dns_conf_group_info *group_info = NULL;
 	struct dns_conf_group *group_rule = NULL;
+	int is_new = 0;
 
 	group_info = zalloc(1, sizeof(*group_info));
 	if (group_info == NULL) {
@@ -285,19 +296,25 @@ int _config_current_group_push(const char *group_name, const char *inherit_group
 	memset(group_info, 0, sizeof(*group_info));
 	group_info->inherit_group = inherit_group_name;
 	INIT_LIST_HEAD(&group_info->list);
-	list_add_tail(&group_info->list, &dns_conf_group_info_list);
 
 	group_rule = _config_rule_group_get(group_name);
 	if (group_rule == NULL) {
-		group_rule = _config_rule_group_new(group_name);
+		group_rule = _config_rule_group_alloc(group_name);
 		if (group_rule == NULL) {
 			goto errout;
 		}
+		is_new = 1;
 	}
 
 	group_info->group_name = group_name;
 	group_info->rule = group_rule;
-	_config_rule_group_setup_value(group_info);
+	if (_config_rule_group_setup_value(group_info) != 0) {
+		goto errout;
+	}
+	if (is_new) {
+		_config_rule_group_publish(group_rule);
+	}
+	list_add_tail(&group_info->list, &dns_conf_group_info_list);
 
 	dns_conf_current_group_info = group_info;
 	if (dns_conf_default_group_info == NULL) {
@@ -307,6 +324,9 @@ int _config_current_group_push(const char *group_name, const char *inherit_group
 	return 0;
 
 errout:
+	if (is_new) {
+		_config_rule_group_free(group_rule);
+	}
 	if (group_info) {
 		free(group_info);
 	}
@@ -388,10 +408,9 @@ struct dns_conf_group *dns_server_get_default_rule_group(void)
 	return dns_conf_rule.default_conf;
 }
 
-struct dns_conf_group *_config_rule_group_new(const char *group_name)
+static struct dns_conf_group *_config_rule_group_alloc(const char *group_name)
 {
 	struct dns_conf_group *rule_group = NULL;
-	uint32_t key = 0;
 
 	if (group_name == NULL) {
 		return NULL;
@@ -409,23 +428,35 @@ struct dns_conf_group *_config_rule_group_new(const char *group_name)
 	rule_group->address_rule.ipv4 = New_Radix();
 	rule_group->address_rule.ipv6 = New_Radix();
 
-	key = hash_string(group_name);
-	hash_add(dns_conf_rule.group, &rule_group->node, key);
-	dns_conf_rule.group_num++;
-
+	if (rule_group->address_rule.ipv4 == NULL || rule_group->address_rule.ipv6 == NULL) {
+		_config_rule_group_free(rule_group);
+		return NULL;
+	}
 	return rule_group;
 }
 
-static void _config_rule_group_remove(struct dns_conf_group *rule_group)
+static void _config_rule_group_publish(struct dns_conf_group *group)
 {
-	hlist_del_init(&rule_group->node);
+	hash_add(dns_conf_rule.group, &group->node, hash_string(group->group_name));
+	dns_conf_rule.group_num++;
+}
+
+struct dns_conf_group *_config_rule_group_new(const char *name)
+{
+	struct dns_conf_group *group = _config_rule_group_alloc(name);
+	if (group != NULL) {
+		_config_rule_group_publish(group);
+	}
+	return group;
+}
+
+static void _config_rule_group_free(struct dns_conf_group *rule_group)
+{
 	art_iter(&rule_group->domain_rule.tree, _config_domain_iter_free, NULL);
 	art_tree_destroy(&rule_group->domain_rule.tree);
 	Destroy_Radix(rule_group->address_rule.ipv4, _config_ip_iter_free, NULL);
 	Destroy_Radix(rule_group->address_rule.ipv6, _config_ip_iter_free, NULL);
 	free(rule_group->soa_table);
-	dns_conf_rule.group_num--;
-
 	free(rule_group);
 }
 
@@ -437,7 +468,9 @@ void _config_rule_group_destroy(void)
 
 	hash_for_each_safe(dns_conf_rule.group, i, tmp, group, node)
 	{
-		_config_rule_group_remove(group);
+		hlist_del_init(&group->node);
+		dns_conf_rule.group_num--;
+		_config_rule_group_free(group);
 	}
 
 	dns_conf_rule.default_conf = NULL;
