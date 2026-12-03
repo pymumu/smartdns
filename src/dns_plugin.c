@@ -56,7 +56,7 @@ struct dns_plugins {
 	DECLARE_HASHTABLE(plugin, 4);
 };
 
-static struct dns_plugins plugins;
+static struct dns_plugins plugins = {.lock = PTHREAD_RWLOCK_INITIALIZER};
 static atomic_t is_plugin_init = ATOMIC_INIT(0);
 
 int smartdns_plugin_func_server_recv(struct dns_packet *packet, unsigned char *inpacket, int inpacket_len,
@@ -270,6 +270,13 @@ static int _dns_plugin_load_library(struct dns_plugin *plugin)
 		goto errout;
 	}
 
+	/* Init can register callbacks used until the host's worker threads stop. */
+	void *pinned = dlopen(plugin->file, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE);
+	if (pinned == NULL) {
+		goto errout;
+	}
+	dlclose(pinned);
+
 	conf_getopt_reset();
 	int ret = init_func(plugin);
 	conf_getopt_reset();
@@ -353,18 +360,32 @@ int dns_plugin_add(const char *plugin_file, int argc, const char *args, int args
 	struct dns_plugin *plugin = NULL;
 	const char *plugin_args = NULL;
 
-	plugin = _dns_plugin_new(plugin_file);
-	if (!plugin) {
-		tlog(TLOG_ERROR, "add plugin %s failed", plugin_file);
+	if (plugin_file == NULL || argc < 0 || argc > DNS_PLUGIN_MAX_ARGS || args_len < 0 ||
+		(size_t)args_len > sizeof(plugin->args) || (args_len != 0 && args == NULL)) {
 		return -1;
 	}
 
-	memcpy(plugin->args, args, PATH_MAX - 1);
+	plugin = _dns_plugin_new(plugin_file);
+	if (plugin == NULL) {
+		return -1;
+	}
+
+	if (args_len > 0) {
+		memcpy(plugin->args, args, args_len);
+	}
 	plugin->argc = argc;
 	plugin_args = plugin->args;
-	for (int i = 0; i < argc && i < DNS_PLUGIN_MAX_ARGS; i++) {
+	const char *end = plugin_args + args_len;
+	for (int i = 0; i < argc; i++) {
+		const char *nul = memchr(plugin_args, '\0', end - plugin_args);
+		if (nul == NULL) {
+			goto errout;
+		}
 		plugin->argv[i] = (char *)plugin_args;
-		plugin_args += strlen(plugin_args) + 1;
+		plugin_args = nul + 1;
+	}
+	if (plugin_args != end) {
+		goto errout;
 	}
 
 	if (_dns_plugin_load_library(plugin) != 0) {
@@ -375,9 +396,7 @@ int dns_plugin_add(const char *plugin_file, int argc, const char *args, int args
 
 	return 0;
 errout:
-	if (plugin) {
-		_dns_plugin_remove(plugin);
-	}
+	free(plugin);
 	return -1;
 }
 
@@ -439,10 +458,6 @@ int dns_server_plugin_init(void)
 
 	hash_init(plugins.plugin);
 	INIT_LIST_HEAD(&plugins.list);
-	if (pthread_rwlock_init(&plugins.lock, NULL) != 0) {
-		tlog(TLOG_ERROR, "init plugin rwlock failed.");
-		return -1;
-	}
 	atomic_set(&is_plugin_init, 1);
 	return 0;
 }
@@ -453,11 +468,9 @@ void dns_server_plugin_exit(void)
 		return;
 	}
 
+	atomic_set(&is_plugin_init, 0);
 	_dns_plugin_remove_all_ops();
 	_dns_plugin_remove_all();
-
-	pthread_rwlock_destroy(&plugins.lock);
-	atomic_set(&is_plugin_init, 0);
 	return;
 }
 

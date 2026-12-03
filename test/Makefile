@@ -17,6 +17,7 @@
 SMARTDNS_SRC_DIR=../src
 
 BIN=test.bin
+STARTUP_PLUGIN=target/startup-plugin.so
 SMARTDNS_TEST_LIB=$(SMARTDNS_SRC_DIR)/libsmartdns-test.a
 
 CXXFLAGS += -g
@@ -60,8 +61,12 @@ LDFLAGS += $(EXTRA_LDFLAGS)
 
 all: $(BIN)
 
-$(BIN) : $(OBJS) $(SMARTDNS_TEST_LIB)
+$(BIN) : $(OBJS) $(SMARTDNS_TEST_LIB) | $(STARTUP_PLUGIN)
 	$(CC) $^  -o $@ $(LDFLAGS)
+
+$(STARTUP_PLUGIN): cases/fixtures/startup-plugin.c
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(SMARTDNS_SRC_DIR)/include -fPIC -shared $< -o $@
 
 test: $(BIN)
 	./$(BIN)
@@ -70,5 +75,5 @@ $(SMARTDNS_TEST_LIB):
 	$(MAKE) DEBUG=1 WITH_ZLIB=$(WITH_ZLIB) -C $(SMARTDNS_SRC_DIR) libsmartdns-test.a
 
 clean:
-	$(RM) $(OBJS) $(BIN)
+	$(RM) $(OBJS) $(BIN) $(STARTUP_PLUGIN)
 	$(MAKE) -C $(SMARTDNS_SRC_DIR) clean
