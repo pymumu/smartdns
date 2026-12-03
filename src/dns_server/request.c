@@ -534,6 +534,24 @@ errout:
 	return NULL;
 }
 
+void _dns_server_request_wait_inc(struct dns_request *request)
+{
+	pthread_mutex_lock(&request->ip_map_lock);
+	request->request_wait++;
+	pthread_mutex_unlock(&request->ip_map_lock);
+}
+
+int _dns_server_request_wait_dec(struct dns_request *request, int *ip_num)
+{
+	pthread_mutex_lock(&request->ip_map_lock);
+	if (ip_num != NULL) {
+		*ip_num = atomic_read(&request->ip_map_num);
+	}
+	int request_wait = request->request_wait--;
+	pthread_mutex_unlock(&request->ip_map_lock);
+	return request_wait;
+}
+
 void _dns_server_query_end(struct dns_request *request)
 {
 	int ip_num = 0;
@@ -547,11 +565,7 @@ void _dns_server_query_end(struct dns_request *request)
 		request->ip_ttl = _dns_server_get_conf_ttl(request, DNS_SERVER_ADDR_TTL);
 	}
 
-	pthread_mutex_lock(&request->ip_map_lock);
-	ip_num = atomic_read(&request->ip_map_num);
-	request_wait = request->request_wait;
-	request->request_wait--;
-	pthread_mutex_unlock(&request->ip_map_lock);
+	request_wait = _dns_server_request_wait_dec(request, &ip_num);
 
 	/* Not need to wait check result if only has one ip address */
 	if (ip_num <= 1 && request_wait == 1) {

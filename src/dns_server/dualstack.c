@@ -280,10 +280,10 @@ int _dns_server_query_dualstack(struct dns_request *request)
 	_dns_server_request_get(request);
 	request_dualstack->dualstack_request = request;
 	_dns_server_request_set_callback(request_dualstack, dns_server_dualstack_callback, request);
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	ret = _dns_server_do_query(request_dualstack, 0);
 	if (ret != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		tlog(TLOG_DEBUG, "do query %s type %d failed.\n", request->domain, qtype);
 		goto errout;
 	}

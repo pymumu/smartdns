@@ -80,12 +80,12 @@ void _dns_server_process_ip_rule_cname(struct dns_request *request)
 		return;
 	}
 	child_request->no_ip_rule_cname = 1;
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	if (_dns_server_do_query(child_request, 0) == 0) {
 		_dns_server_request_release_complete(child_request, 0);
 		return;
 	}
-	request->request_wait--;
+	_dns_server_request_wait_dec(request, NULL);
 	request->child_request = NULL;
 	_dns_server_request_release(child_request);
 }
@@ -246,10 +246,10 @@ int _dns_server_process_cname(struct dns_request *request)
 		child_request->dns_group_name[0] = '\0';
 	}
 
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	ret = _dns_server_do_query(child_request, 0);
 	if (ret != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		tlog(TLOG_ERROR, "do query %s type %d failed.\n", request->domain, request->qtype);
 		goto errout;
 	}

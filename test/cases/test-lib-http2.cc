@@ -1497,6 +1497,46 @@ TEST_F(LIBHTTP2, DataAfterLocallyClosedStreamDoesNotFailConnection)
 	http2_ctx_close(ctx);
 }
 
+TEST_F(LIBHTTP2, OversizedBodyReturnsConnectionCreditAndReleasesSlot)
+{
+	struct http2_settings settings = {};
+	settings.max_concurrent_streams = 1;
+	settings.recv_body_limit = 4;
+	auto *ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &settings);
+	ASSERT_NE(ctx, nullptr);
+
+	const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+	ASSERT_EQ(write(client_sock, preface, sizeof(preface) - 1), sizeof(preface) - 1);
+	WriteClientFrame(0x04, 0, 0, nullptr, 0);
+	ASSERT_EQ(http2_ctx_handshake(ctx), 1);
+	uint8_t output[128];
+	ASSERT_GT(read(client_sock, output, sizeof(output)), 0); // Drain SETTINGS and ACK.
+
+	const uint8_t headers[] = {0x83, 0x84, 0x86}; // POST / over HTTP.
+	const uint8_t body[] = {1, 2, 3, 4};
+	WriteClientFrame(0x01, 0x04, 1, headers, sizeof(headers));
+	WriteClientFrame(0x00, 0, 1, body, 1);
+	ASSERT_EQ(http2_ctx_poll(ctx, nullptr, 0, nullptr), HTTP2_ERR_EAGAIN);
+	ASSERT_EQ(read(client_sock, output, sizeof(output)), 26); // Two WINDOW_UPDATEs.
+
+	WriteClientFrame(0x00, 0, 1, body, sizeof(body));
+	WriteClientFrame(0x00, 0x01, 1, body, 2); // DATA already in flight when reset.
+	WriteClientFrame(0x01, 0x05, 3, headers, sizeof(headers));
+	auto *stream = http2_ctx_accept_stream(ctx);
+	ASSERT_EQ(http2_stream_get_id(stream), 3);
+	const uint8_t expected[] = {
+		0, 0, 4, 0x03, 0, 0, 0, 0, 1, 0, 0, 0, 11, // RST_STREAM, ENHANCE_YOUR_CALM
+		0, 0, 4, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 4,  // Connection WINDOW_UPDATE
+		0, 0, 4, 0x03, 0, 0, 0, 0, 1, 0, 0, 0, 5,  // RST_STREAM, STREAM_CLOSED
+		0, 0, 4, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 2,  // Connection WINDOW_UPDATE
+	};
+	ASSERT_EQ(read(client_sock, output, sizeof(output)), sizeof(expected));
+	EXPECT_EQ(memcmp(output, expected, sizeof(expected)), 0);
+
+	http2_stream_close(stream);
+	http2_ctx_close(ctx);
+}
+
 TEST_F(LIBHTTP2, DataOnIdleStreamFailsProtocol)
 {
 	struct http2_ctx *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);

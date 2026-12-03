@@ -43,6 +43,8 @@ struct http2_settings {
 	int pending_send_timeout_sec;
 	/* Max total received body bytes buffered per connection (0 = use default 4MB, -1 = unlimited). */
 	int max_conn_recv_body_bytes;
+	/* Maximum received and decompressed body size in bytes. 0 uses the default. */
+	int recv_body_limit;
 };
 
 /* Error codes */

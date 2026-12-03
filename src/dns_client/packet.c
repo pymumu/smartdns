@@ -18,6 +18,7 @@
 
 #include "packet.h"
 
+#include "ecs.h"
 #include "smartdns/util.h"
 
 int _dns_client_setup_server_packet(struct dns_server_info *server_info, struct dns_query_struct *query,
@@ -28,23 +29,14 @@ int _dns_client_setup_server_packet(struct dns_server_info *server_info, struct 
 	struct dns_packet *packet = (struct dns_packet *)packet_buff;
 	struct dns_head head;
 	int encode_len = 0;
-	int repack = 0;
-	int hitchhiking = 0;
+	bool server_ecs = server_info->ecs_ipv4.enable || server_info->ecs_ipv6.enable;
+	bool hitchhiking = (server_info->flags.server_flag & SERVER_FLAG_HITCHHIKING) != 0;
+	bool keepalive = server_info->flags.tcp_keepalive > 0;
 
 	*packet_data = default_packet;
 	*packet_data_len = default_packet_len;
 
-	if (server_info->ecs_ipv4.enable == true || server_info->ecs_ipv6.enable == true) {
-		repack = 1;
-	}
-
-	if ((server_info->flags.server_flag & SERVER_FLAG_HITCHHIKING) != 0) {
-		hitchhiking = 1;
-		repack = 1;
-	}
-
-	if (repack == 0) {
-		/* no need to encode packet */
+	if (!server_ecs && !hitchhiking && !keepalive) {
 		return 0;
 	}
 
@@ -64,7 +56,7 @@ int _dns_client_setup_server_packet(struct dns_server_info *server_info, struct 
 		return -1;
 	}
 
-	if (hitchhiking != 0 && dns_add_domain(packet, "-", query->qtype, DNS_C_IN) != 0) {
+	if (hitchhiking && dns_add_domain(packet, "-", query->qtype, DNS_C_IN) != 0) {
 		tlog(TLOG_ERROR, "add domain to packet failed.");
 		return -1;
 	}
@@ -80,7 +72,7 @@ int _dns_client_setup_server_packet(struct dns_server_info *server_info, struct 
 		dns_set_OPT_option(packet, DNS_OPT_FLAG_DO);
 	}
 
-	if (server_info->flags.tcp_keepalive > 0) {
+	if (keepalive) {
 		dns_add_OPT_TCP_KEEPALIVE(packet, server_info->flags.tcp_keepalive);
 	}
 
@@ -94,6 +86,12 @@ int _dns_client_setup_server_packet(struct dns_server_info *server_info, struct 
 		} else if (server_info->ecs_ipv4.enable) {
 			dns_add_OPT_ECS(packet, &server_info->ecs_ipv4.ecs);
 		}
+	}
+
+	/* Keep the query ECS when keepalive is the only reason to repack. */
+	if (!server_ecs && !hitchhiking && _dns_client_dns_add_ecs(query, packet) != 0) {
+		tlog(TLOG_ERROR, "add ecs failed.");
+		return -1;
 	}
 
 	/* encode packet */
