@@ -133,6 +133,7 @@ void _dns_server_close_socket_server(void)
 	struct dns_server_conn_head *conn = NULL;
 	struct dns_server_conn_head *tmp = NULL;
 
+	pthread_mutex_lock(&server.conn_list_lock);
 	list_for_each_entry_safe(conn, tmp, &server.conn_list, list)
 	{
 		switch (conn->type) {
@@ -155,6 +156,7 @@ void _dns_server_close_socket_server(void)
 			break;
 		}
 	}
+	pthread_mutex_unlock(&server.conn_list_lock);
 }
 
 void _dns_server_client_touch(struct dns_server_conn_head *conn)
