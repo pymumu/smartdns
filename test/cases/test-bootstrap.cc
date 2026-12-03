@@ -17,11 +17,16 @@
  */
 
 #include "client.h"
-#include "smartdns/dns.h"
-#include "smartdns/dns_client.h"
 #include "include/utils.h"
 #include "server.h"
+#include "smartdns/dns.h"
+#include "smartdns/dns_client.h"
 #include "gtest/gtest.h"
+#include <chrono>
+#include <thread>
+
+#include "dns_client/group.h"
+#include "dns_client/server_info.h"
 
 class BootStrap : public ::testing::Test
 {
@@ -81,4 +86,47 @@ TEST_F(BootStrap, RemovingAnUpstreamLeavesOtherGroupsUsable)
 	EXPECT_EQ(dns_client_remove_server("127.0.0.1", 62054, DNS_SERVER_UDP), -1);
 	EXPECT_EQ(dns_client_remove_group("retire-test"), 0);
 	EXPECT_EQ(dns_client_remove_server("127.0.0.1", 62053, DNS_SERVER_UDP), 0);
+}
+
+static thread_local struct dns_server_info **retire_during_add;
+
+extern "C" int __real__dns_client_add_to_group(const char *, struct dns_server_info *);
+extern "C" int __wrap__dns_client_add_to_group(const char *group, struct dns_server_info *upstream)
+{
+	if (retire_during_add != nullptr) {
+		*retire_during_add = upstream;
+		/* Two pins let the test detect a lost reference without touching freed memory. */
+		dns_client_server_info_get(upstream);
+		dns_client_server_info_get(upstream);
+		EXPECT_EQ(dns_client_remove_server(upstream->ip, upstream->port, upstream->type), 0);
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while (atomic_read(&upstream->refcnt) > 3 && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::yield();
+		}
+		EXPECT_EQ(atomic_read(&upstream->refcnt), 3);
+	}
+	return __real__dns_client_add_to_group(group, upstream);
+}
+
+TEST_F(BootStrap, AddRollbackDoesNotReleaseRetiredUpstream)
+{
+	ASSERT_EQ(dns_client_init(), 0);
+	Defer
+	{
+		dns_client_exit();
+	};
+	struct dns_server_info *upstream = nullptr;
+	retire_during_add = &upstream;
+	struct client_dns_server_flags flags = {};
+	int ret = dns_client_add_server("127.0.0.1", 62054, DNS_SERVER_UDP, &flags);
+	retire_during_add = nullptr;
+
+	EXPECT_EQ(ret, -1);
+	ASSERT_NE(upstream, nullptr);
+	int refs = atomic_read(&upstream->refcnt);
+	EXPECT_EQ(refs, 2);
+	for (int i = 0; i < (std::min)(refs, 2); i++) {
+		dns_client_server_info_release(upstream);
+	}
+	EXPECT_EQ(dns_client_remove_server("127.0.0.1", 62054, DNS_SERVER_UDP), -1);
 }

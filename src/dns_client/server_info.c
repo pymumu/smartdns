@@ -188,10 +188,13 @@ static void _dns_client_server_info_remove(struct dns_server_info *server_info)
 	}
 
 	pthread_mutex_lock(&client.server_list_lock);
-	if (!list_empty(&server_info->list)) {
-		list_del_init(&server_info->list);
-		_dns_server_dec_server_num(server_info);
+	/* Retirement owns the list reference once the server leaves the active list. */
+	if (atomic_read(&server_info->retired) || list_empty(&server_info->list)) {
+		pthread_mutex_unlock(&client.server_list_lock);
+		return;
 	}
+	list_del_init(&server_info->list);
+	_dns_server_dec_server_num(server_info);
 	pthread_mutex_unlock(&client.server_list_lock);
 
 	_dns_client_server_close(server_info);
