@@ -99,12 +99,22 @@ struct fast_ping_fake_ip {
 	int addr_len;
 };
 
+struct fast_ping_notify_event {
+	struct list_head list;
+	struct ping_host_struct *ping_host;
+	FAST_PING_RESULT ping_result;
+	unsigned int seq;
+	int ttl;
+	struct timeval tvresult;
+};
+
 struct ping_host_struct {
 	atomic_t ref;
 	atomic_t notified;
 	struct hlist_node addr_node;
 	struct list_head action_list;
 	struct list_head retired_list;
+	struct fast_ping_notify_event end_event;
 	FAST_PING_TYPE type;
 
 	void *userptr;
@@ -139,14 +149,6 @@ struct ping_host_struct {
 	int fake_time_fd;
 };
 
-struct fast_ping_notify_event {
-	struct list_head list;
-	struct ping_host_struct *ping_host;
-	FAST_PING_RESULT ping_result;
-	unsigned int seq;
-	int ttl;
-	struct timeval tvresult;
-};
 
 struct fast_ping_struct {
 	atomic_t run;
