@@ -49,6 +49,8 @@ enum {
 	HTTP2_ERR_HTTP1 = -5,
 };
 
+#define HTTP2_RST_REFUSED_STREAM 7
+
 /* Convert error code to string */
 const char *http2_error_to_string(int ret);
 
@@ -150,6 +152,9 @@ int http2_ctx_poll(struct http2_ctx *ctx, struct http2_poll_item *items, int max
  */
 int http2_ctx_poll_readable(struct http2_ctx *ctx, struct http2_poll_item *items, int max_items, int *ret_count);
 
+/* Flush queued frames without reading from the connection. */
+int http2_ctx_flush_write(struct http2_ctx *ctx);
+
 /**
  * Check if context wants to read (EAGAIN on last read)
  * @param ctx HTTP/2 context
@@ -219,6 +224,9 @@ void http2_stream_put(struct http2_stream *stream);
  * @return Stream ID or -1 on error
  */
 int http2_stream_get_id(struct http2_stream *stream);
+
+/* Get the peer's reset code, or 0 if no reset was received. */
+uint32_t http2_stream_get_reset_code(struct http2_stream *stream);
 
 /* Header name-value pair for building header lists */
 struct http2_header_pair {

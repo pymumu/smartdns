@@ -74,7 +74,6 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_RST_INTERNAL_ERROR 2
 #define HTTP2_RST_FLOW_CONTROL_ERROR 3
 #define HTTP2_RST_STREAM_CLOSED 5
-#define HTTP2_RST_REFUSED_STREAM 7
 #define HTTP2_RST_COMPRESSION_ERROR 9
 #define HTTP2_RST_ENHANCE_YOUR_CALM 11
 
@@ -131,6 +130,8 @@ struct http2_stream {
 	int end_stream_received;
 	int end_stream_sent;
 	int end_stream_read_handled; /* Flag to track if EOF has been reported to app */
+	int reset_received;
+	uint32_t reset_code;
 	int accepted;                /* Flag to track if stream has been accepted by app */
 	int send_window_size;
 	int recv_window_size;
@@ -463,13 +464,11 @@ static int _http2_get_content_length(struct http2_stream *stream, int *content_l
 	return 0;
 }
 
-static int _http2_check_content_length(struct http2_ctx *ctx, struct http2_stream *stream, uint32_t stream_id,
-									   int body_len, int end_stream)
+static int _http2_invalid_content_length(struct http2_stream *stream, int body_len, int end_stream)
 {
 	int content_length = -1;
 
 	if (_http2_get_content_length(stream, &content_length) != 0) {
-		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_PROTOCOL_ERROR);
 		return 1;
 	}
 
@@ -477,12 +476,7 @@ static int _http2_check_content_length(struct http2_ctx *ctx, struct http2_strea
 		return 0;
 	}
 
-	if (body_len > content_length || (end_stream && body_len != content_length)) {
-		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_PROTOCOL_ERROR);
-		return 1;
-	}
-
-	return 0;
+	return body_len > content_length || (end_stream && body_len != content_length);
 }
 
 static void _http2_mark_stream_reset(struct http2_stream *stream)
@@ -1136,10 +1130,14 @@ static void _http2_ctx_flush_pending_send_bodies(struct http2_ctx *ctx)
 	}
 }
 
-static int _http2_reset_oversized_body(struct http2_stream *stream)
+static int _http2_reset_stream(struct http2_stream *stream, uint32_t error_code)
 {
-	int ret = http2_send_rst_stream(stream->ctx, stream->stream_id, HTTP2_RST_ENHANCE_YOUR_CALM);
+	int ret = http2_send_rst_stream(stream->ctx, stream->stream_id, error_code);
 	_http2_mark_stream_reset(stream);
+	free(stream->body_buffer);
+	stream->body_buffer = NULL;
+	stream->body_buffer_size = 0;
+	_http2_stream_clear_pending_send(stream);
 	_http2_remove_stream(stream, 1);
 	return ret;
 }
@@ -1158,8 +1156,6 @@ static int _http2_return_discarded_data_credit(struct http2_ctx *ctx, int len)
 
 static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const uint8_t *data, int len, uint8_t flags)
 {
-	int ret = 0;
-
 	/* Stream ID 0 is invalid for DATA frames */
 	if (stream_id == 0) {
 		_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
@@ -1203,21 +1199,19 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 	}
 
 	int limit = ctx->settings.recv_body_limit;
-	if (limit > 0 && stream->body_buffer_len + len > limit) {
-		if (_http2_reset_oversized_body(stream) < 0) {
+	int body_len = stream->body_buffer_len + len;
+	if (limit > 0 && body_len > limit) {
+		if (_http2_reset_stream(stream, HTTP2_RST_ENHANCE_YOUR_CALM) < 0) {
 			return -1;
 		}
 		return _http2_return_discarded_data_credit(ctx, len);
 	}
 
-	ret = _http2_check_content_length(ctx, stream, stream_id, stream->body_buffer_len + len,
-									  flags & HTTP2_FLAG_END_STREAM);
-	if (ret > 0) {
-		_http2_mark_stream_reset(stream);
-		return 0;
-	}
-	if (ret < 0) {
-		return -1;
+	if (_http2_invalid_content_length(stream, body_len, flags & HTTP2_FLAG_END_STREAM)) {
+		if (_http2_reset_stream(stream, HTTP2_RST_PROTOCOL_ERROR) < 0) {
+			return -1;
+		}
+		return _http2_return_discarded_data_credit(ctx, len);
 	}
 
 	/* Limit body buffer to 1MB to prevent OOM DOS */
@@ -1446,13 +1440,8 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	}
 
 	if (headers_flags & HTTP2_FLAG_END_STREAM) {
-		int ret = _http2_check_content_length(ctx, stream, stream_id, stream->body_buffer_len, 1);
-		if (ret > 0) {
-			_http2_mark_stream_reset(stream);
-			return 0;
-		}
-		if (ret < 0) {
-			return -1;
+		if (_http2_invalid_content_length(stream, stream->body_buffer_len, 1)) {
+			return _http2_reset_stream(stream, HTTP2_RST_PROTOCOL_ERROR);
 		}
 		stream->end_stream_received = 1;
 		if (stream->state == HTTP2_STREAM_OPEN) {
@@ -1811,8 +1800,11 @@ static int _http2_process_frames(struct http2_ctx *ctx)
 			/* Close the stream */
 			{
 				struct http2_stream *rst_stream = _http2_find_stream(ctx, stream_id);
-				if (rst_stream) {
+				if (rst_stream && !rst_stream->reset_received) {
+					rst_stream->reset_received = 1;
+					rst_stream->reset_code = read_uint32(payload);
 					rst_stream->state = HTTP2_STREAM_CLOSED;
+					_http2_stream_clear_pending_send(rst_stream);
 				}
 			}
 			break;
@@ -2358,7 +2350,8 @@ void http2_stream_close(struct http2_stream *stream)
 		/* Mark stream as closed */
 		stream->state = HTTP2_STREAM_CLOSED;
 		stream->ex_data = NULL;
-		int send_rst = ctx->status >= 0 && !(stream->end_stream_sent && stream->end_stream_received);
+		int send_rst =
+			ctx->status >= 0 && !stream->reset_received && !(stream->end_stream_sent && stream->end_stream_received);
 		if (send_rst) {
 			http2_send_rst_stream(ctx, stream->stream_id, 0); /* NO_ERROR */
 		}
@@ -2371,12 +2364,22 @@ void http2_stream_close(struct http2_stream *stream)
 	http2_stream_put(stream);
 }
 
+int http2_ctx_flush_write(struct http2_ctx *ctx)
+{
+	return _http2_send_frame(ctx, NULL, 0);
+}
+
 int http2_stream_get_id(struct http2_stream *stream)
 {
 	if (!stream) {
 		return -1;
 	}
 	return stream->stream_id;
+}
+
+uint32_t http2_stream_get_reset_code(struct http2_stream *stream)
+{
+	return stream ? stream->reset_code : 0;
 }
 
 int http2_stream_set_request(struct http2_stream *stream, const char *method, const char *path, const char *scheme,
@@ -2802,7 +2805,7 @@ static int http2_try_decompress_body(struct http2_stream *stream)
 		int ret = http2_decompress_data(stream->body_buffer, stream->body_buffer_len, &decompressed, &decompressed_len,
 										is_gzip, limit);
 		if (ret == -EFBIG) {
-			_http2_reset_oversized_body(stream);
+			_http2_reset_stream(stream, HTTP2_RST_ENHANCE_YOUR_CALM);
 			return -1;
 		}
 		if (ret == 0) {
