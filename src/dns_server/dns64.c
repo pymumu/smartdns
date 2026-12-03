@@ -213,10 +213,10 @@ int _dns_server_process_dns64(struct dns_request *request)
 
 	request->dualstack_selection = 0;
 	child_request->prefetch_flags |= PREFETCH_FLAGS_NO_DUALSTACK;
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	int ret = _dns_server_do_query(child_request, 0);
 	if (ret != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		tlog(TLOG_ERROR, "do query %s type %d failed.\n", request->domain, request->qtype);
 		goto errout;
 	}

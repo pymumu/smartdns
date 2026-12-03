@@ -35,6 +35,8 @@ struct http2_settings {
 	/* Local limit advertised for streams initiated by the peer.
 	 * -1 = use default (8192), 0 = unlimited. */
 	int max_concurrent_streams;
+	/* Maximum received and decompressed body size in bytes. 0 uses the default. */
+	int recv_body_limit;
 };
 
 /* Error codes */

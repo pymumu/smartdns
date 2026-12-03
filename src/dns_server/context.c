@@ -800,7 +800,7 @@ static int _dns_result_child_post(struct dns_server_post_context *context)
 	if (context->no_release_parent == 0) {
 		tlog(TLOG_DEBUG, "query %s with child %s done", parent_request->domain, request->domain);
 		request->parent_request = NULL;
-		parent_request->request_wait--;
+		_dns_server_request_wait_dec(parent_request, NULL);
 		_dns_server_request_release(parent_request);
 	}
 

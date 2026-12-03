@@ -375,11 +375,11 @@ int _dns_server_do_query(struct dns_request *request, int skip_notify_event)
 	}
 
 	// Get reference for DNS query
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	_dns_server_request_get(request);
 	if (dns_client_query(request_domain, request->qtype, dns_server_resolve_callback, request, server_group_name,
 						 &options) != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		_dns_server_request_release(request);
 		tlog(TLOG_DEBUG, "send dns request failed.");
 		goto errout;

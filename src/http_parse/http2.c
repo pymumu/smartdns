@@ -76,6 +76,7 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_RST_STREAM_CLOSED 5
 #define HTTP2_RST_REFUSED_STREAM 7
 #define HTTP2_RST_COMPRESSION_ERROR 9
+#define HTTP2_RST_ENHANCE_YOUR_CALM 11
 
 /* HTTP/2 Frame Flags */
 #define HTTP2_FLAG_END_STREAM 0x01
@@ -882,6 +883,9 @@ static struct http2_stream *_http2_create_stream(struct http2_ctx *ctx, uint32_t
 	stream->send_window_size = ctx->send_initial_window_size;
 	stream->recv_window_size = ctx->recv_initial_window_size;
 	stream->body_buffer_size = 8192;
+	if (ctx->settings.recv_body_limit > 0 && ctx->settings.recv_body_limit < stream->body_buffer_size) {
+		stream->body_buffer_size = ctx->settings.recv_body_limit;
+	}
 	stream->body_buffer = zalloc(1, stream->body_buffer_size);
 	if (!stream->body_buffer) {
 		free(stream);
@@ -1132,6 +1136,26 @@ static void _http2_ctx_flush_pending_send_bodies(struct http2_ctx *ctx)
 	}
 }
 
+static int _http2_reset_oversized_body(struct http2_stream *stream)
+{
+	int ret = http2_send_rst_stream(stream->ctx, stream->stream_id, HTTP2_RST_ENHANCE_YOUR_CALM);
+	_http2_mark_stream_reset(stream);
+	_http2_remove_stream(stream, 1);
+	return ret;
+}
+
+static int _http2_return_discarded_data_credit(struct http2_ctx *ctx, int len)
+{
+	if (len > ctx->recv_conn_window_size) {
+		_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+		ctx->status = HTTP2_ERR_PROTOCOL;
+		return -1;
+	}
+
+	/* Discarded DATA only uses connection credit, which is returned immediately. */
+	return len > 0 ? _http2_send_window_update(ctx, 0, len) : 0;
+}
+
 static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const uint8_t *data, int len, uint8_t flags)
 {
 	int ret = 0;
@@ -1147,7 +1171,7 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 	if (!stream) {
 		if (_http2_stream_id_was_seen(ctx, stream_id)) {
 			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_STREAM_CLOSED);
-			return 0;
+			return _http2_return_discarded_data_credit(ctx, len);
 		}
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_PROTOCOL_ERROR);
 		ctx->status = HTTP2_ERR_PROTOCOL;
@@ -1176,6 +1200,14 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 	if (stream->body_buffer_len > INT_MAX - len) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_INTERNAL_ERROR);
 		return -1;
+	}
+
+	int limit = ctx->settings.recv_body_limit;
+	if (limit > 0 && stream->body_buffer_len + len > limit) {
+		if (_http2_reset_oversized_body(stream) < 0) {
+			return -1;
+		}
+		return _http2_return_discarded_data_credit(ctx, len);
 	}
 
 	ret = _http2_check_content_length(ctx, stream, stream_id, stream->body_buffer_len + len,
@@ -1216,6 +1248,9 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 				return -1;
 			}
 			new_size = temp;
+		}
+		if (limit > 0 && new_size > limit) {
+			new_size = limit;
 		}
 		uint8_t *new_buffer = realloc(stream->body_buffer, new_size);
 		if (!new_buffer) {
@@ -1395,6 +1430,10 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	_http2_clear_continuation(ctx);
 
 	if (refuse_stream) {
+		/* DATA may already be in flight for the refused stream. */
+		if (!_http2_is_local_stream_id(ctx, stream_id) && (uint32_t)stream_id > ctx->max_peer_stream_id_seen) {
+			ctx->max_peer_stream_id_seen = stream_id;
+		}
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_REFUSED_STREAM);
 		if (use_tmp_stream) {
 			_http2_free_tmp_stream(&tmp_stream);
@@ -2156,7 +2195,8 @@ static void _http2_ctx_collect_ready_streams(struct http2_ctx *ctx, struct http2
 		 * 1. Has unread body data in buffer, OR
 		 * 2. Stream has ended (all data including headers received)
 		 */
-		int has_body_data = stream->body_buffer_len > stream->body_read_offset;
+		int has_body_data = (ctx->settings.recv_body_limit <= 0 || stream->end_stream_received) &&
+							stream->body_buffer_len > stream->body_read_offset;
 		int stream_ended = (stream->end_stream_received || stream->state == HTTP2_STREAM_CLOSED) && !stream->end_stream_read_handled;
 
 		int readable = has_body_data || stream_ended;
@@ -2644,7 +2684,7 @@ int http2_stream_write_body(struct http2_stream *stream, const uint8_t *data, in
 
 /* Helper function to decompress gzip/deflate data */
 static int http2_decompress_data(const uint8_t *compressed, int compressed_len, uint8_t **decompressed,
-								 int *decompressed_len, int is_gzip)
+								 int *decompressed_len, int is_gzip, int limit)
 {
 #ifdef WITH_ZLIB
 	z_stream strm;
@@ -2659,6 +2699,12 @@ static int http2_decompress_data(const uint8_t *compressed, int compressed_len, 
 	}
 	if (out_size > MAX_DECOMPRESSED_SIZE) {
 		out_size = MAX_DECOMPRESSED_SIZE;
+	}
+	if (limit > 0 && limit < MAX_DECOMPRESSED_SIZE) {
+		/* One extra byte distinguishes an exact fit from an oversized body. */
+		out_size = limit + 1;
+	} else {
+		limit = 0;
 	}
 	uint8_t *out_buf = zalloc(1, out_size);
 	if (!out_buf) {
@@ -2682,7 +2728,7 @@ static int http2_decompress_data(const uint8_t *compressed, int compressed_len, 
 	int total_out = 0;
 	do {
 		/* Ensure we have space in output buffer */
-		if (total_out + 4096 > out_size) {
+		if (limit == 0 && total_out + 4096 > out_size) {
 			int new_size = safe_buffer_size(out_size, 2);
 			if (new_size < 0 || new_size > MAX_DECOMPRESSED_SIZE) {
 				inflateEnd(&strm);
@@ -2703,6 +2749,11 @@ static int http2_decompress_data(const uint8_t *compressed, int compressed_len, 
 		strm.next_out = out_buf + total_out;
 
 		ret = inflate(&strm, Z_NO_FLUSH);
+		if (limit > 0 && strm.total_out > (unsigned int)limit) {
+			inflateEnd(&strm);
+			free(out_buf);
+			return -EFBIG;
+		}
 		if (ret != Z_OK && ret != Z_STREAM_END) {
 			inflateEnd(&strm);
 			free(out_buf);
@@ -2747,8 +2798,14 @@ static int http2_try_decompress_body(struct http2_stream *stream)
 		uint8_t *decompressed = NULL;
 		int decompressed_len = 0;
 
-		if (http2_decompress_data(stream->body_buffer, stream->body_buffer_len, &decompressed, &decompressed_len,
-								  is_gzip) == 0) {
+		int limit = stream->ctx ? stream->ctx->settings.recv_body_limit : 0;
+		int ret = http2_decompress_data(stream->body_buffer, stream->body_buffer_len, &decompressed, &decompressed_len,
+										is_gzip, limit);
+		if (ret == -EFBIG) {
+			_http2_reset_oversized_body(stream);
+			return -1;
+		}
+		if (ret == 0) {
 			/* Replace compressed buffer with decompressed data */
 			free(stream->body_buffer);
 			stream->body_buffer = decompressed;

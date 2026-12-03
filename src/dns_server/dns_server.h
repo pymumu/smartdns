@@ -367,7 +367,7 @@ struct dns_request {
 	 */
 	int passthrough;
 
-	int request_wait;
+	int request_wait; /* Protected by ip_map_lock. */
 	int prefetch;
 	int prefetch_flags;
 

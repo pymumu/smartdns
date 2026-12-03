@@ -534,7 +534,6 @@ static int _http3_parse_headers_payload(struct http_head *http_head, const uint8
 	const char *name = NULL;
 	const char *value = NULL;
 	uint64_t index = -1;
-	int use_huffman = 0;
 	uint8_t b = 0;
 	size_t str_len = 0;
 	int buffer_left_len = 0;
@@ -554,7 +553,6 @@ static int _http3_parse_headers_payload(struct http_head *http_head, const uint8
 
 	while (offset < data_len) {
 		index = -1;
-		use_huffman = 0;
 		name = NULL;
 		value = NULL;
 
@@ -601,16 +599,16 @@ static int _http3_parse_headers_payload(struct http_head *http_head, const uint8
 
 			name = header->name;
 
-			b = data[offset];
-			if ((b & 0x80) > 0) {
-				use_huffman = 1;
+			if (offset >= data_len) {
+				return -1;
 			}
+			int value_huffman = (data[offset] & 0x80) != 0;
 
 			buffer_value = (char *)_http_head_buffer_get_end(http_head);
 			buffer_left_len = _http_head_buffer_left_len(http_head);
 
 			offset_ret = _quic_read_string(data + offset, data_len - offset, buffer_value, buffer_left_len - 1,
-										   &str_len, 7, use_huffman);
+										   &str_len, 7, value_huffman);
 			if (offset_ret < 0) {
 				return offset_ret;
 			}
@@ -623,16 +621,13 @@ static int _http3_parse_headers_payload(struct http_head *http_head, const uint8
 			value = buffer_value;
 		} else if (b & 0x20) {
 			/* literal header without indexing */
-			b = data[offset];
-			if ((b & 0x8) > 0) {
-				use_huffman = 1;
-			}
+			int name_huffman = (b & 0x8) != 0;
 
 			buffer_name = (char *)_http_head_buffer_get_end(http_head);
 			buffer_left_len = _http_head_buffer_left_len(http_head);
 
 			offset_ret = _quic_read_string(data + offset, data_len - offset, buffer_name, buffer_left_len - 1, &str_len,
-										   3, use_huffman);
+										   3, name_huffman);
 			if (offset_ret < 0) {
 				return offset_ret;
 			}
@@ -643,15 +638,15 @@ static int _http3_parse_headers_payload(struct http_head *http_head, const uint8
 			}
 			name = buffer_name;
 
-			b = data[offset];
-			if ((b & 0x80) > 0) {
-				use_huffman = 1;
+			if (offset >= data_len) {
+				return -1;
 			}
+			int value_huffman = (data[offset] & 0x80) != 0;
 
 			buffer_value = (char *)_http_head_buffer_get_end(http_head);
 			buffer_left_len = _http_head_buffer_left_len(http_head);
 			offset_ret = _quic_read_string(data + offset, data_len - offset, buffer_value, buffer_left_len - 1,
-										   &str_len, 7, use_huffman);
+										   &str_len, 7, value_huffman);
 			if (offset_ret < 0) {
 				return offset_ret;
 			}
