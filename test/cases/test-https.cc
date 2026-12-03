@@ -806,3 +806,44 @@ cache-persist no)""");
 	EXPECT_EQ(client.GetAnswer()[0].GetType(), "HTTPS");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1 a.com. alpn=\"h2,h3-19\" port=443 ipv4hint=1.2.3.4 ech=AEX+DQA=");
 }
+
+TEST_F(HTTPS, MinimumTtlWithHintlessRecordInEitherOrder)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_HTTPS) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		bool short_first = request->domain != "long-first.example";
+		int short_ttl = request->domain == "zero-first.example" ? 0 : 30;
+		for (int i = 0; i < 2; i++) {
+			bool short_record = (i == 0) == short_first;
+			struct dns_rr_nested svcparam;
+			dns_add_HTTPS_start(&svcparam, request->response_packet, DNS_RRS_AN, request->domain.c_str(),
+								short_record ? short_ttl : 300, i + 1, ".");
+			if (!short_record) {
+				unsigned char ip[] = {10, 0, 4, 1};
+				unsigned char *addresses[] = {ip};
+				dns_HTTPS_add_ipv4hint(&svcparam, addresses, 1);
+			}
+			dns_add_HTTPS_end(&svcparam);
+		}
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+speed-check-mode none
+rr-ttl-min 0
+)"""));
+
+	smartdns::Client client;
+	for (const auto &[query, ttl] : std::vector<std::pair<const char *, int>>{
+			 {"short-first.example HTTPS", 30}, {"long-first.example HTTPS", 30}, {"zero-first.example HTTPS", 0}}) {
+		ASSERT_TRUE(client.Query(query, 60053));
+		ASSERT_EQ(client.GetAnswerNum(), 2);
+		for (auto &answer : client.GetAnswer()) {
+			EXPECT_EQ(answer.GetTTL(), ttl) << query;
+		}
+	}
+}

@@ -86,15 +86,15 @@ static int _dns_server_process_answer_A_IP(struct dns_request *request, char *cn
 			request->has_ip = 1;
 			request->ip_addr_type = DNS_T_A;
 			memcpy(request->ip_addr, paddr, DNS_RR_A_LEN);
-			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			if (request->qtype != DNS_T_HTTPS) {
+				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			}
 			if (cname[0] != 0 && request->has_cname == 0 && request->conf->dns_force_no_cname == 0) {
 				request->has_cname = 1;
 				safe_strncpy(request->cname, cname, DNS_MAX_CNAME_LEN);
 			}
-		} else {
-			if (ttl < request->ip_ttl) {
-				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-			}
+		} else if (request->qtype != DNS_T_HTTPS && ttl < request->ip_ttl) {
+			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
 		}
 
 		/* Ad blocking result */
@@ -159,15 +159,15 @@ static int _dns_server_process_answer_AAAA_IP(struct dns_request *request, char 
 			request->has_ip = 1;
 			request->ip_addr_type = DNS_T_AAAA;
 			memcpy(request->ip_addr, paddr, DNS_RR_AAAA_LEN);
-			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			if (request->qtype != DNS_T_HTTPS) {
+				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			}
 			if (cname[0] != 0 && request->has_cname == 0 && request->conf->dns_force_no_cname == 0) {
 				request->has_cname = 1;
 				safe_strncpy(request->cname, cname, DNS_MAX_CNAME_LEN);
 			}
-		} else {
-			if (ttl < request->ip_ttl) {
-				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-			}
+		} else if (request->qtype != DNS_T_HTTPS && ttl < request->ip_ttl) {
+			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
 		}
 
 		/* Ad blocking result */
@@ -290,6 +290,7 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	if (https_svcb == NULL) {
 		return -1;
 	}
+	int first_record = list_empty(&request->https_svcb_list);
 	INIT_LIST_HEAD(&https_svcb->list);
 	list_add_tail(&https_svcb->list, &request->https_svcb_list);
 
@@ -302,7 +303,7 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	 * raw TTL here overwrote what earlier records and their hints had set, so the cache, the reply and the
 	 * ipset/nftset timeout of the hint addresses got the raw TTL of whichever record came last. */
 	int ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-	if (request->ip_ttl == 0 || ip_ttl < request->ip_ttl) {
+	if (first_record || ip_ttl < request->ip_ttl) {
 		request->ip_ttl = ip_ttl;
 	}
 
