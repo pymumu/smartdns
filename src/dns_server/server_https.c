@@ -77,7 +77,7 @@ int _dns_server_reply_https(struct dns_request *request, struct dns_server_conn_
 						"Content-Length: %d\r\n"
 						"\r\n",
 						len);
-	if (http_len < 0 || http_len >= DNS_IN_PACKSIZE) {
+	if (http_len < 0 || http_len >= DNS_IN_PACKSIZE || len > DNS_IN_PACKSIZE - http_len) {
 		tlog(TLOG_ERROR, "http header size is invalid.");
 		return -1;
 	}

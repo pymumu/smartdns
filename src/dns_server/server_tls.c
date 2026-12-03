@@ -334,7 +334,7 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 	tls_client->tcp.localaddr_len = sizeof(struct sockaddr_storage);
 	if (_dns_server_epoll_ctl(&tls_client->tcp.head, EPOLL_CTL_ADD, EPOLLIN) != 0) {
 		tlog(TLOG_ERROR, "epoll ctl failed.");
-		return -1;
+		goto errout;
 	}
 
 	if (getsocket_inet(tls_client->tcp.head.fd, (struct sockaddr *)&tls_client->tcp.localaddr,
@@ -370,7 +370,7 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 
 	return 0;
 errout:
-	if (fd > 0) {
+	if (fd >= 0) {
 		close(fd);
 	}
 

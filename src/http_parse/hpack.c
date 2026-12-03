@@ -80,7 +80,7 @@ static const struct hpack_static_entry hpack_static_table[] = {
 
 /* HPACK integer encoding/decoding */
 
-static int hpack_encode_integer(uint64_t value, int prefix_bits, uint8_t *buf, int buf_size)
+int hpack_encode_integer(uint64_t value, int prefix_bits, uint8_t *buf, int buf_size)
 {
 	int max_prefix = (1 << prefix_bits) - 1;
 	int offset = 0;

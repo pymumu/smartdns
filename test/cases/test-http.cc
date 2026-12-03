@@ -20,7 +20,6 @@
 #include "include/utils.h"
 #include "server.h"
 #include "smartdns/dns.h"
-#include "smartdns/http_parse.h"
 #include "smartdns/util.h"
 #include "gtest/gtest.h"
 #include <fstream>
@@ -31,6 +30,8 @@
 #include <cstring>
 #include <vector>
 #include <string>
+
+#include "http_parse/http_parse.h"
 
 class HTTP : public ::testing::Test
 {
@@ -523,4 +524,49 @@ log-level debug
 		ASSERT_TRUE(client.Query(query, &response));
 		EXPECT_TRUE(DnsResponseHasAnswer(response));
 	}
+}
+
+TEST_F(HTTP, Http3LongLiteralHeaderRoundTrips)
+{
+	auto *out = http_head_init(1024, HTTP_VERSION_3_0);
+	ASSERT_NE(out, nullptr);
+	http_head_set_head_type(out, HTTP_HEAD_RESPONSE);
+	http_head_set_httpcode(out, 200, "OK");
+	std::string value(160, 'a');
+	http_head_add_fields(out, "x-long-header", value.c_str());
+	unsigned char wire[1024];
+	int length = http_head_serialize(out, wire, sizeof(wire));
+	http_head_destroy(out);
+	ASSERT_GT(length, 0);
+
+	auto *in = http_head_init(1024, HTTP_VERSION_3_0);
+	ASSERT_NE(in, nullptr);
+	EXPECT_EQ(http_head_parse(in, wire, length), length);
+	EXPECT_STREQ(http_head_get_fields_value(in, "x-long-header"), value.c_str());
+	http_head_destroy(in);
+}
+
+TEST_F(HTTP, Http3RejectsInvalidMessageFramesAtHeader)
+{
+	const unsigned char control[] = {0x04, 0x40, 0x64};
+	const unsigned char early_data[] = {0x00, 0x40, 0x64};
+	const unsigned char oversized_headers[] = {0x01, 0x41, 0x00};
+	for (const auto *frame : {control, early_data, oversized_headers}) {
+		auto *in = http_head_init(128, HTTP_VERSION_3_0);
+		ASSERT_NE(in, nullptr);
+		EXPECT_EQ(http_head_parse(in, frame, 3), frame == oversized_headers ? -3 : -2);
+		http_head_destroy(in);
+	}
+}
+
+TEST_F(HTTP, Http1BodylessRequestLeavesTheNextRequestBuffered)
+{
+	const std::string first = "GET /dns-query?dns=AA HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	const std::string both = first + "GET /dns-query?dns=BB HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	auto *head = http_head_init(1024, HTTP_VERSION_1_1);
+	ASSERT_NE(head, nullptr);
+	head->framed_request = 1;
+	EXPECT_EQ(http_head_parse(head, reinterpret_cast<const unsigned char *>(both.data()), both.size()), (int)first.size());
+	EXPECT_STREQ(http_head_get_params_value(head, "dns"), "AA");
+	http_head_destroy(head);
 }
