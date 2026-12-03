@@ -38,6 +38,7 @@ class SpeedCheck : public ::testing::Test
 #include "smartdns/dns_server.h"
 
 static thread_local int speed_check_connect_error;
+thread_local int (*override_connect)(int, const struct sockaddr *, socklen_t);
 
 extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
 extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t length)
@@ -45,6 +46,9 @@ extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t 
 	if (speed_check_connect_error != 0) {
 		errno = speed_check_connect_error;
 		return -1;
+	}
+	if (override_connect != nullptr) {
+		return override_connect(fd, address, length);
 	}
 	return __real_connect(fd, address, length);
 }

@@ -20,11 +20,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <future>
 #include <linux/neighbour.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "gtest/gtest.h"
 #include "smartdns/util.h"
@@ -142,4 +145,65 @@ TEST(Neighbors, ConcurrentDumpsEachReadTheirOwnReplies)
 	EXPECT_EQ(first.get(), 1);
 	EXPECT_EQ(second.get(), 1);
 	EXPECT_EQ(std::system("ip neigh del 10.199.0.2 dev sdtest0"), 0);
+}
+
+thread_local int (*override_socket)(int, int, int);
+
+extern "C" int __real_socket(int, int, int);
+extern "C" int __wrap_socket(int domain, int type, int protocol)
+{
+	if (override_socket != nullptr) {
+		return override_socket(domain, type, protocol);
+	}
+	return __real_socket(domain, type, protocol);
+}
+
+static thread_local bool opened_neighbor_socket;
+
+TEST(Neighbors, ReusesNetlinkSocketOnDescriptorZero)
+{
+	const char *worker = "SMARTDNS_TEST_NEIGHBOR_FD_ZERO";
+	if (getenv(worker) == nullptr) {
+		pid_t pid = fork();
+		ASSERT_GE(pid, 0);
+		if (pid == 0) {
+			setenv(worker, "1", 1);
+			execl("/proc/self/exe", "test.bin", "--gtest_filter=Neighbors.ReusesNetlinkSocketOnDescriptorZero",
+				  static_cast<char *>(nullptr));
+			_exit(127);
+		}
+		int status = 0;
+		ASSERT_EQ(waitpid(pid, &status, 0), pid);
+		ASSERT_TRUE(WIFEXITED(status));
+		EXPECT_EQ(WEXITSTATUS(status), 0);
+		return;
+	}
+
+	ASSERT_EQ(close(STDIN_FILENO), 0);
+	int pair[2];
+	ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair), 0);
+	ASSERT_EQ(pair[0], STDIN_FILENO);
+	struct nlmsghdr done = {};
+	done.nlmsg_len = sizeof(done);
+	done.nlmsg_type = NLMSG_DONE;
+	for (int sequence : {1, 2}) {
+		done.nlmsg_seq = sequence;
+		ASSERT_EQ(write(pair[1], &done, sizeof(done)), sizeof(done));
+	}
+	override_socket = [](int domain, int, int protocol) {
+		EXPECT_EQ(domain, AF_NETLINK);
+		EXPECT_EQ(protocol, NETLINK_ROUTE);
+		if (opened_neighbor_socket) {
+			errno = EMFILE;
+			return -1;
+		}
+		opened_neighbor_socket = true;
+		return STDIN_FILENO;
+	};
+	auto ignore = [](const uint8_t *, int, const uint8_t *, void *) { return 0; };
+	EXPECT_EQ(netlink_get_neighbors(AF_INET, nullptr, 0, ignore, nullptr), 0);
+	ASSERT_GE(fcntl(STDIN_FILENO, F_GETFD), 0);
+	EXPECT_EQ(netlink_get_neighbors(AF_INET, nullptr, 0, ignore, nullptr), 0);
+	override_socket = nullptr;
+	close(pair[1]);
 }
