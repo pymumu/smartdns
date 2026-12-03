@@ -305,6 +305,7 @@ static int _dns_plugin_unload_library(struct dns_plugin *plugin)
 		ret = plugin->exit_func(plugin);
 		if (ret != 0) {
 			tlog(TLOG_ERROR, "exit plugin %s failed", plugin->file);
+			return ret;
 		}
 	}
 
@@ -337,6 +338,9 @@ static struct dns_plugin *_dns_plugin_new(const char *plugin_file)
 static int _dns_plugin_remove(struct dns_plugin *plugin)
 {
 	int ret = _dns_plugin_unload_library(plugin);
+	if (ret != 0) {
+		return ret;
+	}
 	pthread_rwlock_wrlock(&plugins.lock);
 	hash_del(&plugin->node);
 	pthread_rwlock_unlock(&plugins.lock);
