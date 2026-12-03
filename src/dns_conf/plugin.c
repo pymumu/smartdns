@@ -137,10 +137,15 @@ int _config_plugin(void *data, int argc, char *argv[])
 	}
 	safe_strncpy(plugin->file, file, sizeof(plugin->file) - 1);
 	ptr = plugin->args;
-	ptr_end = plugin->args + sizeof(plugin->args) - 2;
-	for (i = 1; i < argc && ptr < ptr_end; i++) {
-		safe_strncpy(ptr, argv[i], ptr_end - ptr - 1);
-		ptr += strlen(argv[i]) + 1;
+	ptr_end = plugin->args + sizeof(plugin->args);
+	for (i = 1; i < argc; i++) {
+		size_t len = strlen(argv[i]) + 1;
+		if (len > (size_t)(ptr_end - ptr)) {
+			free(plugin);
+			goto errout;
+		}
+		memcpy(ptr, argv[i], len);
+		ptr += len;
 	}
 	plugin->argc = argc - 1;
 	plugin->args_len = ptr - plugin->args;
