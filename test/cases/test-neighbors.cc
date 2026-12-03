@@ -17,10 +17,14 @@
  */
 
 #include <arpa/inet.h>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <future>
 #include <linux/neighbour.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <net/if.h>
 
 #include "gtest/gtest.h"
 #include "smartdns/util.h"
@@ -98,4 +102,44 @@ TEST(Neighbors, ParseNeighborRejectsUnverifiedState)
 	const uint8_t *parsed_mac = nullptr;
 	int address_len = 0;
 	EXPECT_NE(netlink_parse_neighbor(reinterpret_cast<struct nlmsghdr *>(message), &address, &address_len, &parsed_mac), 0);
+}
+
+TEST(Neighbors, ConcurrentDumpsEachReadTheirOwnReplies)
+{
+	if (if_nametoindex("sdtest0") == 0) {
+		GTEST_SKIP() << "requires test/run_isolated.sh";
+	}
+	ASSERT_EQ(std::system("ip neigh replace 10.199.0.2 lladdr 02:00:00:00:00:02 nud permanent dev sdtest0"), 0);
+
+	struct {
+		std::promise<void> entered;
+		std::promise<void> resume;
+	} first_callback;
+	auto entered = first_callback.entered.get_future();
+	auto first = std::async(std::launch::async, [&] {
+		return netlink_get_neighbors(
+			AF_INET, nullptr, 0,
+			[](const uint8_t *, int, const uint8_t *, void *arg) {
+				auto *callback = static_cast<decltype(first_callback) *>(arg);
+				callback->entered.set_value();
+				callback->resume.get_future().wait();
+				return 1;
+			},
+			&first_callback);
+	});
+	EXPECT_EQ(entered.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+	std::promise<void> second_started;
+	auto started = second_started.get_future();
+	auto second = std::async(std::launch::async, [&] {
+		second_started.set_value();
+		return netlink_get_neighbors(
+			AF_INET, nullptr, 0, [](const uint8_t *, int, const uint8_t *, void *) { return 1; }, nullptr);
+	});
+	started.wait();
+	EXPECT_EQ(second.wait_for(std::chrono::milliseconds(150)), std::future_status::timeout);
+	first_callback.resume.set_value();
+	EXPECT_EQ(first.get(), 1);
+	EXPECT_EQ(second.get(), 1);
+	EXPECT_EQ(std::system("ip neigh del 10.199.0.2 dev sdtest0"), 0);
 }
