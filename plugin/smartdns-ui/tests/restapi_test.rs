@@ -715,3 +715,51 @@ fn test_rest_api_cache_domains() {
         assert!(domain.get("ttl_remaining").is_some());
     }
 }
+
+#[test]
+fn test_rest_api_query_log_not_equal_and_default_group() {
+    let mut server = common::TestServer::new();
+    assert!(server.start().is_ok());
+    for (domain, group, qtype) in [
+        ("empty-default.example", "", 1),
+        ("literal-default.example", "default", 28),
+        ("custom.example", "custom", 65),
+    ] {
+        let mut row = server.new_mock_domain_record();
+        row.domain = domain.to_string();
+        row.domain_group = group.to_string();
+        row.domain_type = qtype;
+        server.get_data_server().insert_domain(&row).unwrap();
+    }
+
+    let mut client = common::TestClient::new(&server.get_host());
+    client.login("admin", "password").unwrap();
+    for (filter, expected) in [
+        (
+            "domain_group=default",
+            vec!["empty-default.example", "literal-default.example"],
+        ),
+        (
+            "domain_group=default&domain_group_filter_mode=notEqual",
+            vec!["custom.example"],
+        ),
+        (
+            "domain_type=1&domain_type_filter_mode=notEqual",
+            vec!["custom.example", "literal-default.example"],
+        ),
+        (
+            "domain_type=1&domain_type_filter_mode=notEquals",
+            vec!["custom.example", "literal-default.example"],
+        ),
+    ] {
+        let (code, body) = client.get(&format!("/api/domain?{}", filter)).unwrap();
+        assert_eq!(code, 200, "{body}");
+        let mut domains: Vec<_> = http_api_msg::api_msg_parse_domain_list(&body)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.domain)
+            .collect();
+        domains.sort();
+        assert_eq!(domains, expected, "{filter}");
+    }
+}

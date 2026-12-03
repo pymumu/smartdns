@@ -807,7 +807,7 @@ impl DB {
         if let Some(v) = &param.domain_type {
             let mode = param.domain_type_filter_mode.as_deref().unwrap_or("equals").to_lowercase();
             let op = match mode.as_str() {
-                "notequals" => "<>",
+                "notequal" | "notequals" => "<>",
                 "equals" => "=",
                 _ => return Err("domain_type_filter_mode param error".into()),
             };
@@ -825,12 +825,17 @@ impl DB {
         if let Some(v) = &param.domain_group {
             let mode = param.domain_group_filter_mode.as_deref().unwrap_or("equals").to_lowercase();
             let op = match mode.as_str() {
-                "notequals" => "<>",
+                "notequal" | "notequals" => "<>",
                 "equals" => "=",
                 _ => return Err("domain_group_filter_mode param error".into()),
             };
             if v == "default" {
-                sql_where.push(format!("domain_group {} ''", op));
+                let filter = if op == "=" {
+                    "domain_group IN ('', 'default')"
+                } else {
+                    "domain_group NOT IN ('', 'default')"
+                };
+                sql_where.push(filter.to_string());
             } else {
                 sql_where.push(format!("domain_group {} ?", op));
                 sql_param.push(v.clone());
