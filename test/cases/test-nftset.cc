@@ -16,7 +16,6 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-
 #include "client.h"
 #include "server.h"
 #include "smartdns/lib/nftset.h"
@@ -24,11 +23,15 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cstdio>
+#include <linux/netfilter/nf_tables.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netlink.h>
+#include <poll.h>
 #include <string>
-#include <thread>
-#include <vector>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 /*
  * These tests talk to the kernel's nftables. They need CAP_NET_ADMIN and are skipped otherwise;
@@ -288,4 +291,54 @@ nftset /a.com/#4:inet#smartdns_test#s
 	/* 3 * 100s, the cached answer's TTL, not 3 * 5s */
 	EXPECT_NE(elements.find("10.0.4.1 timeout 5m"), std::string::npos) << elements;
 	EXPECT_NE(elements.find("10.0.4.2 timeout 5m"), std::string::npos) << elements;
+}
+
+namespace
+{
+thread_local bool time_out_element_lookup;
+thread_local bool element_lookup_sent;
+
+bool IsNftMessage(const void *buffer, size_t size, unsigned short type)
+{
+	if (size < sizeof(struct nlmsghdr)) {
+		return false;
+	}
+	struct nlmsghdr header;
+	memcpy(&header, buffer, sizeof(header));
+	return header.nlmsg_type == (NFNL_SUBSYS_NFTABLES << 8 | type);
+}
+} // namespace
+
+extern "C" ssize_t __real_send(int fd, const void *buffer, size_t size, int flags);
+extern "C" ssize_t __wrap_send(int fd, const void *buffer, size_t size, int flags)
+{
+	if (time_out_element_lookup && IsNftMessage(buffer, size, NFT_MSG_GETSETELEM)) {
+		element_lookup_sent = true;
+	}
+	return __real_send(fd, buffer, size, flags);
+}
+
+extern "C" int __real_poll(struct pollfd *fds, nfds_t count, int timeout);
+extern "C" int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+	if (element_lookup_sent) {
+		element_lookup_sent = false;
+		return 0;
+	}
+	return __real_poll(fds, count, timeout);
+}
+
+TEST_F(NftSet, LookupTimeoutPreservesAnExistingElement)
+{
+	ASSERT_EQ(Add("10.0.0.9", 60), 0);
+	const unsigned char ip[] = {10, 0, 0, 9};
+	ASSERT_EXIT(
+		{
+			time_out_element_lookup = true;
+			int ret = nftset_add("inet", "smartdns_test", "s", ip, sizeof(ip), 10);
+			_exit(ret == -1 && errno == ETIMEDOUT && !element_lookup_sent ? 0 : 1);
+		},
+		::testing::ExitedWithCode(0), "");
+	auto elements = Elements();
+	EXPECT_NE(elements.find("10.0.0.9 timeout 1m"), std::string::npos) << elements;
 }
