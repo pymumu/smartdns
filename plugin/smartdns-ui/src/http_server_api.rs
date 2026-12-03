@@ -603,9 +603,9 @@ impl API {
     ///     page_size: u32: Page size <br>
     ///     domain: String: Domain <br>
     ///     domain_type: String: Domain type <br>
-    ///     domain_type_filter_mode: String: Domain type filter mode, equals or notequals <br>
+    ///     domain_type_filter_mode: String: Domain type filter mode, equals or notEqual <br>
     ///     domain_group: String: Domain group <br>
-    ///     domain_group_filter_mode: String: Domain group filter mode, equals or notequals <br>
+    ///     domain_group_filter_mode: String: Domain group filter mode, equals or notEqual <br>
     ///     client: String: Client <br>
     ///     reply_code: String: Reply code <br>
     ///
