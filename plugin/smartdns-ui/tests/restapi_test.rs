@@ -763,3 +763,33 @@ fn test_rest_api_query_log_not_equal_and_default_group() {
         assert_eq!(domains, expected, "{filter}");
     }
 }
+
+#[test]
+fn test_rest_api_raw_query_log_hides_future_rows() {
+    let mut server = common::TestServer::new();
+    assert!(server.start().is_ok());
+    let mut past = server.new_mock_domain_record();
+    past.domain = "past.example".into();
+    past.timestamp -= 60_000;
+    let mut future = past.clone();
+    future.domain = "future.example".into();
+    future.timestamp += 120_000;
+    server
+        .get_data_server()
+        .insert_domain_by_list(&vec![past, future])
+        .unwrap();
+
+    let mut client = common::TestClient::new(&server.get_host());
+    client.login("admin", "password").unwrap();
+    let (code, body) = client.get("/api/domain?page_size=1&order=desc").unwrap();
+    assert_eq!(code, 200);
+    let rows = http_api_msg::api_msg_parse_domain_list(&body).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].domain, "past.example");
+
+    let (code, body) = client.get("/api/domain/count").unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(http_api_msg::api_msg_parse_count(&body).unwrap(), 1);
+    let (code, _) = client.get(&format!("/api/domain/{}", rows[0].id + 1)).unwrap();
+    assert_eq!(code, 404);
+}
