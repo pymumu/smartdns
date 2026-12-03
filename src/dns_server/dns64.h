@@ -27,6 +27,10 @@ extern "C" {
 
 int _dns_server_process_dns64(struct dns_request *request);
 
+#ifdef TEST
+DNS_CHILD_POST_RESULT dns_server_test_dns64_translate(struct dns_request *request, struct dns_request *child);
+#endif
+
 #ifdef __cplusplus
 }
 #endif /*__cplusplus */

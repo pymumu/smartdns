@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #define DNS_CACHE_MAX_HITNUM 6000
@@ -992,7 +993,7 @@ int dns_cache_save(const char *file, int check_lock)
 		goto errout;
 	}
 
-	if (fsync(fd) != 0) {
+	if (fchmod(fd, 0640) != 0 || fsync(fd) != 0) {
 		goto errout;
 	}
 

@@ -997,10 +997,7 @@ void dns_server_exit(void)
 		server.event_fd = -1;
 	}
 
-	if (server.cache_save_pid > 0) {
-		kill(server.cache_save_pid, SIGKILL);
-		server.cache_save_pid = 0;
-	}
+	_dns_server_cache_wait_checkpoint();
 
 	_dns_server_close_socket();
 	_dns_server_local_addr_cache_destroy();
