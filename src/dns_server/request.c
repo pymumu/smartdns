@@ -866,9 +866,6 @@ int _dns_server_request_copy(struct dns_request *request, struct dns_request *fr
 {
 	unsigned long bucket = 0;
 	struct dns_ip_address *addr_map = NULL;
-	struct hlist_node *tmp = NULL;
-	uint32_t key = 0;
-	int addr_len = 0;
 
 	request->rcode = from->rcode;
 
@@ -890,41 +887,18 @@ int _dns_server_request_copy(struct dns_request *request, struct dns_request *fr
 		memcpy(&request->soa, &from->soa, sizeof(request->soa));
 	}
 
-	pthread_mutex_lock(&request->ip_map_lock);
-	hash_for_each_safe(request->ip_map, bucket, tmp, addr_map, node)
-	{
-		hash_del(&addr_map->node);
-		free(addr_map);
-	}
-	pthread_mutex_unlock(&request->ip_map_lock);
+	_dns_ip_address_clear(request);
 
 	pthread_mutex_lock(&from->ip_map_lock);
-	hash_for_each_safe(from->ip_map, bucket, tmp, addr_map, node)
+	hash_for_each(from->ip_map, bucket, addr_map, node)
 	{
-		struct dns_ip_address *new_addr_map = NULL;
-
-		if (addr_map->addr_type == DNS_T_A) {
-			addr_len = DNS_RR_A_LEN;
-		} else if (addr_map->addr_type == DNS_T_AAAA) {
-			addr_len = DNS_RR_AAAA_LEN;
-		} else {
+		if (addr_map->addr_type != DNS_T_A && addr_map->addr_type != DNS_T_AAAA) {
 			continue;
 		}
-
-		new_addr_map = malloc(sizeof(struct dns_ip_address));
-		if (new_addr_map == NULL) {
-			tlog(TLOG_ERROR, "malloc failed.\n");
+		if (_dns_ip_address_copy(request, addr_map) != 0) {
 			pthread_mutex_unlock(&from->ip_map_lock);
 			return -1;
 		}
-
-		memcpy(new_addr_map, addr_map, sizeof(struct dns_ip_address));
-		new_addr_map->ping_time = addr_map->ping_time;
-		key = jhash(new_addr_map->ip_addr, addr_len, 0);
-		key = jhash(&addr_map->addr_type, sizeof(addr_map->addr_type), key);
-		pthread_mutex_lock(&request->ip_map_lock);
-		hash_add(request->ip_map, &new_addr_map->node, key);
-		pthread_mutex_unlock(&request->ip_map_lock);
 	}
 	pthread_mutex_unlock(&from->ip_map_lock);
 

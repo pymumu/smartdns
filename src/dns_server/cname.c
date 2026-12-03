@@ -115,7 +115,9 @@ static int _dns_server_has_exact_local_record(struct dns_request *request)
 static DNS_CHILD_POST_RESULT _dns_server_process_cname_callback(struct dns_request *request,
 																struct dns_request *child_request, int is_first_resp)
 {
-	_dns_server_request_copy(request, child_request);
+	if (_dns_server_request_copy(request, child_request) != 0) {
+		return DNS_CHILD_POST_FAIL;
+	}
 	if (child_request->rcode == DNS_RC_NOERROR && request->conf->dns_force_no_cname == 0 &&
 		child_request->has_soa == 0) {
 		safe_strncpy(request->cname, child_request->domain, sizeof(request->cname));
