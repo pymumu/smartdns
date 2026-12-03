@@ -183,41 +183,6 @@ errout:
 	}
 }
 
-/* Helper function to release a conn_stream and its references on error */
-static void _dns_client_release_stream_on_error(struct dns_server_info *server_info, struct dns_conn_stream *stream)
-{
-	int query_need_put = 0;
-
-	if (!stream) {
-		return;
-	}
-
-	pthread_mutex_lock(&server_info->lock);
-
-	/* Remove from server list and release reference */
-	if (!list_empty(&stream->server_list)) {
-		list_del_init(&stream->server_list);
-		stream->server_info = NULL;
-		_dns_client_conn_stream_put(stream);
-	}
-
-	pthread_mutex_unlock(&server_info->lock);
-
-	if (stream->query != NULL) {
-		pthread_mutex_lock(&stream->query->lock);
-		if (!list_empty(&stream->query_list)) {
-			list_del_init(&stream->query_list);
-			query_need_put = 1;
-		}
-		pthread_mutex_unlock(&stream->query->lock);
-		stream->query = NULL;
-	}
-
-	if (query_need_put) {
-		_dns_client_conn_stream_put(stream);
-	}
-}
-
 static void _dns_client_http2_retry_query(struct dns_query_struct *query)
 {
 	if (query == NULL) {
@@ -366,7 +331,11 @@ static int _dns_client_handle_buffered_http2_send_result(struct dns_server_info 
 														 struct dns_conn_stream *target_stream, int send_ret)
 {
 	if (send_ret < 0) {
-		_dns_client_release_stream_on_error(server_info, target_stream);
+		struct dns_query_struct *query = _dns_client_http2_detach_failed_stream(server_info, target_stream);
+		if (query != NULL) {
+			_dns_client_http2_retry_query(query);
+			_dns_client_query_release(query);
+		}
 	}
 
 	_dns_client_conn_stream_put(target_stream);
@@ -629,8 +598,8 @@ static int _dns_client_http2_process_stream_one(struct dns_server_info *server_i
 			continue;
 		}
 
-		if (response_len < 0 && errno == EAGAIN) {
-			break;
+		if (response_len < 0) {
+			return errno == EAGAIN ? 0 : -1;
 		}
 		break;
 	}
