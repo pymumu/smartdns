@@ -793,3 +793,59 @@ fn test_rest_api_raw_query_log_hides_future_rows() {
     let (code, _) = client.get(&format!("/api/domain/{}", rows[0].id + 1)).unwrap();
     assert_eq!(code, 404);
 }
+
+#[test]
+fn test_aggregate_retention_logs_failed_deletes() {
+    use smartdns_ui::{data_server::DataServerConfig, data_stats::DataStats, db::DB};
+    use std::{
+        ffi::{c_int, c_void},
+        sync::{Arc, RwLock},
+    };
+
+    type LogOutput = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+    extern "C" {
+        fn tlog_reg_early_printf_output_callback(
+            callback: Option<LogOutput>,
+            log_screen: c_int,
+            data: *mut c_void,
+        );
+    }
+
+    unsafe extern "C" fn capture_log(
+        _info: *mut c_void,
+        buffer: *const c_char,
+        length: c_int,
+        data: *mut c_void,
+    ) -> c_int {
+        let bytes = std::slice::from_raw_parts(buffer.cast::<u8>(), length as usize);
+        (*(data.cast::<Vec<u8>>())).extend_from_slice(bytes);
+        length
+    }
+
+    let _lock = common::InstanceLockGuard::new_write_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stats.db");
+    let db = Arc::new(DB::new());
+    db.open(path.to_str().unwrap()).unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TABLE domain_hourly_count; DROP TABLE domain_daily_count;")
+        .unwrap();
+
+    let stats = DataStats::new(db, Arc::new(RwLock::new(DataServerConfig::new())));
+    let mut output = Vec::<u8>::new();
+    unsafe {
+        tlog_reg_early_printf_output_callback(
+            Some(capture_log),
+            0,
+            (&mut output as *mut Vec<u8>).cast(),
+        );
+    }
+    stats.refresh();
+    unsafe {
+        tlog_reg_early_printf_output_callback(None, 0, std::ptr::null_mut());
+    }
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("delete hourly query counts error:"), "{output}");
+    assert!(output.contains("delete daily query counts error:"), "{output}");
+}
