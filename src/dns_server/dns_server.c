@@ -906,6 +906,7 @@ int dns_server_init(void)
 	}
 
 	memset(&server, 0, sizeof(server));
+	server.local_addr_cache.fd_netlink = -1;
 	server.neigh_netlink_fd = -1;
 
 	pthread_mutexattr_init(&attr);
