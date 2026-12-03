@@ -79,6 +79,7 @@ struct dns_server_info {
 	atomic_t refcnt;
 	struct list_head list;
 	struct list_head check_list;
+	atomic_t retired;
 	/* server ping handle */
 
 	char host[DNS_HOSTNAME_LEN];
@@ -179,7 +180,8 @@ struct dns_server_pending {
 
 	/* server type */
 	dns_server_type_t type;
-	int retry_cnt;
+	int published;
+	char resolved_ip[DNS_HOSTNAME_LEN];
 
 	int port;
 
@@ -210,7 +212,7 @@ struct dns_client {
 	/* dns server list */
 	pthread_mutex_t server_list_lock;
 	struct list_head dns_server_list;
-	struct dns_server_group *default_group;
+	struct list_head retired_servers;
 
 	SSL_CTX *ssl_ctx;
 	SSL_CTX *ssl_quic_ctx;
@@ -257,7 +259,7 @@ struct dns_conn_stream {
 struct dns_query_struct {
 	struct list_head dns_request_list;
 	atomic_t refcnt;
-	struct dns_server_group *server_group;
+	char server_group_name[DNS_GROUP_NAME_LEN];
 
 	struct dns_conf_group *conf;
 
