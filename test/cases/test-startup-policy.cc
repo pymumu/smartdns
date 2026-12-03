@@ -2,6 +2,8 @@
 #include "include/utils.h"
 #include "smartdns/dns_plugin.h"
 #include <dlfcn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 TEST(StartupPolicy, PluginExitKeepsCallbackCodeMapped)
 {
@@ -27,4 +29,24 @@ TEST(StartupPolicy, PluginLoaderRejectsMalformedPackedArguments)
 	EXPECT_NE(dns_plugin_add(path, 1, extra, sizeof(extra)), 0);
 	EXPECT_NE(dns_plugin_add(path, 33, "", 0), 0);
 	EXPECT_EQ(dns_plugin_add(path, 1, "xy", sizeof("xy")), 0);
+}
+
+
+TEST(StartupPolicy, PluginExitFailureTerminatesProcess)
+{
+	pid_t child = fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		const char args[] = "fail-exit";
+		if (dns_server_plugin_init() != 0 || dns_plugin_add("./target/startup-plugin.so", 1, args, sizeof(args)) != 0) {
+			_exit(2);
+		}
+		dns_server_plugin_exit();
+		_exit(0);
+	}
+
+	int status = 0;
+	ASSERT_EQ(waitpid(child, &status, 0), child);
+	ASSERT_TRUE(WIFEXITED(status));
+	EXPECT_EQ(WEXITSTATUS(status), EXIT_FAILURE);
 }

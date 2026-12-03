@@ -313,7 +313,7 @@ static int _dns_plugin_unload_library(struct dns_plugin *plugin)
 		plugin->handle = NULL;
 	}
 
-	return 0;
+	return ret;
 }
 
 static struct dns_plugin *_dns_plugin_new(const char *plugin_file)
@@ -336,13 +336,13 @@ static struct dns_plugin *_dns_plugin_new(const char *plugin_file)
 
 static int _dns_plugin_remove(struct dns_plugin *plugin)
 {
-	_dns_plugin_unload_library(plugin);
+	int ret = _dns_plugin_unload_library(plugin);
 	pthread_rwlock_wrlock(&plugins.lock);
 	hash_del(&plugin->node);
 	pthread_rwlock_unlock(&plugins.lock);
 	free(plugin);
 
-	return 0;
+	return ret;
 }
 
 int dns_plugin_get_argc(struct dns_plugin *plugin)
@@ -440,7 +440,11 @@ static int _dns_plugin_remove_all(void)
 		pthread_rwlock_unlock(&plugins.lock);
 		hash_for_each_safe(plugins.plugin, key, tmp, plugin, node)
 		{
-			_dns_plugin_remove(plugin);
+			if (_dns_plugin_remove(plugin) != 0) {
+				/* Plugin work may still be using the state that shutdown would free next. */
+				tlog_exit();
+				_Exit(EXIT_FAILURE);
+			}
 			break;
 		}
 		pthread_rwlock_wrlock(&plugins.lock);
