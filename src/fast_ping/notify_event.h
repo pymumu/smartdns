@@ -29,6 +29,10 @@ void _fast_ping_remove_all_notify_event(void);
 
 void *_fast_ping_notify_worker(void *arg);
 
+#ifdef TEST
+void fast_ping_test_set_notify_alloc_failure(int fail);
+#endif
+
 int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_RESULT ping_result, unsigned int seq,
 								 int ttl, struct timeval *tvresult);
 

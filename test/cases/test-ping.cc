@@ -24,6 +24,7 @@
 #include "gtest/gtest.h"
 
 #include "fast_ping/ping_host.h"
+#include "fast_ping/notify_event.h"
 #include "smartdns/dns_client.h"
 
 #include <atomic>
@@ -415,4 +416,34 @@ TEST_F(Ping, LegacyUpstreamTtlFlagDoesNotStartPeriodicProbe)
 	pthread_mutex_unlock(&ping.map_lock);
 	EXPECT_TRUE(idle);
 	dns_client_exit();
+}
+
+TEST_F(Ping, EndIsDeliveredWhenResultAllocationFails)
+{
+	using namespace std::chrono_literals;
+	struct Completion {
+		std::promise<void> end;
+		int results = 0;
+	};
+	Completion completed;
+	ASSERT_EQ(fast_ping_fake_ip_add(PING_TYPE_ICMP, "192.0.2.1", 60, 5), 0);
+	fast_ping_test_set_notify_alloc_failure(1);
+	auto *host = fast_ping_start(
+		PING_TYPE_ICMP, "192.0.2.1", 1, 1, 200,
+		[](struct ping_host_struct *host, const char *, FAST_PING_RESULT result, struct sockaddr *, socklen_t, int, int,
+		   struct timeval *, int, void *data) {
+			auto *completed = static_cast<Completion *>(data);
+			if (result == PING_RESULT_END) {
+				fast_ping_stop(host);
+				completed->end.set_value();
+			} else {
+				completed->results++;
+			}
+		},
+		&completed);
+	EXPECT_NE(host, nullptr);
+	EXPECT_EQ(completed.end.get_future().wait_for(2s), std::future_status::ready);
+	fast_ping_exit();
+	EXPECT_EQ(completed.results, 0);
+	fast_ping_test_set_notify_alloc_failure(0);
 }
