@@ -23,6 +23,7 @@
 #include "smartdns/dns_conf.h"
 #include "smartdns/http_parse.h"
 #include "smartdns/lib/hashtable.h"
+#include "smartdns/lib/atomic.h"
 #include "smartdns/lib/list.h"
 #include "smartdns/tlog.h"
 #include "smartdns/util.h"
@@ -93,6 +94,7 @@ struct proxy_conn {
 /* upstream server groups */
 struct proxy_server_info {
 	struct hlist_node node;
+	atomic_t refcount;
 	char proxy_name[PROXY_NAME_LEN];
 	struct sockaddr_storage server_addr;
 	socklen_t server_addrlen;
@@ -103,11 +105,11 @@ struct proxy_struct {
 	int run;
 	int epoll_fd;
 	pthread_t tid;
-	pthread_mutex_t proxy_lock;
 	DECLARE_HASHTABLE(proxy_server, 4);
 };
 
 static struct proxy_struct proxy;
+static pthread_mutex_t proxy_lock = PTHREAD_MUTEX_INITIALIZER;
 static int is_proxy_init;
 
 static const char *proxy_socks5_status_code[] = {
@@ -136,7 +138,7 @@ static struct proxy_server_info *_proxy_get_server_info(const char *proxy_name)
 	key = hash_string(proxy_name);
 	hash_for_each_possible_safe(proxy.proxy_server, server_info, tmp, node, key)
 	{
-		if (strncmp(server_info->proxy_name, proxy_name, DNS_GROUP_NAME_LEN) != 0) {
+		if (strcmp(server_info->proxy_name, proxy_name) != 0) {
 			continue;
 		}
 
@@ -181,9 +183,9 @@ int proxy_add(const char *proxy_name, struct proxy_info *info)
 	char ip_str[PROXY_MAX_IPLEN];
 	int port = 0;
 	struct addrinfo *gai = NULL;
-	struct proxy_server_info *server_info = _proxy_get_server_info(proxy_name);
+	struct proxy_server_info *server_info = NULL;
 
-	if (server_info) {
+	if (proxy_name == NULL || strlen(proxy_name) >= PROXY_NAME_LEN || info == NULL) {
 		return -1;
 	}
 
@@ -209,7 +211,14 @@ int proxy_add(const char *proxy_name, struct proxy_info *info)
 
 	safe_strncpy(server_info->proxy_name, proxy_name, PROXY_NAME_LEN);
 	key = hash_string(server_info->proxy_name);
+	atomic_set(&server_info->refcount, 1);
+	pthread_mutex_lock(&proxy_lock);
+	if (_proxy_get_server_info(proxy_name) != NULL) {
+		pthread_mutex_unlock(&proxy_lock);
+		goto errout;
+	}
 	hash_add(proxy.proxy_server, &server_info->node, key);
+	pthread_mutex_unlock(&proxy_lock);
 
 	freeaddrinfo(gai);
 	return 0;
@@ -225,23 +234,29 @@ errout:
 	return -1;
 }
 
+static void _proxy_server_info_put(struct proxy_server_info *info)
+{
+	if (info != NULL && atomic_dec_and_test(&info->refcount)) {
+		free(info);
+	}
+}
+
 static int _proxy_remove(struct proxy_server_info *server_info)
 {
 	hash_del(&server_info->node);
-	free(server_info);
+	_proxy_server_info_put(server_info);
 
 	return 0;
 }
 
 int proxy_remove(const char *proxy_name)
 {
+	pthread_mutex_lock(&proxy_lock);
 	struct proxy_server_info *server_info = _proxy_get_server_info(proxy_name);
-	if (server_info == NULL) {
-		return 0;
+	if (server_info != NULL) {
+		_proxy_remove(server_info);
 	}
-
-	_proxy_remove(server_info);
-
+	pthread_mutex_unlock(&proxy_lock);
 	return 0;
 }
 
@@ -251,20 +266,26 @@ static void _proxy_remove_all(void)
 	struct hlist_node *tmp = NULL;
 	unsigned int i = 0;
 
+	pthread_mutex_lock(&proxy_lock);
 	hash_for_each_safe(proxy.proxy_server, i, tmp, server_info, node)
 	{
 		_proxy_remove(server_info);
 	}
+	pthread_mutex_unlock(&proxy_lock);
 }
 
 struct proxy_conn *proxy_conn_new(const char *proxy_name, const char *host, int port, int is_udp, int non_block)
 {
 	struct proxy_conn *proxy_conn = NULL;
 	struct proxy_server_info *server_info = NULL;
-	struct addrinfo *gai = NULL;
 	int fd = -1;
 
+	pthread_mutex_lock(&proxy_lock);
 	server_info = _proxy_get_server_info(proxy_name);
+	if (server_info != NULL) {
+		atomic_inc(&server_info->refcount);
+	}
+	pthread_mutex_unlock(&proxy_lock);
 	if (server_info == NULL) {
 		tlog(TLOG_WARN, "proxy server %s not found", proxy_name);
 		goto errout;
@@ -310,9 +331,7 @@ errout:
 		close(fd);
 	}
 
-	if (gai) {
-		freeaddrinfo(gai);
-	}
+	_proxy_server_info_put(server_info);
 	return NULL;
 }
 
@@ -330,6 +349,7 @@ void proxy_conn_free(struct proxy_conn *proxy_conn)
 		close(proxy_conn->udp_fd);
 	}
 
+	_proxy_server_info_put(proxy_conn->server_info);
 	free(proxy_conn);
 }
 
