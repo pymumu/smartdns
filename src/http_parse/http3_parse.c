@@ -18,6 +18,7 @@
 
 #include "http3_parse.h"
 #include "http_parse.h"
+#include "hpack.h"
 #include "qpack.h"
 
 #include <limits.h>
@@ -257,11 +258,10 @@ static int _qpack_build_header(const char *name, const char *value, uint8_t *buf
 		return -1;
 	}
 
-	if (name_len < 7) {
-		buffer[offset++] = 0x20 | name_len;
-	} else {
-		buffer[offset++] = 0x20 | 7;
-		buffer[offset++] = name_len - 7;
+	buffer[0] = 0x20;
+	offset = hpack_encode_integer(name_len, 3, buffer, buffer_size);
+	if (offset < 0) {
+		return -1;
 	}
 
 	if (buffer_size - offset < name_len) {
@@ -275,7 +275,8 @@ static int _qpack_build_header(const char *name, const char *value, uint8_t *buf
 		return -1;
 	}
 
-	offset_ret = _quicvarint_encode(value_len, buffer + offset, buffer_size - offset);
+	buffer[offset] = 0;
+	offset_ret = hpack_encode_integer(value_len, 7, buffer + offset, buffer_size - offset);
 	if (offset_ret < 0) {
 		return -1;
 	}
@@ -724,6 +725,7 @@ int http_head_parse_http3_0(struct http_head *http_head, const uint8_t *data, in
 	int offset = 0;
 	int offset_ret = 0;
 	int expect_data_len = -1;
+	int headers_received = 0;
 
 	http_head->data_len = 0;
 	while (offset < data_len) {
@@ -743,11 +745,31 @@ int http_head_parse_http3_0(struct http_head *http_head, const uint8_t *data, in
 			return -3;
 		}
 
+		switch (frame_type) {
+		case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0d:
+			return -2;
+		case HTTP3_DATA_FRAME:
+			if (!headers_received || (expect_data_len >= 0 &&
+				frame_len > (uint64_t)(expect_data_len - http_head->data_len))) {
+				return -2;
+			}
+			/* fall through */
+		case HTTP3_HEADER_FRAME:
+			if (frame_len > (uint64_t)(http_head->buff_size - http_head->buff_len)) {
+				return -3;
+			}
+			break;
+		}
+
 		if ((uint64_t)(data_len - offset) < frame_len) {
 			return -1;
 		}
 
 		if (frame_type == HTTP3_HEADER_FRAME) {
+			if (headers_received) {
+				offset += frame_len;
+				continue;
+			}
 			int header_len = 0;
 			header_len = _http3_parse_headers_payload(http_head, data + offset, frame_len);
 			if (header_len < 0) {
@@ -758,6 +780,7 @@ int http_head_parse_http3_0(struct http_head *http_head, const uint8_t *data, in
 				return -1;
 			}
 
+			headers_received = 1;
 			if (_http3_get_expected_data_len(http_head, &expect_data_len) != 0) {
 				return -2;
 			}

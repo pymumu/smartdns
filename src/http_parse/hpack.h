@@ -62,6 +62,8 @@ void hpack_resize_dynamic_table(struct hpack_context *hpack, size_t new_size);
  */
 int hpack_encode_header(struct hpack_context *hpack, const char *name, const char *value, uint8_t *buf, int buf_size);
 
+int hpack_encode_integer(uint64_t value, int prefix_bits, uint8_t *buf, int buf_size);
+
 int hpack_encode_table_size_update(size_t size, uint8_t *buf, int buf_size);
 
 /* Publish or discard changes made while encoding on a shallow copy of hpack. */
