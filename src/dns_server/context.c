@@ -1060,7 +1060,7 @@ int _dns_cache_reply_packet(struct dns_server_post_context *context)
 {
 	struct dns_request *request = context->request;
 	int speed = -1;
-	if (context->do_cache == 0 || request->no_cache == 1) {
+	if (context->do_cache == 0 || request->no_cache == 1 || request->has_ecs) {
 		return 0;
 	}
 

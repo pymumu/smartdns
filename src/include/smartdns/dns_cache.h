@@ -166,6 +166,8 @@ void dns_cache_update(struct dns_cache *dns_cache);
 
 int dns_cache_get_ttl(struct dns_cache *dns_cache);
 
+struct dns_cache_data *dns_cache_get_snapshot(struct dns_cache *cache, struct dns_cache_info *info);
+
 struct dns_cache_data *dns_cache_get_data(struct dns_cache *dns_cache);
 
 void dns_cache_data_get(struct dns_cache_data *cache_data);

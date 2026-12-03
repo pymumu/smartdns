@@ -28,7 +28,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 	struct dns_request_pending_list *pending_list_tmp = NULL;
 	uint32_t key = 0;
 	int ret = -1;
-	if (request->qtype != DNS_T_A && request->qtype != DNS_T_AAAA) {
+	if (request->has_ecs || (request->qtype != DNS_T_A && request->qtype != DNS_T_AAAA)) {
 		return ret;
 	}
 
@@ -36,6 +36,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 	key = hash_string_initval(request->dns_group_name, key);
 	key = jhash(&(request->qtype), sizeof(request->qtype), key);
 	key = jhash(&(request->server_flags), sizeof(request->server_flags), key);
+	key = jhash(&request->edns0_do, sizeof(request->edns0_do), key);
 	pthread_mutex_lock(&server.request_pending_lock);
 	hash_for_each_possible(server.request_pending, pending_list_tmp, node, key)
 	{
@@ -43,7 +44,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 			continue;
 		}
 
-		if (request->server_flags != pending_list_tmp->server_flags) {
+		if (request->server_flags != pending_list_tmp->server_flags || request->edns0_do != pending_list_tmp->edns0_do) {
 			continue;
 		}
 
@@ -69,6 +70,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 		INIT_LIST_HEAD(&pending_list->request_list);
 		INIT_HLIST_NODE(&pending_list->node);
 		pending_list->qtype = request->qtype;
+		pending_list->edns0_do = request->edns0_do;
 		pending_list->server_flags = request->server_flags;
 		safe_strncpy(pending_list->domain, request->domain, DNS_MAX_CNAME_LEN);
 		safe_strncpy(pending_list->dns_group_name, request->dns_group_name, DNS_GROUP_NAME_LEN);

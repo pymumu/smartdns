@@ -22,7 +22,9 @@
 #include "server.h"
 #include "smartdns/util.h"
 #include "gtest/gtest.h"
+#include <atomic>
 #include <fstream>
+#include <thread>
 
 class SamePending : public ::testing::Test
 {
@@ -92,4 +94,37 @@ log-level error
 	}
 
 	EXPECT_LT(qid_map.size(), 80);
+}
+
+TEST_F(SamePending, dnssec_do_queries_use_separate_pending_requests)
+{
+	std::atomic<int> plain{0};
+	std::atomic<int> dnssec{0};
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://0.0.0.0:61054", [&](smartdns::ServerRequestContext *request) {
+		bool has_do = (dns_get_OPT_option(request->packet) & DNS_OPT_FLAG_DO) != 0;
+		(has_do ? dnssec : plain)++;
+		usleep(200000);
+		smartdns::MockServer::AddIP(request, request->domain, has_do ? "192.0.2.2" : "192.0.2.1", 60);
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"(bind [::]:60054
+server 127.0.0.1:61054
+cache-size 0
+speed-check-mode none
+dualstack-ip-selection no
+)"));
+	auto query = [](const char *command, const char *ip) {
+		smartdns::Client client;
+		ASSERT_TRUE(client.Query(command, 60054));
+		ASSERT_EQ(client.GetAnswerNum(), 1);
+		EXPECT_EQ(client.GetAnswer()[0].GetData(), ip);
+	};
+	std::thread first(query, "do.example A +nodnssec", "192.0.2.1");
+	std::thread second(query, "do.example A +dnssec +adflag", "192.0.2.2");
+	first.join();
+	second.join();
+	EXPECT_EQ(plain.load(), 1);
+	EXPECT_EQ(dnssec.load(), 1);
 }

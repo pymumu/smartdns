@@ -140,6 +140,38 @@ errout:
 	return -1;
 }
 
+void _dns_ip_address_clear(struct dns_request *request)
+{
+	struct dns_ip_address *address;
+	struct hlist_node *tmp;
+	unsigned long bucket;
+	pthread_mutex_lock(&request->ip_map_lock);
+	hash_for_each_safe(request->ip_map, bucket, tmp, address, node)
+	{
+		hash_del(&address->node);
+		free(address);
+	}
+	atomic_set(&request->ip_map_num, 0);
+	pthread_mutex_unlock(&request->ip_map_lock);
+}
+
+int _dns_ip_address_copy(struct dns_request *request, const struct dns_ip_address *source)
+{
+	struct dns_ip_address *address = malloc(sizeof(*address));
+	if (address == NULL) {
+		return -1;
+	}
+	*address = *source;
+	int length = address->addr_type == DNS_T_A ? DNS_RR_A_LEN : DNS_RR_AAAA_LEN;
+	uint32_t key = jhash(address->ip_addr, length, 0);
+	key = jhash(&address->addr_type, sizeof(address->addr_type), key);
+	pthread_mutex_lock(&request->ip_map_lock);
+	hash_add(request->ip_map, &address->node, key);
+	atomic_inc(&request->ip_map_num);
+	pthread_mutex_unlock(&request->ip_map_lock);
+	return 0;
+}
+
 int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned char *addr, dns_type_t addr_type,
 							  int ping_time, struct dns_ip_address **out_addr_map)
 {
@@ -179,7 +211,6 @@ int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned
 		return -1;
 	}
 
-	atomic_inc(&request->ip_map_num);
 	addr_map = zalloc(1, sizeof(*addr_map));
 	if (addr_map == NULL) {
 		pthread_mutex_unlock(&request->ip_map_lock);
@@ -197,6 +228,7 @@ int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned
 	}
 
 	hash_add(request->ip_map, &addr_map->node, key);
+	atomic_inc(&request->ip_map_num);
 	pthread_mutex_unlock(&request->ip_map_lock);
 
 	if (out_addr_map != NULL) {
