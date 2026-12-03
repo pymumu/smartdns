@@ -109,7 +109,8 @@ int _conf_ptr_add(const char *hostname, const char *ip, int is_dynamic)
 		goto errout;
 	}
 
-	if (is_dynamic == 1 && ptr->is_soa == 0 && ptr->is_dynamic == 0) {
+	if (ptr->is_soa == 0 &&
+		((is_dynamic != 0 && ptr->is_dynamic == 0) || (is_dynamic == 1 && ptr->is_dynamic == DNS_HOSTS_FILE_DYNAMIC))) {
 		/* already set fix PTR, skip */
 		return 0;
 	}
@@ -137,7 +138,7 @@ void _config_ptr_table_destroy(int only_dynamic)
 
 	hash_for_each_safe(dns_ptr_table.ptr, i, tmp, ptr, node)
 	{
-		if (only_dynamic != 0 && ptr->is_dynamic == 0) {
+		if (only_dynamic != 0 && ptr->is_dynamic != only_dynamic) {
 			continue;
 		}
 

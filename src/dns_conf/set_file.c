@@ -118,8 +118,10 @@ int _config_foreach_file(const char *file_pattern, int (*callback)(const char *f
 	}
 
 	errno = 0;
-	if (glob(file_path, 0, NULL, &globbuf) != 0) {
-		if (errno == 0) {
+	int ret = glob(file_path, 0, NULL, &globbuf);
+	if (ret != 0) {
+		if (ret == GLOB_NOMATCH || errno == 0) {
+			globfree(&globbuf);
 			return 0;
 		}
 
