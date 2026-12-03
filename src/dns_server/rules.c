@@ -625,6 +625,7 @@ out:
 	return -1;
 
 soa:
+	request->blocked_by_address_rule = 1;
 	/* return SOA */
 	_dns_server_reply_SOA(rcode, request);
 	return 0;

@@ -310,6 +310,7 @@ struct dns_request {
 	unsigned short ss_family;
 	char remote_server_fail;
 	char skip_qtype_soa;
+	char blocked_by_address_rule;
 	union {
 		struct sockaddr_in in;
 		struct sockaddr_in6 in6;
