@@ -18,6 +18,7 @@
 
 #include "speed_check.h"
 #include "address.h"
+#include "cname.h"
 #include "dns_server.h"
 #include "request.h"
 
@@ -62,93 +63,49 @@ static void _dns_server_ping_result(struct ping_host_struct *ping_host, const ch
 		tlog(TLOG_DEBUG, "from %s: seq=%d timeout, id=%d", host, seqno, request->id);
 	}
 
-	switch (addr->sa_family) {
-	case AF_INET: {
-		struct sockaddr_in *addr_in = NULL;
-		addr_in = (struct sockaddr_in *)addr;
-		addr_map = _dns_ip_address_get(request, (unsigned char *)&addr_in->sin_addr.s_addr, DNS_T_A);
-		if (addr_map) {
-			addr_map->ping_time = rtt;
-		}
-
-		if (request->ping_time > rtt || request->ping_time == -1) {
-			memcpy(request->ip_addr, &addr_in->sin_addr.s_addr, 4);
-			request->ip_addr_type = DNS_T_A;
-			request->ping_time = rtt;
-			request->has_cname = 0;
-			request->has_ip = 1;
-			if (addr_map && addr_map->cname[0] != 0) {
-				request->has_cname = 1;
-				safe_strncpy(request->cname, addr_map->cname, DNS_MAX_CNAME_LEN);
-			} else {
-				request->has_cname = 0;
-			}
-		}
-
-		if (request->qtype == DNS_T_AAAA && request->dualstack_selection) {
-			if (request->ping_time < 0 && request->has_soa == 0) {
-				return;
-			}
-		}
-
-		if (request->qtype == DNS_T_A || request->qtype == DNS_T_HTTPS) {
-			request->has_ping_result = 1;
-		}
-	} break;
-	case AF_INET6: {
-		struct sockaddr_in6 *addr_in6 = NULL;
-		addr_in6 = (struct sockaddr_in6 *)addr;
-		if (IN6_IS_ADDR_V4MAPPED(&addr_in6->sin6_addr)) {
-			addr_map = _dns_ip_address_get(request, addr_in6->sin6_addr.s6_addr + 12, DNS_T_A);
-			if (addr_map) {
-				addr_map->ping_time = rtt;
-			}
-
-			if (request->ping_time > rtt || request->ping_time == -1) {
-				request->ping_time = rtt;
-				request->has_cname = 0;
-				request->has_ip = 1;
-				memcpy(request->ip_addr, addr_in6->sin6_addr.s6_addr, 16);
-				request->ip_addr_type = DNS_T_A;
-				if (addr_map && addr_map->cname[0] != 0) {
-					request->has_cname = 1;
-					safe_strncpy(request->cname, addr_map->cname, DNS_MAX_CNAME_LEN);
-				} else {
-					request->has_cname = 0;
-				}
-			}
-
-			if (request->qtype == DNS_T_A || request->qtype == DNS_T_HTTPS) {
-				request->has_ping_result = 1;
-			}
-		} else {
-			addr_map = _dns_ip_address_get(request, addr_in6->sin6_addr.s6_addr, DNS_T_AAAA);
-			if (addr_map) {
-				addr_map->ping_time = rtt;
-			}
-
-			if (request->ping_time > rtt || request->ping_time == -1) {
-				request->ping_time = rtt;
-				request->has_cname = 0;
-				request->has_ip = 1;
-				memcpy(request->ip_addr, addr_in6->sin6_addr.s6_addr, 16);
-				request->ip_addr_type = DNS_T_AAAA;
-				if (addr_map && addr_map->cname[0] != 0) {
-					request->has_cname = 1;
-					safe_strncpy(request->cname, addr_map->cname, DNS_MAX_CNAME_LEN);
-				} else {
-					request->has_cname = 0;
-				}
-			}
-
-			if (request->qtype == DNS_T_AAAA || request->qtype == DNS_T_HTTPS) {
-				request->has_ping_result = 1;
-			}
-		}
-	} break;
-	default:
-		break;
+	unsigned char *ip = NULL;
+	dns_type_t type;
+	int mapped = 0;
+	if (addr->sa_family == AF_INET) {
+		ip = (unsigned char *)&((struct sockaddr_in *)addr)->sin_addr.s_addr;
+		type = DNS_T_A;
+	} else if (addr->sa_family == AF_INET6) {
+		struct in6_addr *addr_in6 = &((struct sockaddr_in6 *)addr)->sin6_addr;
+		mapped = IN6_IS_ADDR_V4MAPPED(addr_in6);
+		/* A mapped AAAA answer is indexed by its full IPv6 address. */
+		type = mapped && request->qtype != DNS_T_AAAA ? DNS_T_A : DNS_T_AAAA;
+		ip = addr_in6->s6_addr + (type == DNS_T_A ? 12 : 0);
+	} else {
+		return;
 	}
+
+	pthread_mutex_lock(&request->ip_map_lock);
+	addr_map = _dns_ip_address_get_locked(request, ip, type);
+	if (addr_map == NULL) {
+		pthread_mutex_unlock(&request->ip_map_lock);
+		return;
+	}
+#ifdef TEST
+	if (dns_server_test_ip_rule_cname_event != NULL && atomic_read(&request->ip_rule_cname_wait) > 0) {
+		dns_server_test_ip_rule_cname_event(request, IP_RULE_CNAME_TEST_PING_LOOKUP);
+	}
+#endif
+	addr_map->ping_time = rtt;
+	if (request->ping_time > rtt || request->ping_time == -1) {
+		memcpy(request->ip_addr, ip, type == DNS_T_A ? DNS_RR_A_LEN : DNS_RR_AAAA_LEN);
+		request->ip_addr_type = type;
+		request->ping_time = rtt;
+		request->has_ip = 1;
+		request->has_cname = addr_map->cname[0] != '\0';
+		if (request->has_cname) {
+			safe_strncpy(request->cname, addr_map->cname, DNS_MAX_CNAME_LEN);
+		}
+	}
+	/* Mapped AAAA answers retain the normal IPv6 selection wait. */
+	if ((request->qtype == type && !(mapped && type == DNS_T_AAAA)) || request->qtype == DNS_T_HTTPS) {
+		request->has_ping_result = 1;
+	}
+	pthread_mutex_unlock(&request->ip_map_lock);
 
 out:
 	/* If the ping delay is less than the threshold, the result is returned */

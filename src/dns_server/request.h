@@ -47,6 +47,8 @@ const char *_dns_server_get_request_server_groupname(struct dns_request *request
 
 int _dns_server_request_complete(struct dns_request *request);
 
+int _dns_server_request_complete_with_all_IPs(struct dns_request *request, int with_all_ips);
+
 int _dns_server_request_copy(struct dns_request *request, struct dns_request *from);
 
 void _dns_server_request_set_callback(struct dns_request *request, dns_result_callback callback, void *user_ptr);

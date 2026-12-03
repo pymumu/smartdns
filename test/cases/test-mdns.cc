@@ -30,7 +30,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "dns_conf/dns_conf_group.h"
 #include "dns_server/dns_server.h"
+#include "dns_server/request.h"
 #include "dns_server/request_pending.h"
 
 class mDNS : public ::testing::Test
@@ -69,6 +71,53 @@ cache-size 0
 	_dns_server_expire_pending(now + 60000);
 	EXPECT_EQ(waiter_result.load(), DNS_RC_SERVFAIL);
 	EXPECT_EQ(owner_result.load(), -1);
+}
+
+TEST(mDNS, AbandonedPendingOwnerReleasesWaiters)
+{
+	ASSERT_EQ(_config_rule_group_init(), 0);
+	Defer
+	{
+		_config_rule_group_destroy();
+	};
+	ASSERT_EQ(pthread_mutex_init(&::server.request_list_lock, nullptr), 0);
+	Defer
+	{
+		pthread_mutex_destroy(&::server.request_list_lock);
+	};
+	int waiter_result = -1;
+	auto *owner = _dns_server_new_request();
+	ASSERT_NE(owner, nullptr);
+	Defer
+	{
+		if (owner) {
+			_dns_server_request_release_complete(owner, 0);
+		}
+	};
+	auto *waiter = _dns_server_new_request();
+	ASSERT_NE(waiter, nullptr);
+	Defer
+	{
+		_dns_server_request_release_complete(waiter, 0);
+	};
+	owner->qtype = waiter->qtype = DNS_T_A;
+	strcpy(owner->domain, "abandoned-pending.test");
+	strcpy(waiter->domain, owner->domain);
+	_dns_server_request_set_callback(
+		waiter,
+		[](const struct dns_result *result, void *user) {
+			*static_cast<int *>(user) = result->rtcode;
+			return 0;
+		},
+		&waiter_result);
+
+	EXPECT_EQ(_dns_server_set_to_pending_list(owner), -1);
+	ASSERT_EQ(_dns_server_set_to_pending_list(waiter), 0);
+	EXPECT_EQ(waiter_result, -1);
+	_dns_server_request_release_complete(owner, 0);
+	owner = nullptr;
+	EXPECT_EQ(waiter_result, DNS_RC_SERVFAIL);
+	EXPECT_TRUE(list_empty(&waiter->pending_list));
 }
 
 TEST(mDNS, ImmediateDualstackDrainsPendingWaiters)

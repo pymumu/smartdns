@@ -44,7 +44,7 @@ int _dns_client_send_http2(struct dns_server_info *server_info, struct dns_query
  * @param server_info Server information
  * @param event Epoll event
  * @param now Current time
- * @return 0 on success, -1 on error
+ * @return 0 on success, 1 to reconnect with queued requests, -1 on error
  */
 int _dns_client_process_http2(struct dns_server_info *server_info, struct epoll_event *event, unsigned long now);
 

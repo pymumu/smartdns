@@ -215,26 +215,26 @@ again:
 				list_del_init(&conn_stream->server_list);
 				_dns_client_conn_stream_put(conn_stream);
 			}
-		} else if (server_info->type == DNS_SERVER_HTTPS) {
-			struct dns_conn_stream *conn_stream = NULL;
-			struct dns_conn_stream *tmp = NULL;
-
-			/* http2 streams were closed by _dns_client_close_http2_streams() */
-			list_for_each_entry_safe(conn_stream, tmp, &server_info->conn_stream_list, server_list)
-			{
-				if (no_del_conn_list == 1) {
-					continue;
-				}
-
-				conn_stream->server_info = NULL;
-				list_del_init(&conn_stream->server_list);
-				_dns_client_conn_stream_put(conn_stream);
-			}
 		}
 
 		SSL_free(server_info->ssl);
 		server_info->ssl = NULL;
 		server_info->ssl_write_len = -1;
+	}
+
+	if (server_info->type == DNS_SERVER_HTTPS) {
+		struct dns_conn_stream *conn_stream, *tmp;
+
+		/* HTTP/2 handles were closed by _dns_client_close_http2_streams(). */
+		list_splice_init(&server_info->conn_stream_list, &server_info->http2_pending_stream_list);
+		if (!no_del_conn_list) {
+			list_for_each_entry_safe(conn_stream, tmp, &server_info->http2_pending_stream_list, server_list)
+			{
+				conn_stream->server_info = NULL;
+				list_del_init(&conn_stream->server_list);
+				_dns_client_conn_stream_put(conn_stream);
+			}
+		}
 	}
 
 	/* Clean up HTTP/2 context (connection-level), released after unlock */

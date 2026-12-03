@@ -22,6 +22,8 @@ SMARTDNS_DOWNLOAD_TMP_DIR="/tmp/smartdns-download"
 SMARTDNS_DEFAULT_FORWARDING_FILE="/etc/smartdns/domain-forwarding.list"
 SMARTDNS_DEFAULT_DOMAIN_BLOCK_FILE="/etc/smartdns/domain-block.list"
 SMARTDNS_CONF_DIR="/etc/smartdns"
+SMARTDNS_CRONTAB="/etc/crontabs/root"
+SMARTDNS_CRON_ENTRY_FILE="$SMARTDNS_CONF_DIR/.auto-update-cron"
 SMARTDNS_CONF_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/conf.d"
 SMARTDNS_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/download"
 SMARTDNS_DOMAIN_LIST_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/domain-set"
@@ -289,15 +291,28 @@ restart_crond()
 	/etc/init.d/cron restart >/dev/null 2>&1
 }
 
+auto_update_cron_entry()
+{
+	printf '%s\n' "0 $auto_update_day_time * * $auto_update_week_time /etc/init.d/smartdns updatefiles"
+}
+
 disable_auto_update()
 {
 	local no_restart="$1"
-	grep "/etc/init.d/smartdns updatefiles" /etc/crontabs/root 1>/dev/null 2>&1
-	if [ $? -ne 0 ]; then
-		return 
+	local cron_entry pattern
+	if [ -f "$SMARTDNS_CRON_ENTRY_FILE" ]; then
+		IFS= read -r cron_entry < "$SMARTDNS_CRON_ENTRY_FILE"
+	else
+		cron_entry="$(auto_update_cron_entry)"
 	fi
-
-	sed -i '\@/etc/init.d/smartdns updatefiles@d' /etc/crontabs/root
+	if [ -n "$cron_entry" ] && grep -Fqx -- "$cron_entry" "$SMARTDNS_CRONTAB" 2>/dev/null; then
+		pattern="$(printf '%s\n' "$cron_entry" | sed 's/[][\.^$*|]/\\&/g')"
+		sed -i "\\|^${pattern}\$|d" "$SMARTDNS_CRONTAB" || return 1
+	else
+		rm -f "$SMARTDNS_CRON_ENTRY_FILE"
+		return
+	fi
+	rm -f "$SMARTDNS_CRON_ENTRY_FILE"
 
 	if [ "$no_restart" = "1" ]; then
 		return
@@ -308,14 +323,20 @@ disable_auto_update()
 
 enable_auto_update()
 {
-	local cron_entry="0 $auto_update_day_time * * $auto_update_week_time /etc/init.d/smartdns updatefiles"
-	grep -Fqx "$cron_entry" /etc/crontabs/root 2>/dev/null
-	if [ $? -eq 0 ]; then
-		return 
+	local cron_entry="$(auto_update_cron_entry)"
+	local previous
+	if [ -f "$SMARTDNS_CRON_ENTRY_FILE" ]; then
+		IFS= read -r previous < "$SMARTDNS_CRON_ENTRY_FILE"
+		if [ "$previous" != "$cron_entry" ]; then
+			disable_auto_update 1 || return 1
+		fi
 	fi
 
-	disable_auto_update 1
-	echo "$cron_entry" >> /etc/crontabs/root
+	printf '%s\n' "$cron_entry" > "$SMARTDNS_CRON_ENTRY_FILE" || return 1
+	if grep -Fqx -- "$cron_entry" "$SMARTDNS_CRONTAB" 2>/dev/null; then
+		return 0
+	fi
+	printf '%s\n' "$cron_entry" >> "$SMARTDNS_CRONTAB" || return 1
 	restart_crond
 }
 

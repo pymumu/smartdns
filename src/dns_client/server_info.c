@@ -188,10 +188,13 @@ static void _dns_client_server_info_remove(struct dns_server_info *server_info)
 	}
 
 	pthread_mutex_lock(&client.server_list_lock);
-	if (!list_empty(&server_info->list)) {
-		list_del_init(&server_info->list);
-		_dns_server_dec_server_num(server_info);
+	/* Retirement owns the list reference once the server leaves the active list. */
+	if (atomic_read(&server_info->retired) || list_empty(&server_info->list)) {
+		pthread_mutex_unlock(&client.server_list_lock);
+		return;
 	}
+	list_del_init(&server_info->list);
+	_dns_server_dec_server_num(server_info);
 	pthread_mutex_unlock(&client.server_list_lock);
 
 	_dns_client_server_close(server_info);
@@ -416,6 +419,7 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	memcpy(&server_info->flags, flags, sizeof(server_info->flags));
 	INIT_LIST_HEAD(&server_info->list);
 	INIT_LIST_HEAD(&server_info->conn_stream_list);
+	INIT_LIST_HEAD(&server_info->http2_pending_stream_list);
 
 	if (_dns_client_server_add_ecs(server_info, flags) != 0) {
 		tlog(TLOG_ERROR, "add %s ecs failed.", server_ip);

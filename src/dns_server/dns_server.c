@@ -906,6 +906,7 @@ int dns_server_init(void)
 	}
 
 	memset(&server, 0, sizeof(server));
+	server.local_addr_cache.fd_netlink = -1;
 	server.neigh_netlink_fd = -1;
 
 	pthread_mutexattr_init(&attr);
@@ -1002,7 +1003,9 @@ void dns_server_exit(void)
 	_dns_server_close_socket();
 	_dns_server_local_addr_cache_destroy();
 	_dns_server_neighbor_cache_remove_all();
-	_dns_server_cache_save(0);
+	if (server.cache_save_pid == 0) {
+		_dns_server_cache_save(0);
+	}
 	_dns_server_request_remove_all();
 	pthread_mutex_destroy(&server.request_list_lock);
 	dns_cache_destroy();

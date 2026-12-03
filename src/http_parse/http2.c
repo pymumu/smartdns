@@ -131,7 +131,6 @@ struct http2_stream {
 	int headers_received;
 	int end_stream_sent;
 	int end_stream_read_handled; /* Flag to track if EOF has been reported to app */
-	int reset_received;
 	int reset_error;
 	uint32_t reset_code;
 	int accepted;                /* Flag to track if stream has been accepted by app */
@@ -1153,11 +1152,17 @@ static int _http2_reset_stream(struct http2_stream *stream, uint32_t error_code)
 {
 	int ret = http2_send_rst_stream(stream->ctx, stream->stream_id, error_code);
 	_http2_mark_stream_reset(stream);
+	stream->reset_error = EPROTO;
 	free(stream->body_buffer);
 	stream->body_buffer = NULL;
 	stream->body_buffer_size = 0;
 	_http2_stream_clear_pending_send(stream);
-	_http2_remove_stream(stream, 1);
+	if (stream->ctx->is_client && stream->accepted) {
+		/* The client still needs to settle the request associated with this stream. */
+		stream->end_stream_read_handled = 0;
+	} else {
+		_http2_remove_stream(stream, 1);
+	}
 	return ret;
 }
 
@@ -1207,8 +1212,7 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 	if (stream->end_stream_received || stream->state == HTTP2_STREAM_HALF_CLOSED_REMOTE ||
 		stream->state == HTTP2_STREAM_CLOSED) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_STREAM_CLOSED);
-		if (stream->state == HTTP2_STREAM_CLOSED && stream->end_stream_read_handled) {
-			_http2_mark_stream_reset(stream);
+		if (stream->state == HTTP2_STREAM_CLOSED && (stream->reset_error || stream->end_stream_read_handled)) {
 			return _http2_return_discarded_data_credit(ctx, frame_len);
 		}
 		ctx->status = HTTP2_ERR_PROTOCOL;
@@ -1408,8 +1412,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 		}
 	} else if (stream->end_stream_received || stream->state == HTTP2_STREAM_CLOSED) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_STREAM_CLOSED);
-		if (stream->state == HTTP2_STREAM_CLOSED && stream->end_stream_read_handled) {
-			_http2_mark_stream_reset(stream);
+		if (stream->state == HTTP2_STREAM_CLOSED && (stream->reset_error || stream->end_stream_read_handled)) {
 			return 0;
 		}
 		ctx->status = HTTP2_ERR_PROTOCOL;
@@ -1617,7 +1620,6 @@ static int _http2_process_window_update_frame(struct http2_ctx *ctx, int stream_
 		if (stream_id != 0) {
 			struct http2_stream *stream = _http2_find_stream(ctx, stream_id);
 			if (stream) {
-				stream->reset_error = EPROTO;
 				return _http2_reset_stream(stream, HTTP2_RST_PROTOCOL_ERROR);
 			}
 			return http2_send_rst_stream(ctx, stream_id, HTTP2_RST_PROTOCOL_ERROR);
@@ -1638,7 +1640,6 @@ static int _http2_process_window_update_frame(struct http2_ctx *ctx, int stream_
 		struct http2_stream *stream = _http2_find_stream(ctx, stream_id);
 		if (stream) {
 			if (stream->send_window_size > INT_MAX - (int)increment) {
-				stream->reset_error = EPROTO;
 				return _http2_reset_stream(stream, HTTP2_RST_FLOW_CONTROL_ERROR);
 			}
 			stream->send_window_size += (int)increment;
@@ -1856,8 +1857,7 @@ static int _http2_process_frames(struct http2_ctx *ctx)
 			/* Close the stream */
 			{
 				struct http2_stream *rst_stream = _http2_find_stream(ctx, stream_id);
-				if (rst_stream && !rst_stream->reset_received) {
-					rst_stream->reset_received = 1;
+				if (rst_stream && !rst_stream->reset_error) {
 					rst_stream->reset_code = read_uint32(payload);
 					rst_stream->reset_error = ECONNRESET;
 					_http2_mark_stream_reset(rst_stream);
@@ -2427,7 +2427,7 @@ void http2_stream_close(struct http2_stream *stream)
 		stream->state = HTTP2_STREAM_CLOSED;
 		stream->ex_data = NULL;
 		int send_rst =
-			ctx->status >= 0 && !stream->reset_received && !(stream->end_stream_sent && stream->end_stream_received);
+			ctx->status >= 0 && !stream->reset_error && !(stream->end_stream_sent && stream->end_stream_received);
 		if (send_rst) {
 			http2_send_rst_stream(ctx, stream->stream_id, 0); /* NO_ERROR */
 		}
@@ -3178,6 +3178,18 @@ int http2_ctx_is_closed(struct http2_ctx *ctx)
 	pthread_mutex_unlock(&ctx->mutex);
 
 	return is_closed;
+}
+
+int http2_ctx_is_draining(struct http2_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return 0;
+	}
+
+	pthread_mutex_lock(&ctx->mutex);
+	int draining = ctx->goaway_received;
+	pthread_mutex_unlock(&ctx->mutex);
+	return draining;
 }
 
 char *http2_stream_get_query_param(struct http2_stream *stream, const char *name)

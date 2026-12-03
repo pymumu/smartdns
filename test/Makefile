@@ -55,6 +55,9 @@ CXXFLAGS += $(ZLIB_CXXFLAGS)
 LDFLAGS += -lssl -lcrypto -lpthread -ldl -lgtest -lstdc++ -lm -rdynamic
 LDFLAGS += $(ZLIB_LDFLAGS)
 LDFLAGS += -Wl,--wrap=epoll_wait,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=gettimeofday,--wrap=connect
+LDFLAGS += -Wl,--wrap=fopen,--wrap=send,--wrap=poll,--wrap=pthread_mutex_lock
+LDFLAGS += -Wl,--wrap=_dns_client_add_to_group,--wrap=tlog_exit,--wrap=http2_stream_set_request,--wrap=accept4
+LDFLAGS += -Wl,--wrap=waitpid,--wrap=mkstemp,--wrap=free,--wrap=socket
 LDFLAGS += $(EXTRA_LDFLAGS)
 
 .PHONY: all clean test $(SMARTDNS_TEST_LIB)

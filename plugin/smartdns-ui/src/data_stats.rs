@@ -441,12 +441,18 @@ impl DataStats {
         if let Err(e) = ret {
             dns_log!(LogLevel::WARN, "refresh domain top list error: {}", e);
         }
-        let _ = self
+        if let Err(e) = self
             .db
-            .delete_hourly_query_count_before_timestamp(now.saturating_sub(30 * 24 * 3600 * 1000));
-        let _ = self
+            .delete_hourly_query_count_before_timestamp(now.saturating_sub(30 * 24 * 3600 * 1000))
+        {
+            dns_log!(LogLevel::WARN, "delete hourly query counts error: {}", e);
+        }
+        if let Err(e) = self
             .db
-            .delete_daily_query_count_before_timestamp(now.saturating_sub(90 * 24 * 3600 * 1000));
+            .delete_daily_query_count_before_timestamp(now.saturating_sub(90 * 24 * 3600 * 1000))
+        {
+            dns_log!(LogLevel::WARN, "delete daily query counts error: {}", e);
+        }
     }
 
     async fn update_stats(self: &Arc<Self>) {

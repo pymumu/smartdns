@@ -130,15 +130,22 @@
  *       not a BUG()-triggered abort).
  */
 
+#include "include/utils.h"
 #include "gtest/gtest.h"
 
+#include "dns_client/client_http2.h"
 #include "dns_client/client_socket.h"
 #include "dns_client/conn_stream.h"
 #include "dns_client/dns_client.h"
+#include "dns_client/query.h"
+#include "dns_server/server_http2.h"
+#include "dns_server/server_tls.h"
 
+#include <cstring>
+#include <fcntl.h>
 #include <openssl/ssl.h>
 #include <pthread.h>
-#include <cstring>
+#include <unistd.h>
 
 class ClientHttp2RetryReentrancy : public ::testing::Test
 {
@@ -160,6 +167,7 @@ static struct dns_server_info *make_https_server_info(void)
 	INIT_LIST_HEAD(&server_info->list);
 	INIT_LIST_HEAD(&server_info->check_list);
 	INIT_LIST_HEAD(&server_info->conn_stream_list);
+	INIT_LIST_HEAD(&server_info->http2_pending_stream_list);
 	pthread_mutex_init(&server_info->lock, NULL);
 	atomic_set(&server_info->refcnt, 1);
 	atomic_set(&server_info->is_alive, 1);
@@ -203,6 +211,258 @@ static struct dns_conn_stream *attach_https_conn_stream(struct dns_server_info *
 	/* conn_stream_list holds the "owning" reference, matching how a live
 	 * conn_stream is linked in client_http2.c when a stream is created. */
 	return stream;
+}
+
+static thread_local bool fail_http2_request_headers;
+extern "C" int __real_http2_stream_set_request(struct http2_stream *, const char *, const char *, const char *,
+											   const struct http2_header_pair *);
+extern "C" int __wrap_http2_stream_set_request(struct http2_stream *stream, const char *method, const char *path,
+											   const char *scheme, const struct http2_header_pair *headers)
+{
+	if (fail_http2_request_headers) {
+		errno = EINVAL;
+		return -1;
+	}
+	return __real_http2_stream_set_request(stream, method, path, scheme, headers);
+}
+
+class NativeHttp2Client : public ClientHttp2RetryReentrancy
+{
+  protected:
+	void SetUp() override
+	{
+		ASSERT_NO_FATAL_FAILURE(ClientHttp2RetryReentrancy::SetUp());
+		upstream = make_https_server_info();
+		/* An empty pipe's read end does not wake the real client worker. */
+		ASSERT_EQ(pipe2(fds, O_CLOEXEC | O_NONBLOCK), 0);
+		upstream->fd = fds[0];
+		event.events = EPOLLIN;
+		event.data.ptr = upstream;
+		ASSERT_EQ(epoll_ctl(client.epoll_fd, EPOLL_CTL_ADD, upstream->fd, &event), 0);
+		strcpy(upstream->flags.https.path, "/dns-query");
+		upstream->http2_ctx = http2_ctx_client_new("localhost", Read, Write, this, nullptr);
+		ASSERT_NE(upstream->http2_ctx, nullptr);
+		Frame(4, 0, 0, {});
+		ASSERT_EQ(http2_ctx_handshake(upstream->http2_ctx), 1);
+	}
+
+	void TearDown() override
+	{
+		if (upstream != nullptr) {
+			dns_client_server_info_release(upstream);
+		}
+		if (fds[1] >= 0) {
+			close(fds[1]);
+		}
+		for (auto *query : queries) {
+			_dns_client_query_release(query);
+		}
+		ClientHttp2RetryReentrancy::TearDown();
+	}
+
+	struct dns_query_struct *Queue(int outstanding = 1)
+	{
+		auto *query = static_cast<struct dns_query_struct *>(calloc(1, sizeof(struct dns_query_struct)));
+		INIT_LIST_HEAD(&query->dns_request_list);
+		INIT_LIST_HEAD(&query->conn_stream_list);
+		pthread_mutex_init(&query->lock, nullptr);
+		atomic_set(&query->refcnt, 1);
+		atomic_set(&query->retry_count, DNS_QUERY_RETRY);
+		atomic_set(&query->dns_request_sent, outstanding);
+		queries.push_back(query);
+		uint8_t packet[] = {0};
+		EXPECT_EQ(_dns_client_send_http2(upstream, query, packet, sizeof(packet)), 0);
+		return query;
+	}
+
+	void Frame(uint8_t type, uint8_t flags, uint8_t id, std::initializer_list<uint8_t> payload)
+	{
+		incoming.insert(incoming.end(), {0, 0, static_cast<uint8_t>(payload.size()), type, flags, 0, 0, 0, id});
+		incoming.insert(incoming.end(), payload);
+	}
+
+	int Process()
+	{
+		return _dns_client_process_http2(upstream, &event, 0);
+	}
+
+	struct dns_server_info *upstream = nullptr;
+
+  private:
+	static int Read(void *arg, uint8_t *data, int len)
+	{
+		auto &buf = static_cast<NativeHttp2Client *>(arg)->incoming;
+		if (buf.empty()) {
+			errno = EAGAIN;
+			return -1;
+		}
+		int count = (std::min)(len, static_cast<int>(buf.size()));
+		memcpy(data, buf.data(), count);
+		buf.erase(buf.begin(), buf.begin() + count);
+		return count;
+	}
+
+	static int Write(void *, const uint8_t *, int len)
+	{
+		return len;
+	}
+
+	int fds[2] = {-1, -1};
+	struct epoll_event event = {};
+	std::vector<uint8_t> incoming;
+	std::vector<struct dns_query_struct *> queries;
+};
+
+TEST_F(NativeHttp2Client, StreamSendFailureLeavesOtherRequestAndRetryBudgetIntact)
+{
+	auto *query = Queue(2); /* One HTTP/2 request and one outstanding request to another upstream. */
+	fail_http2_request_headers = true;
+	int result = Process();
+	fail_http2_request_headers = false;
+	EXPECT_EQ(result, 0);
+	EXPECT_EQ(atomic_read(&query->dns_request_sent), 1);
+	EXPECT_EQ(atomic_read(&query->retry_count), DNS_QUERY_RETRY);
+	EXPECT_TRUE(list_empty(&query->conn_stream_list));
+}
+
+TEST_F(NativeHttp2Client, BufferedBurstUsesASeparateFifoFromActiveStreams)
+{
+	auto *active = Queue();
+	ASSERT_EQ(Process(), 0);
+	std::vector<struct dns_query_struct *> queued;
+	for (int i = 0; i < 64; i++) {
+		queued.push_back(Queue());
+	}
+	ASSERT_FALSE(list_empty(&upstream->http2_pending_stream_list));
+	EXPECT_EQ(upstream->conn_stream_list.next, upstream->conn_stream_list.prev);
+	ASSERT_EQ(Process(), 0);
+	EXPECT_TRUE(list_empty(&upstream->http2_pending_stream_list));
+
+	auto *node = upstream->conn_stream_list.next;
+	ASSERT_NE(node, &upstream->conn_stream_list);
+	EXPECT_EQ(list_entry(node, struct dns_conn_stream, server_list)->query, active);
+	for (auto *query : queued) {
+		node = node->next;
+		ASSERT_NE(node, &upstream->conn_stream_list);
+		auto *stream = list_entry(node, struct dns_conn_stream, server_list);
+		EXPECT_EQ(stream->query, query);
+		EXPECT_NE(stream->http2_stream, nullptr);
+	}
+	EXPECT_EQ(node->next, &upstream->conn_stream_list);
+}
+
+TEST_F(NativeHttp2Client, LocalResponseResetSettlesRequest)
+{
+	auto *query = Queue(2);
+	ASSERT_EQ(Process(), 0);
+	Frame(1, 4, 1, {0x88, 0x0f, 0x0d, 0x01, '4'}); /* 200, content-length: 4 */
+	Frame(0, 1, 1, {0xde, 0xad});
+	Frame(0, 1, 1, {0xbe, 0xef}); /* DATA already in flight when the client resets the stream. */
+	ASSERT_EQ(Process(), 0);
+	EXPECT_EQ(atomic_read(&query->dns_request_sent), 1);
+	EXPECT_TRUE(list_empty(&query->conn_stream_list));
+	EXPECT_TRUE(list_empty(&upstream->conn_stream_list));
+	EXPECT_EQ(Process(), 0);
+}
+
+TEST_F(NativeHttp2Client, GoawayDrainsActiveStreamBeforeReconnectingForQueuedQuery)
+{
+	auto *first = Queue();
+	ASSERT_EQ(Process(), 0);
+	auto *second = Queue();
+	Frame(7, 0, 0, {0, 0, 0, 1, 0, 0, 0, 0});
+	ASSERT_EQ(Process(), 0);
+	EXPECT_FALSE(list_empty(&first->conn_stream_list));
+	EXPECT_FALSE(list_empty(&second->conn_stream_list));
+
+	Frame(1, 4, 1, {0x88});                                  /* 200 */
+	Frame(0, 1, 1, {0, 1, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0}); /* Empty DNS response. */
+	EXPECT_EQ(Process(), 1);
+	EXPECT_TRUE(list_empty(&first->conn_stream_list));
+	EXPECT_FALSE(list_empty(&second->conn_stream_list));
+}
+
+TEST(NativeHttp2Server, FatalWriteOnlyFlushFailsConnection)
+{
+	int pipe_fds[2];
+	ASSERT_EQ(pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK), 0);
+	Defer
+	{
+		close(pipe_fds[0]);
+		close(pipe_fds[1]);
+	};
+	int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	ASSERT_GE(epoll_fd, 0);
+	int previous_epoll = server.epoll_fd;
+	server.epoll_fd = epoll_fd;
+	Defer
+	{
+		server.epoll_fd = previous_epoll;
+		close(epoll_fd);
+	};
+	struct epoll_event write_event = {};
+	write_event.events = EPOLLOUT;
+	ASSERT_EQ(epoll_ctl(epoll_fd, EPOLL_CTL_ADD, pipe_fds[1], &write_event), 0);
+
+	int write_error = EAGAIN;
+	auto *ctx = http2_ctx_client_new(
+		"localhost", [](void *, uint8_t *, int) { return 0; },
+		[](void *arg, const uint8_t *, int) {
+			errno = *static_cast<int *>(arg);
+			return -1;
+		},
+		&write_error, nullptr);
+	ASSERT_NE(ctx, nullptr);
+	Defer
+	{
+		http2_ctx_close(ctx);
+	};
+	ASSERT_TRUE(http2_ctx_want_write(ctx));
+
+	struct dns_server_conn_tls_client downstream = {};
+	downstream.tcp.head.fd = pipe_fds[1];
+	downstream.http2_ctx = ctx;
+	write_error = EPIPE;
+	EXPECT_EQ(_dns_server_process_http2(&downstream, &write_event, 0), -1);
+}
+
+static thread_local int accepted_test_fd = -1;
+extern "C" int __real_accept4(int, struct sockaddr *, socklen_t *, int);
+extern "C" int __wrap_accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags)
+{
+	if (accepted_test_fd >= 0) {
+		int accepted = accepted_test_fd;
+		accepted_test_fd = -1;
+		memset(addr, 0, *len);
+		return accepted;
+	}
+	return __real_accept4(fd, addr, len, flags);
+}
+
+TEST(NativeHttp2Server, FailedTlsAcceptClosesAcceptedDescriptor)
+{
+	int fds[2];
+	ASSERT_EQ(pipe2(fds, O_CLOEXEC), 0);
+	Defer
+	{
+		close(fds[1]);
+	};
+	int previous_epoll = server.epoll_fd;
+	server.epoll_fd = -1;
+	Defer
+	{
+		server.epoll_fd = previous_epoll;
+	};
+
+	struct dns_server_conn_tls_server listener = {};
+	listener.head.fd = -1;
+	listener.head.type = DNS_CONN_TYPE_HTTPS_SERVER;
+	struct epoll_event event = {};
+	accepted_test_fd = fds[0];
+	EXPECT_EQ(_dns_server_tls_accept(&listener, &event, 0), -1);
+	EXPECT_EQ(accepted_test_fd, -1);
+	EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
+	EXPECT_EQ(errno, EBADF);
 }
 
 /*

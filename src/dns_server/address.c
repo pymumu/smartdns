@@ -172,8 +172,8 @@ int _dns_ip_address_copy(struct dns_request *request, const struct dns_ip_addres
 	return 0;
 }
 
-int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned char *addr, dns_type_t addr_type,
-							  int ping_time, struct dns_ip_address **out_addr_map)
+int _dns_ip_address_check_add_locked(struct dns_request *request, char *cname, unsigned char *addr,
+									 dns_type_t addr_type, int ping_time, struct dns_ip_address **out_addr_map)
 {
 	uint32_t key = 0;
 	struct dns_ip_address *addr_map = NULL;
@@ -194,7 +194,6 @@ int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned
 	/* store the ip address and the number of hits */
 	key = jhash(addr, addr_len, 0);
 	key = jhash(&addr_type, sizeof(addr_type), key);
-	pthread_mutex_lock(&request->ip_map_lock);
 	hash_for_each_possible(request->ip_map, addr_map, node, key)
 	{
 		if (addr_map->addr_type != addr_type) {
@@ -207,13 +206,14 @@ int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned
 
 		addr_map->hitnum++;
 		addr_map->recv_tick = get_tick_count();
-		pthread_mutex_unlock(&request->ip_map_lock);
+		if (out_addr_map != NULL) {
+			*out_addr_map = addr_map;
+		}
 		return -1;
 	}
 
 	addr_map = zalloc(1, sizeof(*addr_map));
 	if (addr_map == NULL) {
-		pthread_mutex_unlock(&request->ip_map_lock);
 		tlog(TLOG_ERROR, "malloc addr map failed");
 		return -1;
 	}
@@ -229,13 +229,21 @@ int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned
 
 	hash_add(request->ip_map, &addr_map->node, key);
 	atomic_inc(&request->ip_map_num);
-	pthread_mutex_unlock(&request->ip_map_lock);
 
 	if (out_addr_map != NULL) {
 		*out_addr_map = addr_map;
 	}
 
 	return 0;
+}
+
+int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned char *addr, dns_type_t addr_type,
+							  int ping_time, struct dns_ip_address **out_addr_map)
+{
+	pthread_mutex_lock(&request->ip_map_lock);
+	int ret = _dns_ip_address_check_add_locked(request, cname, addr, addr_type, ping_time, out_addr_map);
+	pthread_mutex_unlock(&request->ip_map_lock);
+	return ret;
 }
 
 void _dns_server_select_possible_ipaddress(struct dns_request *request)
@@ -281,7 +289,6 @@ void _dns_server_select_possible_ipaddress(struct dns_request *request)
 			maxhit_addr_map = addr_map;
 		}
 	}
-	pthread_mutex_unlock(&request->ip_map_lock);
 
 	if (maxhit_addr_map && maxhit > 1) {
 		selected_addr_map = maxhit_addr_map;
@@ -290,6 +297,7 @@ void _dns_server_select_possible_ipaddress(struct dns_request *request)
 	}
 
 	if (selected_addr_map == NULL) {
+		pthread_mutex_unlock(&request->ip_map_lock);
 		return;
 	}
 
@@ -314,9 +322,11 @@ void _dns_server_select_possible_ipaddress(struct dns_request *request)
 	default:
 		break;
 	}
+	pthread_mutex_unlock(&request->ip_map_lock);
 }
 
-struct dns_ip_address *_dns_ip_address_get(struct dns_request *request, unsigned char *addr, dns_type_t addr_type)
+struct dns_ip_address *_dns_ip_address_get_locked(struct dns_request *request, unsigned char *addr,
+												  dns_type_t addr_type)
 {
 	uint32_t key = 0;
 	struct dns_ip_address *addr_map = NULL;
@@ -334,7 +344,6 @@ struct dns_ip_address *_dns_ip_address_get(struct dns_request *request, unsigned
 	/* store the ip address and the number of hits */
 	key = jhash(addr, addr_len, 0);
 	key = jhash(&addr_type, sizeof(addr_type), key);
-	pthread_mutex_lock(&request->ip_map_lock);
 	hash_for_each_possible(request->ip_map, addr_tmp, node, key)
 	{
 		if (addr_type != addr_tmp->addr_type) {
@@ -348,7 +357,6 @@ struct dns_ip_address *_dns_ip_address_get(struct dns_request *request, unsigned
 		addr_map = addr_tmp;
 		break;
 	}
-	pthread_mutex_unlock(&request->ip_map_lock);
 
 	return addr_map;
 }

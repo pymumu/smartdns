@@ -738,13 +738,19 @@ impl DB {
         let mut is_cursor_prev = false;
         let param = match param {
             Some(v) => v,
-            None => return Ok((String::new(), String::new(), Vec::new())),
+            None => {
+                return Ok((
+                    " WHERE timestamp <= ?".to_string(),
+                    String::new(),
+                    vec![smartdns::get_utc_time_ms().to_string()],
+                ))
+            }
         };
         let mut order_timestamp_first = true;
         let mut cusor_with_timestamp = false;
 
-        let mut sql_where = Vec::new();
-        let mut sql_param: Vec<String> = Vec::new();
+        let mut sql_where = vec!["timestamp <= ?".to_string()];
+        let mut sql_param = vec![smartdns::get_utc_time_ms().to_string()];
         let mut sql_order = String::new();
 
         if let Some(v) = &param.id {
@@ -807,7 +813,7 @@ impl DB {
         if let Some(v) = &param.domain_type {
             let mode = param.domain_type_filter_mode.as_deref().unwrap_or("equals").to_lowercase();
             let op = match mode.as_str() {
-                "notequals" => "<>",
+                "notequal" | "notequals" => "<>",
                 "equals" => "=",
                 _ => return Err("domain_type_filter_mode param error".into()),
             };
@@ -825,12 +831,17 @@ impl DB {
         if let Some(v) = &param.domain_group {
             let mode = param.domain_group_filter_mode.as_deref().unwrap_or("equals").to_lowercase();
             let op = match mode.as_str() {
-                "notequals" => "<>",
+                "notequal" | "notequals" => "<>",
                 "equals" => "=",
                 _ => return Err("domain_group_filter_mode param error".into()),
             };
             if v == "default" {
-                sql_where.push(format!("domain_group {} ''", op));
+                let filter = if op == "=" {
+                    "domain_group IN ('', 'default')"
+                } else {
+                    "domain_group NOT IN ('', 'default')"
+                };
+                sql_where.push(filter.to_string());
             } else {
                 sql_where.push(format!("domain_group {} ?", op));
                 sql_param.push(v.clone());
@@ -946,11 +957,7 @@ impl DB {
             }
         }
 
-        let sql_where = if sql_where.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", sql_where.join(" AND "))
-        };
+        let sql_where = format!(" WHERE {}", sql_where.join(" AND "));
 
         Ok((sql_where, sql_order, sql_param))
     }
