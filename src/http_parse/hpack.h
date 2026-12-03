@@ -26,6 +26,7 @@ struct hpack_context {
 	size_t dynamic_table_size;
 	size_t max_dynamic_table_size;
 	int entry_count;
+	int defer_eviction;
 };
 
 /* Callback function for decoded headers */
@@ -60,6 +61,11 @@ void hpack_resize_dynamic_table(struct hpack_context *hpack, size_t new_size);
  * @return Number of bytes written, or -1 on error
  */
 int hpack_encode_header(struct hpack_context *hpack, const char *name, const char *value, uint8_t *buf, int buf_size);
+
+int hpack_encode_table_size_update(size_t size, uint8_t *buf, int buf_size);
+
+/* Publish or discard changes made while encoding on a shallow copy of hpack. */
+void hpack_finish_encoding(struct hpack_context *hpack, struct hpack_context *encoder, int success);
 
 /**
  * Decode headers

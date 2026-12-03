@@ -608,18 +608,23 @@ void hpack_init_context(struct hpack_context *hpack)
 	hpack->dynamic_table_size = 0;
 	hpack->max_dynamic_table_size = 65536; /* Default size */
 	hpack->entry_count = 0;
+	hpack->defer_eviction = 0;
 }
 
-void hpack_free_context(struct hpack_context *hpack)
+static void hpack_free_dynamic_entries(struct hpack_dynamic_entry *entry, const struct hpack_dynamic_entry *stop)
 {
-	struct hpack_dynamic_entry *entry = hpack->dynamic_table;
-	while (entry) {
+	while (entry != stop) {
 		struct hpack_dynamic_entry *next = entry->next;
 		free(entry->name);
 		free(entry->value);
 		free(entry);
 		entry = next;
 	}
+}
+
+void hpack_free_context(struct hpack_context *hpack)
+{
+	hpack_free_dynamic_entries(hpack->dynamic_table, NULL);
 	hpack->dynamic_table = NULL;
 	hpack->dynamic_table_size = 0;
 	hpack->entry_count = 0;
@@ -641,26 +646,19 @@ static int hpack_add_dynamic_entry(struct hpack_context *hpack, const char *name
 	}
 
 	/* Evict entries if necessary */
-	while (hpack->dynamic_table_size + entry_size > hpack->max_dynamic_table_size && hpack->dynamic_table) {
-		struct hpack_dynamic_entry *last = hpack->dynamic_table;
-		struct hpack_dynamic_entry *prev = NULL;
-
-		while (last->next) {
-			prev = last;
-			last = last->next;
+	while (hpack->dynamic_table_size + entry_size > hpack->max_dynamic_table_size && hpack->entry_count > 0) {
+		struct hpack_dynamic_entry **tail = &hpack->dynamic_table;
+		for (int i = 1; i < hpack->entry_count; i++) {
+			tail = &(*tail)->next;
 		}
 
-		if (prev) {
-			prev->next = NULL;
-		} else {
-			hpack->dynamic_table = NULL;
-		}
-
+		struct hpack_dynamic_entry *last = *tail;
 		hpack->dynamic_table_size -= last->size;
 		hpack->entry_count--;
-		free(last->name);
-		free(last->value);
-		free(last);
+		if (!hpack->defer_eviction) {
+			*tail = NULL;
+			hpack_free_dynamic_entries(last, NULL);
+		}
 	}
 
 	if (entry_size > hpack->max_dynamic_table_size) {
@@ -685,6 +683,28 @@ static int hpack_add_dynamic_entry(struct hpack_context *hpack, const char *name
 	hpack->entry_count++;
 
 	return 0;
+}
+
+void hpack_finish_encoding(struct hpack_context *hpack, struct hpack_context *encoder, int success)
+{
+	if (!success) {
+		hpack_free_dynamic_entries(encoder->dynamic_table, hpack->dynamic_table);
+		return;
+	}
+	if (encoder->dynamic_table == hpack->dynamic_table && encoder->entry_count == hpack->entry_count) {
+		return;
+	}
+
+	/* The retained prefix has the indexes used on the wire. Drop the evicted suffix. */
+	struct hpack_dynamic_entry **tail = &encoder->dynamic_table;
+	for (int i = 0; i < encoder->entry_count; i++) {
+		tail = &(*tail)->next;
+	}
+	hpack_free_dynamic_entries(*tail, NULL);
+	*tail = NULL;
+	hpack->dynamic_table = encoder->dynamic_table;
+	hpack->dynamic_table_size = encoder->dynamic_table_size;
+	hpack->entry_count = encoder->entry_count;
 }
 
 static int hpack_get_entry(struct hpack_context *hpack, uint64_t index, const char **name, const char **value)
@@ -742,7 +762,7 @@ static int hpack_find_index(struct hpack_context *hpack, const char *name, const
 	/* Search dynamic table */
 	struct hpack_dynamic_entry *entry = hpack->dynamic_table;
 	i = 0;
-	while (entry) {
+	while (i < hpack->entry_count) {
 		if (strcmp(entry->name, name) == 0) {
 			if (*name_only_index == 0) {
 				*name_only_index = HPACK_STATIC_TABLE_SIZE + 1 + i;
@@ -760,6 +780,12 @@ static int hpack_find_index(struct hpack_context *hpack, const char *name, const
 }
 
 /* HPACK encoding */
+
+int hpack_encode_table_size_update(size_t size, uint8_t *buf, int buf_size)
+{
+	buf[0] = 0x20;
+	return hpack_encode_integer(size, 5, buf, buf_size);
+}
 
 int hpack_encode_header(struct hpack_context *hpack, const char *name, const char *value, uint8_t *buf, int buf_size)
 {
