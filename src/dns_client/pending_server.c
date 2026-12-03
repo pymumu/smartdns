@@ -31,7 +31,7 @@
 
 static LIST_HEAD(pending_servers);
 static pthread_mutex_t pending_server_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int dns_client_has_bootstrap_dns = 0;
+static atomic_t dns_client_has_bootstrap_dns;
 
 /* get addr info */
 struct addrinfo *_dns_client_getaddr(const char *host, char *port, int type, int protocol)
@@ -80,50 +80,29 @@ static int _dns_client_resolv_ip_by_host(const char *host, char *ip, int ip_len)
 int _dns_client_add_to_pending_group(const char *group_name, const char *server_ip, int port,
 									 dns_server_type_t server_type, const struct client_dns_server_flags *flags)
 {
-	struct dns_server_pending *item = NULL;
-	struct dns_server_pending *tmp = NULL;
-	struct dns_server_pending *pending = NULL;
-	struct dns_server_pending_group *group = NULL;
-
 	if (group_name == NULL || server_ip == NULL) {
-		goto errout;
+		return -1;
 	}
 
-	pthread_mutex_lock(&pending_server_mutex);
-	list_for_each_entry_safe(item, tmp, &pending_servers, list)
-	{
-		if (memcmp(&item->flags, flags, sizeof(*flags)) != 0) {
-			continue;
-		}
-
-		if (strncmp(item->host, server_ip, DNS_HOSTNAME_LEN) == 0 && item->port == port && item->type == server_type) {
-			pending = item;
-			break;
-		}
-	}
-	pthread_mutex_unlock(&pending_server_mutex);
-
-	if (pending == NULL) {
-		tlog(TLOG_ERROR, "cannot found server for group %s: %s, %d, %d", group_name, server_ip, port, server_type);
-		goto errout;
-	}
-
-	group = zalloc(1, sizeof(*group));
+	struct dns_server_pending_group *group = zalloc(1, sizeof(*group));
 	if (group == NULL) {
-		goto errout;
+		return -1;
 	}
-	safe_strncpy(group->group_name, group_name, DNS_GROUP_NAME_LEN);
+	safe_strncpy(group->group_name, group_name, sizeof(group->group_name));
 
 	pthread_mutex_lock(&pending_server_mutex);
-	list_add_tail(&group->list, &pending->group_list);
-	pthread_mutex_unlock(&pending_server_mutex);
-
-	return 0;
-
-errout:
-	if (group) {
-		free(group);
+	struct dns_server_pending *pending;
+	list_for_each_entry(pending, &pending_servers, list)
+	{
+		if (pending->port == port && pending->type == server_type && strcmp(pending->host, server_ip) == 0 &&
+			memcmp(&pending->flags, flags, sizeof(*flags)) == 0) {
+			list_add_tail(&group->list, &pending->group_list);
+			pthread_mutex_unlock(&pending_server_mutex);
+			return 0;
+		}
 	}
+	pthread_mutex_unlock(&pending_server_mutex);
+	free(group);
 	return -1;
 }
 
@@ -243,7 +222,7 @@ int _dns_client_add_server_pending(const char *server_ip, const char *server_hos
 	}
 
 	if ((flags->server_flag & SERVER_FLAG_EXCLUDE_DEFAULT) == 0 || dns_conf_exist_bootstrap_dns) {
-		dns_client_has_bootstrap_dns = 1;
+		atomic_set(&dns_client_has_bootstrap_dns, 1);
 	}
 
 	return 0;
@@ -262,7 +241,9 @@ static int _dns_client_pending_server_resolve(const struct dns_result *result, v
 		has_soa = 1;
 	}
 
+	pthread_mutex_lock(&pending_server_mutex);
 	if (result->addr_type == DNS_T_A) {
+		pending->query_v4 = 0;
 		pending->ping_time_v4 = -1;
 		if (result->rtcode == DNS_RC_NOERROR && result->ip_num > 0) {
 			pending->has_v4 = 1;
@@ -275,6 +256,7 @@ static int _dns_client_pending_server_resolve(const struct dns_result *result, v
 			pending->has_soa_v4 = 1;
 		}
 	} else if (result->addr_type == DNS_T_AAAA) {
+		pending->query_v6 = 0;
 		pending->ping_time_v6 = -1;
 		if (result->rtcode == DNS_RC_NOERROR && result->ip_num > 0) {
 			pending->has_v6 = 1;
@@ -290,6 +272,7 @@ static int _dns_client_pending_server_resolve(const struct dns_result *result, v
 		ret = -1;
 	}
 
+	pthread_mutex_unlock(&pending_server_mutex);
 	_dns_client_server_pending_release(pending);
 	return ret;
 }
@@ -314,10 +297,12 @@ int _dns_client_add_to_group_pending(const char *group_name, const char *server_
 		return _dns_client_add_to_pending_group(group_name, server_ip, port, server_type, flags);
 	}
 
-	return _dns_client_add_to_group(group_name, server_info);
+	int ret = _dns_client_add_to_group(group_name, server_info);
+	dns_client_server_info_release(server_info);
+	return ret;
 }
 
-static int _dns_client_add_pendings(struct dns_server_pending *pending, char *ip)
+static int _dns_client_add_pendings(struct dns_server_pending *pending, const char *ip)
 {
 	struct dns_server_pending_group *group = NULL;
 	struct dns_server_pending_group *tmp = NULL;
@@ -334,15 +319,19 @@ static int _dns_client_add_pendings(struct dns_server_pending *pending, char *ip
 		ip = ip_tmp;
 	}
 
-	if (_dns_client_add_server_pending(ip, pending->host, pending->port, pending->type, &pending->flags, 0) != 0) {
-		return -1;
+	if (!pending->published) {
+		if (_dns_client_add_server_pending(ip, pending->host, pending->port, pending->type, &pending->flags, 0) != 0) {
+			return -1;
+		}
+		pending->published = 1;
+		safe_strncpy(pending->resolved_ip, ip, sizeof(pending->resolved_ip));
 	}
 
 	list_for_each_entry_safe(group, tmp, &pending->group_list, list)
 	{
-		if (_dns_client_add_to_group_pending(group->group_name, ip, pending->port, pending->type, &pending->flags, 0) !=
+		if (_dns_client_add_to_group_pending(group->group_name, pending->resolved_ip, pending->port, pending->type, &pending->flags, 0) !=
 			0) {
-			tlog(TLOG_WARN, "add server to group failed, skip add.");
+			return -1;
 		}
 
 		list_del_init(&group->list);
@@ -354,6 +343,7 @@ static int _dns_client_add_pendings(struct dns_server_pending *pending, char *ip
 
 void _dns_client_remove_all_pending_servers(void)
 {
+	atomic_set(&dns_client_has_bootstrap_dns, 0);
 	struct dns_server_pending *pending = NULL;
 	struct dns_server_pending *tmp = NULL;
 	LIST_HEAD(remove_list);
@@ -375,6 +365,48 @@ void _dns_client_remove_all_pending_servers(void)
 	}
 }
 
+int _dns_client_remove_pending_server(const char *host, int port, dns_server_type_t type)
+{
+	struct dns_server_pending *pending, *tmp;
+	LIST_HEAD(removed);
+	pthread_mutex_lock(&pending_server_mutex);
+	list_for_each_entry_safe(pending, tmp, &pending_servers, list)
+	{
+		if (pending->port == port && pending->type == type && strcmp(pending->host, host) == 0) {
+			list_move_tail(&pending->list, &removed);
+		}
+	}
+	int found = !list_empty(&removed);
+	while (!list_empty(&removed)) {
+		pending = list_first_entry(&removed, struct dns_server_pending, list);
+		list_del_init(&pending->list);
+		pthread_mutex_unlock(&pending_server_mutex);
+		_dns_client_server_pending_release(pending);
+		pthread_mutex_lock(&pending_server_mutex);
+	}
+	pthread_mutex_unlock(&pending_server_mutex);
+	return found;
+}
+
+static void _dns_client_start_pending_query(struct dns_server_pending *pending, dns_type_t type, unsigned int *active)
+{
+	pthread_mutex_lock(&pending_server_mutex);
+	if (*active || list_empty(&pending->list)) {
+		pthread_mutex_unlock(&pending_server_mutex);
+		return;
+	}
+	*active = 1;
+	_dns_client_server_pending_get(pending);
+	pthread_mutex_unlock(&pending_server_mutex);
+
+	if (dns_server_query(pending->host, type, NULL, _dns_client_pending_server_resolve, pending) != 0) {
+		pthread_mutex_lock(&pending_server_mutex);
+		*active = 0;
+		pthread_mutex_unlock(&pending_server_mutex);
+		_dns_client_server_pending_release(pending);
+	}
+}
+
 void _dns_client_add_pending_servers(void)
 {
 #ifdef TEST
@@ -382,116 +414,53 @@ void _dns_client_add_pending_servers(void)
 #else
 	const int delay_value = 3;
 #endif
-	struct dns_server_pending *pending = NULL;
-	struct dns_server_pending *tmp = NULL;
-	static int delay = delay_value;
-	LIST_HEAD(retry_list);
+	static int delay = 0;
+	struct dns_server_pending *pending, *tmp;
+	LIST_HEAD(work);
 
-	/* add pending server after 3 seconds */
 	if (++delay < delay_value) {
 		return;
 	}
 	delay = 0;
 
 	pthread_mutex_lock(&pending_server_mutex);
-	if (list_empty(&pending_servers)) {
-		atomic_set(&client.run_period, 0);
-	} else {
-		atomic_set(&client.run_period, 1);
-	}
-
-	list_for_each_entry_safe(pending, tmp, &pending_servers, list)
+	atomic_set(&client.run_period, !list_empty(&pending_servers));
+	list_for_each_entry(pending, &pending_servers, list)
 	{
-		list_add(&pending->retry_list, &retry_list);
+		list_add_tail(&pending->retry_list, &work);
 		_dns_client_server_pending_get(pending);
 	}
 	pthread_mutex_unlock(&pending_server_mutex);
 
-	list_for_each_entry_safe(pending, tmp, &retry_list, retry_list)
+	list_for_each_entry_safe(pending, tmp, &work, retry_list)
 	{
-		/* send dns type A, AAAA query to bootstrap DNS server */
-		int add_success = 0;
-		char *dnsserver_ip = NULL;
-
-		/* if has no bootstrap DNS, just call getaddrinfo to get address */
-		if (dns_client_has_bootstrap_dns == 0) {
-			list_del_init(&pending->retry_list);
-			_dns_client_server_pending_release(pending);
-			pending->retry_cnt++;
-			if (_dns_client_add_pendings(pending, pending->host) != 0) {
-				pthread_mutex_unlock(&pending_server_mutex);
-				tlog(TLOG_INFO, "add pending DNS server %s from resolv.conf failed, retry %d...", pending->host,
-					 pending->retry_cnt - 1);
-				if (pending->retry_cnt - 1 > DNS_PENDING_SERVER_RETRY) {
-					tlog(TLOG_WARN, "add pending DNS server %s from resolv.conf failed, exit...", pending->host);
-					exit(1);
-				}
-				continue;
-			}
-			_dns_client_server_pending_release(pending);
-			continue;
-		}
-
-		if (pending->query_v4 == 0) {
-			pending->query_v4 = 1;
-			_dns_client_server_pending_get(pending);
-			if (dns_server_query(pending->host, DNS_T_A, NULL, _dns_client_pending_server_resolve, pending) != 0) {
-				_dns_client_server_pending_release(pending);
-				pending->query_v4 = 0;
-			}
-		}
-
-		if (pending->query_v6 == 0) {
-			pending->query_v6 = 1;
-			_dns_client_server_pending_get(pending);
-			if (dns_server_query(pending->host, DNS_T_AAAA, NULL, _dns_client_pending_server_resolve, pending) != 0) {
-				_dns_client_server_pending_release(pending);
-				pending->query_v6 = 0;
-			}
-		}
-
 		list_del_init(&pending->retry_list);
+		int bootstrap = atomic_read(&dns_client_has_bootstrap_dns) && dns_server_num() > 0;
+		if (bootstrap) {
+			_dns_client_start_pending_query(pending, DNS_T_A, &pending->query_v4);
+			_dns_client_start_pending_query(pending, DNS_T_AAAA, &pending->query_v6);
+		}
+
+		char ip[DNS_HOSTNAME_LEN] = {0};
+		if (!bootstrap) {
+			_dns_client_resolv_ip_by_host(pending->host, ip, sizeof(ip));
+		}
+		pthread_mutex_lock(&pending_server_mutex);
+		if (bootstrap) {
+			if (pending->has_v4 && (!pending->has_v6 || pending->ping_time_v4 <= pending->ping_time_v6)) {
+				safe_strncpy(ip, pending->ipv4, sizeof(ip));
+			} else if (pending->has_v6) {
+				safe_strncpy(ip, pending->ipv6, sizeof(ip));
+			}
+		}
+		int added = !list_empty(&pending->list) && (ip[0] || pending->published) && _dns_client_add_pendings(pending, ip) == 0;
+		if (added) {
+			list_del_init(&pending->list);
+		}
+		pthread_mutex_unlock(&pending_server_mutex);
+		if (added) {
+			_dns_client_server_pending_release(pending);
+		}
 		_dns_client_server_pending_release(pending);
-
-		/* if both A, AAAA has query result, select fastest IP address */
-		if (pending->has_v4 && pending->has_v6) {
-			if (pending->ping_time_v4 <= pending->ping_time_v6 && pending->ipv4[0]) {
-				dnsserver_ip = pending->ipv4;
-			} else {
-				dnsserver_ip = pending->ipv6;
-			}
-		} else if (pending->has_v4) {
-			dnsserver_ip = pending->ipv4;
-		} else if (pending->has_v6) {
-			dnsserver_ip = pending->ipv6;
-		}
-
-		if (dnsserver_ip && dnsserver_ip[0]) {
-			if (_dns_client_add_pendings(pending, dnsserver_ip) == 0) {
-				add_success = 1;
-			}
-		}
-
-		pending->retry_cnt++;
-		if (pending->retry_cnt == 1) {
-			continue;
-		}
-
-		if (dnsserver_ip == NULL && pending->has_soa_v4 && pending->has_soa_v6) {
-			tlog(TLOG_WARN, "add pending DNS server %s failed, no such host.", pending->host);
-			_dns_client_server_pending_remove(pending);
-			continue;
-		}
-
-		if (pending->retry_cnt - 1 > DNS_PENDING_SERVER_RETRY || add_success) {
-			if (add_success == 0) {
-				tlog(TLOG_WARN, "add pending DNS server %s failed.", pending->host);
-			}
-			_dns_client_server_pending_remove(pending);
-		} else {
-			tlog(TLOG_INFO, "add pending DNS server %s failed, retry %d...", pending->host, pending->retry_cnt - 1);
-			pending->query_v4 = 0;
-			pending->query_v6 = 0;
-		}
 	}
 }

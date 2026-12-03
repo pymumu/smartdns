@@ -41,6 +41,8 @@ struct dns_server_info *_dns_client_get_server(const char *server_ip, int port, 
 int _dns_client_server_add(const char *server_ip, const char *server_host, int port, dns_server_type_t server_type,
 						   struct client_dns_server_flags *flags);
 
+void _dns_client_retire_servers(void);
+
 void _dns_client_check_servers(void);
 #ifdef __cplusplus
 }

@@ -18,6 +18,7 @@
 
 #include "client.h"
 #include "smartdns/dns.h"
+#include "smartdns/dns_client.h"
 #include "include/utils.h"
 #include "server.h"
 #include "gtest/gtest.h"
@@ -65,4 +66,19 @@ server udp://example.com:61053 -group test
 	EXPECT_EQ(client.GetStatus(), "NOERROR");
 	EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.com");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+
+TEST_F(BootStrap, RemovingAnUpstreamLeavesOtherGroupsUsable)
+{
+	smartdns::Server resolver(smartdns::Server::CREATE_MODE_THREAD);
+	ASSERT_TRUE(resolver.Start("bind 127.0.0.1:60053\nserver 127.0.0.1:62053\n"));
+	struct client_dns_server_flags flags = {};
+	ASSERT_EQ(dns_client_add_group("retire-test"), 0);
+	ASSERT_EQ(dns_client_add_server("127.0.0.1", 62054, DNS_SERVER_UDP, &flags), 0);
+	ASSERT_EQ(dns_client_add_to_group("retire-test", "127.0.0.1", 62054, DNS_SERVER_UDP, &flags), 0);
+	ASSERT_EQ(dns_client_remove_server("127.0.0.1", 62054, DNS_SERVER_UDP), 0);
+	EXPECT_EQ(dns_client_remove_server("127.0.0.1", 62054, DNS_SERVER_UDP), -1);
+	EXPECT_EQ(dns_client_remove_group("retire-test"), 0);
+	EXPECT_EQ(dns_client_remove_server("127.0.0.1", 62053, DNS_SERVER_UDP), 0);
 }
