@@ -59,8 +59,11 @@ static int _conf_qtype_soa(uint8_t *soa_table, int argc, char *argv[])
 					return -1;
 				}
 			}
-			if (*next != '\0' || last < first || last > MAX_QTYPE_NUM) {
+			if (*next != '\0' || last < first) {
 				return -1;
+			}
+			if (last > MAX_QTYPE_NUM) {
+				last = MAX_QTYPE_NUM;
 			}
 			for (long qtype = first; qtype <= last; qtype++) {
 				uint8_t bit = 1U << (qtype % 8);
