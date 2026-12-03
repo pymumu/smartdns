@@ -252,6 +252,7 @@ struct dns_conn_stream {
 	int recv_done;
 	SSL *quic_stream;
 	struct http2_stream *http2_stream;
+	int http2_refused;
 	dns_server_type_t type;
 };
 

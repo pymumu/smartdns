@@ -1537,6 +1537,35 @@ TEST_F(LIBHTTP2, OversizedBodyReturnsConnectionCreditAndReleasesSlot)
 	http2_ctx_close(ctx);
 }
 
+TEST_F(LIBHTTP2, ContentLengthResetReleasesSlotForNextRequest)
+{
+	struct http2_settings settings = {};
+	settings.max_concurrent_streams = 1;
+	auto *ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &settings);
+	ASSERT_NE(ctx, nullptr);
+
+	const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+	ASSERT_EQ(write(client_sock, preface, sizeof(preface) - 1), sizeof(preface) - 1);
+	WriteClientFrame(0x04, 0, 0, nullptr, 0);
+	ASSERT_EQ(http2_ctx_handshake(ctx), 1);
+
+	const uint8_t headers[] = {
+		0x83, 0x84, 0x86,     // POST / over HTTP
+		0x0f, 0x0d, 0x01, '4' // content-length: 4
+	};
+	const uint8_t body[] = {1, 2};
+	WriteClientFrame(0x01, 0x05, 1, headers, sizeof(headers)); // Missing body.
+	WriteClientFrame(0x01, 0x04, 3, headers, sizeof(headers));
+	WriteClientFrame(0x00, 0, 3, body, 1);
+	WriteClientFrame(0x00, 0x01, 3, body, sizeof(body)); // Short body.
+	WriteClientFrame(0x01, 0x05, 5, headers, 3);
+
+	auto *stream = http2_ctx_accept_stream(ctx);
+	ASSERT_EQ(http2_stream_get_id(stream), 5);
+	http2_stream_close(stream);
+	http2_ctx_close(ctx);
+}
+
 TEST_F(LIBHTTP2, DataOnIdleStreamFailsProtocol)
 {
 	struct http2_ctx *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
