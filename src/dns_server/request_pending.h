@@ -27,6 +27,10 @@ extern "C" {
 
 int _dns_server_reply_all_pending_list(struct dns_request *request, struct dns_server_post_context *context);
 
+void _dns_server_abort_pending(struct dns_request *owner);
+
+void _dns_server_expire_pending(unsigned long now);
+
 int _dns_server_set_to_pending_list(struct dns_request *request);
 
 #ifdef __cplusplus

@@ -236,10 +236,6 @@ void _dns_server_request_release_complete(struct dns_request *request, int do_co
 	list_del_init(&request->check_list);
 	pthread_mutex_unlock(&server.request_list_lock);
 
-	pthread_mutex_lock(&server.request_pending_lock);
-	list_del_init(&request->pending_list);
-	pthread_mutex_unlock(&server.request_pending_lock);
-
 	if (do_complete && atomic_read(&request->plugin_complete_called) == 0) {
 		/* Select max hit ip address, and return to client */
 		_dns_server_select_possible_ipaddress(request);
@@ -255,6 +251,8 @@ void _dns_server_request_release_complete(struct dns_request *request, int do_co
 	if (atomic_inc_return(&request->plugin_complete_called) == 1) {
 		smartdns_plugin_func_server_complete_request(request);
 	}
+
+	_dns_server_abort_pending(request);
 
 	if (atomic_dec_return(&request->refcnt) > 0) {
 		/* plugin may hold request. */

@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "dns_server/dns_server.h"
+#include "dns_server/request_pending.h"
 
 class mDNS : public ::testing::Test
 {
@@ -38,6 +39,37 @@ class mDNS : public ::testing::Test
 	virtual void SetUp() {}
 	virtual void TearDown() {}
 };
+
+TEST(mDNS, StalePendingOwnerReleasesWaiters)
+{
+	std::atomic<int> owner_result{-1};
+	std::atomic<int> waiter_result{-1};
+	smartdns::MockServer upstream;
+	smartdns::Server resolver(smartdns::Server::CREATE_MODE_THREAD);
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:62063", [](struct smartdns::ServerRequestContext *) {
+		return smartdns::SERVER_REQUEST_NO_RESPONSE;
+	}));
+	ASSERT_TRUE(resolver.Start(R"(
+bind 127.0.0.1:62062
+server 127.0.0.1:62063
+dualstack-ip-selection no
+cache-size 0
+)"));
+
+	auto callback = [](const struct dns_result *result, void *user) {
+		static_cast<std::atomic<int> *>(user)->store(result->rtcode);
+		return 0;
+	};
+	const char *name = "stale-pending.test";
+	ASSERT_EQ(dns_server_query(name, DNS_T_A, nullptr, callback, &owner_result), 0);
+	ASSERT_EQ(dns_server_query(name, DNS_T_A, nullptr, callback, &waiter_result), 0);
+	const auto now = get_tick_count();
+	_dns_server_expire_pending(now);
+	EXPECT_EQ(waiter_result.load(), -1);
+	_dns_server_expire_pending(now + 60000);
+	EXPECT_EQ(waiter_result.load(), DNS_RC_SERVFAIL);
+	EXPECT_EQ(owner_result.load(), -1);
+}
 
 TEST(mDNS, ImmediateDualstackDrainsPendingWaiters)
 {
