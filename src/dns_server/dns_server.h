@@ -230,6 +230,7 @@ struct dns_ip_address {
 	dns_type_t addr_type;
 	char cname[DNS_MAX_CNAME_LEN];
 	unsigned char ip_addr[DNS_RR_AAAA_LEN];
+	int ip_rule_cname_replacement;
 };
 
 struct dns_request_pending_list {
@@ -403,9 +404,12 @@ struct dns_request {
 	int no_cache;
 	int no_ipalias;
 	int no_ip_rule_cname;
-	char ip_rule_cname[DNS_MAX_CNAME_LEN];
-	unsigned char ip_rule_cname_originals[MAX_IP_NUM][DNS_RR_AAAA_LEN];
+	struct {
+		const char *target;
+		unsigned char ip[DNS_RR_AAAA_LEN];
+	} ip_rule_cname_originals[MAX_IP_NUM];
 	int ip_rule_cname_original_count;
+	atomic_t ip_rule_cname_wait;
 
 	int has_cname_loop;
 

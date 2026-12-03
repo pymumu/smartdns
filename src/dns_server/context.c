@@ -103,6 +103,7 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 		return 0;
 	}
 
+	pthread_mutex_lock(&request->ip_map_lock);
 	domain = request->domain;
 	/* add CNAME record */
 	if (request->has_cname) {
@@ -111,19 +112,18 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 
 	/* add fasted ip address at first place of dns RR */
 	if (request->has_ip) {
-		added_ip_addr = _dns_ip_address_get(request, request->ip_addr, request->qtype);
+		added_ip_addr = _dns_ip_address_get_locked(request, request->ip_addr, request->qtype);
 		_dns_rrs_result_log(context, added_ip_addr);
 	}
 
 	if (request->passthrough == 2) {
 		ignore_speed = 1;
 	}
-	if (request->ip_rule_cname[0] != '\0') {
+	if (request->ip_rule_cname_original_count > 0) {
 		ignore_speed = 1;
 	}
 
 	while (true) {
-		pthread_mutex_lock(&request->ip_map_lock);
 		hash_for_each_safe(request->ip_map, bucket, tmp, addr_map, node)
 		{
 			if (context->ip_num >= request->conf->dns_max_reply_ip_num) {
@@ -146,7 +146,7 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 				continue;
 			}
 
-			if (addr_map->hitnum < maxhit && ignore_speed == 1) {
+			if (addr_map->hitnum < maxhit && ignore_speed == 1 && request->ip_rule_cname_original_count == 0) {
 				continue;
 			}
 
@@ -166,7 +166,6 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 			}
 			_dns_rrs_result_log(context, addr_map);
 		}
-		pthread_mutex_unlock(&request->ip_map_lock);
 
 		if (context->ip_num <= 0 && ignore_speed == 0) {
 			ignore_speed = 1;
@@ -175,6 +174,7 @@ static int _dns_rrs_add_all_best_ip(struct dns_server_post_context *context)
 		}
 	}
 
+	pthread_mutex_unlock(&request->ip_map_lock);
 	return ret;
 }
 
@@ -785,10 +785,6 @@ static int _dns_result_child_post(struct dns_server_post_context *context)
 		parent_context.do_reply = context->do_reply;
 		parent_context.reply_ttl = context->reply_ttl;
 		parent_context.cache_ttl = context->cache_ttl;
-		if (parent_request->ip_rule_cname[0] != '\0' && parent_request->ip_ttl > 0) {
-			parent_context.reply_ttl = parent_request->ip_ttl;
-			parent_context.cache_ttl = parent_request->ip_ttl;
-		}
 		parent_context.skip_notify_count = context->skip_notify_count;
 		parent_context.select_all_best_ip = 1;
 		parent_context.no_release_parent = context->no_release_parent;

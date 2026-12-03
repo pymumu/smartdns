@@ -44,10 +44,14 @@ int _dns_server_has_bind_flag(struct dns_request *request, uint32_t flag)
 	return -1;
 }
 
-static int _dns_server_request_complete_with_all_IPs(struct dns_request *request, int with_all_ips)
+int _dns_server_request_complete_with_all_IPs(struct dns_request *request, int with_all_ips)
 {
 	int ttl = 0;
 	struct dns_server_post_context context;
+
+	if (atomic_read(&request->ip_rule_cname_wait) > 0) {
+		return 0;
+	}
 
 	if (request->rcode == DNS_RC_SERVFAIL) {
 		ttl = DNS_SERVER_FAIL_TTL;
