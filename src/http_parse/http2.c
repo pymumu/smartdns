@@ -128,6 +128,7 @@ struct http2_stream {
 	int body_buffer_len;
 	int body_read_offset;
 	int end_stream_received;
+	int headers_received;
 	int end_stream_sent;
 	int end_stream_read_handled; /* Flag to track if EOF has been reported to app */
 	int reset_received;
@@ -185,6 +186,7 @@ struct http2_ctx {
 	int want_write;
 	uint8_t *pending_write_buffer;
 	int pending_write_len;
+	int pending_write_retry_len;
 	int pending_write_capacity;
 
 	/* HPACK */
@@ -226,6 +228,14 @@ static int _http2_send_settings(struct http2_ctx *ctx, int ack);
 static int _http2_send_window_update(struct http2_ctx *ctx, uint32_t stream_id, int increment);
 static int _http2_process_frames(struct http2_ctx *ctx);
 static int http2_send_rst_stream(struct http2_ctx *ctx, uint32_t stream_id, uint32_t error_code);
+
+static int _http2_on_trailer(void *invalid, const char *name, const char *value)
+{
+	if (name[0] == ':') {
+		*(int *)invalid = 1;
+	}
+	return 0;
+}
 
 static void _http2_free_headers(struct http2_stream *stream);
 static struct http2_stream *_http2_find_stream(struct http2_ctx *ctx, uint32_t stream_id);
@@ -456,7 +466,7 @@ static int _http2_get_content_length(struct http2_stream *stream, int *content_l
 	errno = 0;
 	value = strtol(content_length_str, &endptr, 10);
 	if (endptr == content_length_str || *endptr != '\0') {
-		return 0;
+		return -1;
 	}
 
 	if (errno == ERANGE || value < 0 || value > INT_MAX) {
@@ -506,7 +516,8 @@ static int _http2_stream_is_accept_ready(struct http2_ctx *ctx, struct http2_str
 		return 0;
 	}
 
-	if (stream->accepted || list_empty(&stream->header_list.list) || stream->end_stream_sent) {
+	if (stream->accepted || !stream->headers_received || stream->end_stream_sent ||
+		(ctx->settings.recv_body_limit > 0 && !stream->end_stream_received)) {
 		return 0;
 	}
 
@@ -558,40 +569,22 @@ static int _http2_send_frame(struct http2_ctx *ctx, const uint8_t *data, int len
 	int total_sent = 0;
 	int unsent = 0;
 
-	/* First, try to flush any pending writes */
-	if (ctx->pending_write_len > 0) {
-		int ret = ctx->bio_write(ctx->private_data, ctx->pending_write_buffer, ctx->pending_write_len);
-		if (ret < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				ctx->want_write = 1;
-				/* Still have pending data, buffer new data too */
+	/* A blocked TLS write must retry the same byte range. New frames may queue behind it. */
+	while (ctx->pending_write_len > 0) {
+		int length = ctx->pending_write_retry_len ? ctx->pending_write_retry_len : ctx->pending_write_len;
+		int ret = ctx->bio_write(ctx->private_data, ctx->pending_write_buffer, length);
+		if (ret <= 0) {
+			if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				ctx->pending_write_retry_len = length;
 				goto buffer_new_data;
 			}
-			/* Real error */
-			ctx->status = HTTP2_ERR_IO;
+			ctx->status = ret == 0 ? HTTP2_ERR_EOF : HTTP2_ERR_IO;
 			pthread_mutex_unlock(&ctx->mutex);
 			return -1;
 		}
-
-		if (ret > 0) {
-			/* Partial or complete write */
-			if (ret < ctx->pending_write_len) {
-				/* Partial write, move remaining data */
-				memmove(ctx->pending_write_buffer, ctx->pending_write_buffer + ret, ctx->pending_write_len - ret);
-				ctx->pending_write_len -= ret;
-				ctx->want_write = 1;
-				goto buffer_new_data;
-			} else {
-				/* Complete write of pending data */
-				ctx->pending_write_len = 0;
-				ctx->want_write = 0;
-			}
-		} else if (ret == 0) {
-			/* Connection closed */
-			ctx->status = HTTP2_ERR_EOF;
-			pthread_mutex_unlock(&ctx->mutex);
-			return -1;
-		}
+		ctx->pending_write_retry_len = 0;
+		ctx->pending_write_len -= ret;
+		memmove(ctx->pending_write_buffer, ctx->pending_write_buffer + ret, ctx->pending_write_len);
 	}
 
 	/* Now try to send the new data */
@@ -599,7 +592,7 @@ static int _http2_send_frame(struct http2_ctx *ctx, const uint8_t *data, int len
 		int ret = ctx->bio_write(ctx->private_data, data + total_sent, len - total_sent);
 		if (ret < 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				ctx->want_write = 1;
+				ctx->pending_write_retry_len = len - total_sent;
 				/* Buffer remaining data */
 				goto buffer_new_data;
 			}
@@ -628,16 +621,23 @@ buffer_new_data:
 	unsent = len - total_sent;
 	if (unsent > 0) {
 		/* Ensure buffer capacity */
+		if (ctx->pending_write_len > INT_MAX - unsent) {
+			ctx->status = HTTP2_ERR_IO;
+			pthread_mutex_unlock(&ctx->mutex);
+			return -1;
+		}
 		int needed = ctx->pending_write_len + unsent;
 		if (needed > ctx->pending_write_capacity) {
 			int new_capacity = ctx->pending_write_capacity ? safe_buffer_size(ctx->pending_write_capacity, 2) : 8192;
 			if (new_capacity < 0) {
+				ctx->status = HTTP2_ERR_IO;
 				pthread_mutex_unlock(&ctx->mutex);
 				return -1;
 			}
 			while (new_capacity < needed) {
 				int temp = safe_buffer_size(new_capacity, 2);
 				if (temp < 0) {
+					ctx->status = HTTP2_ERR_IO;
 					pthread_mutex_unlock(&ctx->mutex);
 					return -1;
 				}
@@ -645,6 +645,7 @@ buffer_new_data:
 			}
 			uint8_t *new_buffer = realloc(ctx->pending_write_buffer, new_capacity);
 			if (!new_buffer) {
+				ctx->status = HTTP2_ERR_IO;
 				pthread_mutex_unlock(&ctx->mutex);
 				return -1;
 			}
@@ -1236,7 +1237,7 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 		return _http2_return_discarded_data_credit(ctx, frame_len);
 	}
 
-	if (_http2_invalid_content_length(stream, body_len, flags & HTTP2_FLAG_END_STREAM)) {
+	if (!stream->headers_received || _http2_invalid_content_length(stream, body_len, flags & HTTP2_FLAG_END_STREAM)) {
 		if (_http2_reset_stream(stream, HTTP2_RST_PROTOCOL_ERROR) < 0) {
 			return -1;
 		}
@@ -1416,7 +1417,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	}
 
 	/* Clear old headers only if this is a new HEADERS frame */
-	if (frame_type == HTTP2_FRAME_HEADERS) {
+	if (frame_type == HTTP2_FRAME_HEADERS && !stream->headers_received) {
 		_http2_free_headers(stream);
 	}
 
@@ -1439,10 +1440,12 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 		return 0;
 	}
 
+	int invalid_trailers = 0;
 	uint8_t headers_flags = frame_type == HTTP2_FRAME_CONTINUATION ? ctx->continuation_flags : flags;
 	if (ctx->header_block_len > 0) {
-		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len, _http2_on_header,
-								 stream) < 0) {
+		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len,
+								 stream->headers_received ? _http2_on_trailer : _http2_on_header,
+								 stream->headers_received ? (void *)&invalid_trailers : (void *)stream) < 0) {
 			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_COMPRESSION_ERROR);
 			_http2_clear_continuation(ctx);
 			if (use_tmp_stream) {
@@ -1465,6 +1468,19 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 		}
 		return 0;
 	}
+
+	if (stream->headers_received && (invalid_trailers || !(headers_flags & HTTP2_FLAG_END_STREAM))) {
+		return _http2_reset_stream(stream, HTTP2_RST_PROTOCOL_ERROR);
+	}
+
+	if (!stream->headers_received && ctx->is_client) {
+		const char *status = _http2_stream_get_header_value(stream, ":status");
+		if (status != NULL && atoi(status) >= 100 && atoi(status) < 200) {
+			_http2_free_headers(stream);
+			return (headers_flags & HTTP2_FLAG_END_STREAM) ? _http2_reset_stream(stream, HTTP2_RST_PROTOCOL_ERROR) : 0;
+		}
+	}
+	stream->headers_received = 1;
 
 	if (stream->state == HTTP2_STREAM_IDLE) {
 		stream->state = HTTP2_STREAM_OPEN;
@@ -1843,8 +1859,14 @@ static int _http2_process_frames(struct http2_ctx *ctx)
 				if (rst_stream && !rst_stream->reset_received) {
 					rst_stream->reset_received = 1;
 					rst_stream->reset_code = read_uint32(payload);
-					rst_stream->state = HTTP2_STREAM_CLOSED;
+					rst_stream->reset_error = ECONNRESET;
+					_http2_mark_stream_reset(rst_stream);
 					_http2_stream_clear_pending_send(rst_stream);
+					if (rst_stream->accepted) {
+						rst_stream->end_stream_read_handled = 0;
+					} else {
+						_http2_remove_stream(rst_stream, 1);
+					}
 				}
 			}
 			break;
@@ -2896,8 +2918,8 @@ int http2_stream_read_body(struct http2_stream *stream, uint8_t *data, int len)
 	 * The caller should use http2_ctx_poll to process frames for all streams.
 	 * This function only reads from the stream's buffer. */
 
-	if (stream->reset_error) {
-		int error = stream->reset_error;
+	if (stream->reset_error || (!stream->end_stream_received && (!ctx || ctx->status < 0))) {
+		int error = stream->reset_error ? stream->reset_error : EPIPE;
 		stream->end_stream_read_handled = 1;
 		if (ctx) {
 			pthread_mutex_unlock(&ctx->mutex);

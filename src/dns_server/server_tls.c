@@ -354,6 +354,7 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 		goto errout;
 	}
 
+	SSL_set_mode(ssl, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_ENABLE_PARTIAL_WRITE);
 	tls_client->ssl = ssl;
 	tls_client->tcp.status = DNS_SERVER_CLIENT_STATUS_CONNECTING;
 	pthread_mutex_init(&tls_client->ssl_lock, NULL);
