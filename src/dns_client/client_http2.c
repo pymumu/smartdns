@@ -755,8 +755,7 @@ static int _dns_client_http2_process_stream_one(struct dns_server_info *server_i
 	}
 
 	/* Process DNS response */
-	ret = _dns_client_recv(server_info, conn_stream->recv_buff.data, conn_stream->recv_buff.len, &server_info->addr,
-						   server_info->ai_addrlen);
+	ret = _dns_client_recv(server_info, conn_stream->recv_buff.data, conn_stream->recv_buff.len, NULL, 0);
 	conn_stream->recv_buff.len = 0;
 	if (ret != 0) {
 		tlog(TLOG_ERROR, "process dns response failed");

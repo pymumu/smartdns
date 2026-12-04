@@ -239,6 +239,12 @@ struct dns_query_replied {
 	struct dns_server_info *server;
 };
 
+/* server a query was actually sent to */
+struct dns_query_sent_server {
+	struct hlist_node node;
+	struct dns_server_info *server;
+};
+
 struct dns_conn_stream {
 	atomic_t refcnt;
 	struct list_head query_list;
@@ -297,6 +303,10 @@ struct dns_query_struct {
 
 	/* replied hash table */
 	DECLARE_HASHTABLE(replied_map, 4);
+
+	/* servers this query was actually sent to; responses from any other
+	 * server are not accepted for this query. */
+	DECLARE_HASHTABLE(sent_server_map, 4);
 
 	pthread_mutex_t lock;
 };
