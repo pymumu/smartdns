@@ -55,6 +55,12 @@ static int _dns_client_server_package_address_match(struct dns_server_info *serv
 		return 0;
 	}
 
+	/* TCP/TLS/DoH/QUIC responses arrive on a connection owned by server_info;
+	 * there is no datagram source to verify and no fake "from" should be passed. */
+	if (addr == NULL || addr_len == 0) {
+		return 0;
+	}
+
 	if (addr_len != server_info->ai_addrlen) {
 		return -1;
 	}
@@ -70,8 +76,6 @@ int _dns_client_recv(struct dns_server_info *server_info, unsigned char *inpacke
 					 struct sockaddr *from, socklen_t from_len)
 {
 	int len = 0;
-	int i = 0;
-	int j = 0;
 	int qtype = 0;
 	int qclass = 0;
 	char domain[DNS_MAX_CNAME_LEN] = {0};
@@ -96,10 +100,14 @@ int _dns_client_recv(struct dns_server_info *server_info, unsigned char *inpacke
 	len = dns_decode(packet, DNS_PACKSIZE, inpacket, inpacket_len);
 	if (len != 0) {
 		char host_name[DNS_MAX_CNAME_LEN];
-		tlog(TLOG_INFO, "decode failed, packet len = %d, tc = %d, id = %d, from = %s\n", inpacket_len, packet->head.tc,
-			 packet->head.id, get_host_by_addr(host_name, sizeof(host_name), from));
+		const char *from_host = "connection";
+		if (from != NULL) {
+			from_host = get_host_by_addr(host_name, sizeof(host_name), from);
+		}
+		tlog(TLOG_INFO, "decode failed, packet len = %d, tc = %d, id = %d, from = %s\n", inpacket_len,
+			 packet->head.tc, packet->head.id, from_host);
 		if (dns_conf.dns_save_fail_packet) {
-			dns_packet_save(dns_conf.dns_save_fail_packet_dir, "client", host_name, inpacket, inpacket_len);
+			dns_packet_save(dns_conf.dns_save_fail_packet_dir, "client", from_host, inpacket, inpacket_len);
 		}
 		return -1;
 	}
@@ -117,14 +125,26 @@ int _dns_client_recv(struct dns_server_info *server_info, unsigned char *inpacke
 		 packet->head.id, packet->head.tc, packet->head.rd, packet->head.ra, packet->head.rcode,
 		 dns_get_OPT_payload_size(packet));
 
-	/* get question */
-	for (j = 0; j < DNS_RRS_END && domain[0] == '\0'; j++) {
-		rrs = dns_get_rrs_start(packet, (dns_rr_type)j, &rr_count);
-		for (i = 0; i < rr_count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
-			dns_get_domain(rrs, domain, DNS_MAX_CNAME_LEN, &qtype, &qclass);
-			tlog(TLOG_DEBUG, "domain: %s qtype: %d  qclass: %d\n", domain, qtype, qclass);
-			break;
+	/* Only the QD section may be used as the response question. Answers and
+	 * additional records are controlled by the responder and must not be used
+	 * to pick a pending query. */
+	rrs = dns_get_rrs_start(packet, DNS_RRS_QD, &rr_count);
+	if (packet->head.qdcount > 1 || (packet->head.qdcount == 1 && (rrs == NULL || rr_count <= 0))) {
+		tlog(TLOG_DEBUG, "invalid question count %d.", packet->head.qdcount);
+		return -1;
+	}
+
+	if (packet->head.qdcount == 1) {
+		if (dns_get_domain(rrs, domain, DNS_MAX_CNAME_LEN, &qtype, &qclass) != 0) {
+			tlog(TLOG_DEBUG, "invalid question section.");
+			return -1;
 		}
+		tlog(TLOG_DEBUG, "domain: %s qtype: %d qclass: %d", domain, qtype, qclass);
+		query = _dns_client_get_request(domain, qtype, packet->head.id);
+	} else {
+		/* QDCOUNT=0: accept only if this server has exactly one transaction
+		 * with this ID, so the response cannot select its own query. */
+		query = _dns_client_get_request_by_server(packet->head.id, server_info);
 	}
 
 	if (dns_get_OPT_payload_size(packet) > 0) {
@@ -135,9 +155,24 @@ int _dns_client_recv(struct dns_server_info *server_info, unsigned char *inpacke
 	int latency = get_tick_count() - server_info->send_tick;
 	dns_stats_server_stats_avg_time_add(&server_info->stats, latency);
 
-	/* get query reference */
-	query = _dns_client_get_request(domain, qtype, packet->head.id);
 	if (query == NULL) {
+		return 0;
+	}
+
+	/* The response must come from a server this query was actually sent to. */
+	if (_dns_client_query_sent_server_check(query, server_info) != 0) {
+		tlog(TLOG_DEBUG, "response from unsent server %s:%d for %s.", server_info->ip, server_info->port,
+			 query->domain);
+		_dns_client_query_release(query);
+		return 0;
+	}
+
+	/* For a normal response the question must echo the request exactly. */
+	if (packet->head.qdcount == 1 &&
+		(qclass != DNS_C_IN || query->qtype != qtype || strncmp(query->domain, domain, DNS_MAX_CNAME_LEN) != 0)) {
+		tlog(TLOG_DEBUG, "response question mismatch for %s, got %s/%d/%d, expect %s/%d/%d", query->domain, domain,
+			 qtype, qclass, query->domain, query->qtype, DNS_C_IN);
+		_dns_client_query_release(query);
 		return 0;
 	}
 
@@ -363,6 +398,13 @@ static int _dns_client_send_one_packet(struct dns_server_info *server_info, stru
 		}
 		break;
 	}
+
+	/* Only responses from a server we actually sent this query to may be used. */
+	if (_dns_client_query_sent_server_add(query, server_info) != 0) {
+		atomic_dec(&query->dns_request_sent);
+		return -1;
+	}
+
 	time(&server_info->last_send);
 
 	return 0;
@@ -489,6 +531,7 @@ int dns_client_query(const char *domain, int qtype, dns_client_callback callback
 	atomic_set(&query->dns_request_sent, 0);
 	atomic_set(&query->retry_count, DNS_QUERY_RETRY);
 	hash_init(query->replied_map);
+	hash_init(query->sent_server_map);
 	safe_strncpy(query->domain, domain, DNS_MAX_CNAME_LEN);
 	query->user_ptr = user_ptr;
 	query->callback = callback;

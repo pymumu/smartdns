@@ -221,8 +221,7 @@ static int _dns_client_process_tcp_buff(struct dns_server_info *server_info)
 		tlog(TLOG_DEBUG, "recv tcp packet from %s, len = %d", server_info->ip, len);
 		time(&server_info->last_recv);
 		/* process result */
-		if (_dns_client_recv(server_info, inpacket_data, dns_packet_len, &server_info->addr, server_info->ai_addrlen) !=
-			0) {
+		if (_dns_client_recv(server_info, inpacket_data, dns_packet_len, NULL, 0) != 0) {
 			goto out;
 		}
 

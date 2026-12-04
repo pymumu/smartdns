@@ -22,6 +22,14 @@
 #include "server.h"
 #include "gtest/gtest.h"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+extern "C" {
+#include "dns_client/query.h"
+}
+
 class Server : public ::testing::Test
 {
   protected:
@@ -552,6 +560,152 @@ speed-check-mode none
 	EXPECT_EQ(client.GetStatus(), "NOERROR");
 	EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.com");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.6");
+}
+
+static void ExpectQuestionMismatchRejected(const char *qname, int qtype, int qclass)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+
+	upstream.Start("udp://0.0.0.0:61053", [=](struct smartdns::ServerRequestContext *request) {
+		request->echo_question = false;
+		dns_add_domain(request->response_packet, qname, qtype, qclass);
+		unsigned char addr[DNS_RR_A_LEN] = {9, 9, 9, 9};
+		dns_add_A(request->response_packet, DNS_RRS_AN, qname, 60, addr);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+)""");
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.com", 60053));
+	std::cout << client.GetResult() << std::endl;
+	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+	EXPECT_EQ(client.GetAnswerNum(), 0);
+}
+
+TEST_F(Server, response_from_unsent_server_is_dropped)
+{
+	smartdns::MockServer server_a;
+	smartdns::MockServer server_b;
+	smartdns::Server server;
+	std::atomic<unsigned short> a_query_id{0};
+
+	server_a.Start("udp://0.0.0.0:61053", [&](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A || request->domain != "a.com") {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		a_query_id.store(request->packet->head.id);
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		smartdns::MockServer::AddIP(request, "a.com", "1.2.3.4", 611);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server_b.Start("udp://0.0.0.0:61054", [&](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		unsigned short forged_id = a_query_id.load();
+		if (forged_id == 0 || request->domain != "b.com") {
+			smartdns::MockServer::AddIP(request, "b.com", "1.2.3.5", 611);
+			return smartdns::SERVER_REQUEST_OK;
+		}
+
+		/* Upstream B answers a query that was only sent to A, using A's ID. */
+		request->echo_question = false;
+		request->response_packet->head.id = forged_id;
+		dns_add_domain(request->response_packet, "a.com", DNS_T_A, DNS_C_IN);
+		unsigned char addr[DNS_RR_A_LEN] = {1, 2, 3, 9};
+		dns_add_A(request->response_packet, DNS_RRS_AN, "a.com", 60, addr);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053 -e -group aa
+server 127.0.0.1:61054 -e -group bb
+nameserver /a.com/aa
+nameserver /b.com/bb
+)""");
+
+	smartdns::Client client_a;
+	std::thread thread_a([&]() { client_a.Query("a.com", 60053); });
+	while (a_query_id.load() == 0) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+
+	smartdns::Client client_b;
+	client_b.Query("b.com", 60053);
+	thread_a.join();
+
+	std::cout << client_a.GetResult() << std::endl;
+	ASSERT_EQ(client_a.GetStatus(), "NOERROR");
+	ASSERT_EQ(client_a.GetAnswerNum(), 1);
+	EXPECT_EQ(client_a.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+TEST_F(Server, response_question_qname_mismatch_is_dropped)
+{
+	ExpectQuestionMismatchRejected("b.com", DNS_T_A, DNS_C_IN);
+}
+
+TEST_F(Server, response_question_qtype_mismatch_is_dropped)
+{
+	ExpectQuestionMismatchRejected("a.com", DNS_T_AAAA, DNS_C_IN);
+}
+
+TEST_F(Server, response_question_qclass_mismatch_is_dropped)
+{
+	ExpectQuestionMismatchRejected("a.com", DNS_T_A, 3);
+}
+
+TEST_F(Server, response_without_question_is_accepted_for_single_candidate)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+
+	upstream.Start("udp://0.0.0.0:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		request->echo_question = false;
+		unsigned char addr[DNS_RR_A_LEN] = {1, 2, 3, 4};
+		dns_add_A(request->response_packet, DNS_RRS_AN, "a.com", 60, addr);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+)""");
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.com", 60053));
+	std::cout << client.GetResult() << std::endl;
+	ASSERT_EQ(client.GetStatus(), "NOERROR");
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+TEST_F(Server, response_without_question_is_rejected_for_ambiguous_candidates)
+{
+	/* Run in-process so the global client maps used by the query helpers are initialized. */
+	smartdns::Server server(smartdns::Server::CREATE_MODE_THREAD);
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+)""");
+
+	/* The binding check only compares server pointers, so a dummy endpoint is enough. */
+	struct dns_server_info dummy_server = {};
+	struct dns_query_struct q1 = {};
+	struct dns_query_struct q2 = {};
+	_dns_client_test_query_setup(&q1, 0x1234, &dummy_server);
+	_dns_client_test_query_setup(&q2, 0x1234, &dummy_server);
+
+	EXPECT_EQ(_dns_client_get_request_by_server(0x1234, &dummy_server), nullptr);
+
+	_dns_client_test_query_teardown(&q1);
+	_dns_client_test_query_teardown(&q2);
 }
 
 TEST_F(Server, case_insensitive)

@@ -139,7 +139,7 @@ int _dns_client_process_recv_http3(struct dns_server_info *server_info, struct d
 		goto errout;
 	}
 
-	if (_dns_client_recv(server_info, pkg_data, pkg_len, &server_info->addr, server_info->ai_addrlen) != 0) {
+	if (_dns_client_recv(server_info, pkg_data, pkg_len, NULL, 0) != 0) {
 		if (has_content_length == 0 && conn_stream->recv_done == 0) {
 			errno = EAGAIN;
 			ret = 1;
