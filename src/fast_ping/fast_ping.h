@@ -102,6 +102,9 @@ struct fast_ping_fake_ip {
 struct ping_host_struct {
 	atomic_t ref;
 	atomic_t notified;
+	atomic_t notify_count;
+	void (*userptr_get)(void *userptr);
+	void (*userptr_put)(void *userptr);
 	struct hlist_node addr_node;
 	struct list_head action_list;
 	FAST_PING_TYPE type;
@@ -144,6 +147,7 @@ struct fast_ping_notify_event {
 	FAST_PING_RESULT ping_result;
 	unsigned int seq;
 	int ttl;
+	int error;
 	struct timeval tvresult;
 };
 
@@ -199,6 +203,18 @@ int _fast_ping_get_addr_by_type(PING_TYPE type, const char *ip_str, int port, st
 void tv_sub(struct timeval *out, struct timeval *in);
 
 int _fast_ping_getdomain(const char *host);
+
+struct ping_host_struct *_fast_ping_create(PING_TYPE type, const char *host, int count, int interval, int timeout,
+										   fast_ping_result ping_callback, void *userptr,
+										   void (*userptr_get)(void *userptr), void (*userptr_put)(void *userptr));
+
+int _fast_ping_activate(struct ping_host_struct *ping_host);
+
+int _fast_ping_stop_task(struct ping_host_struct *ping_host);
+
+void _fast_ping_wait_callbacks(struct ping_host_struct *ping_host);
+
+void _fast_ping_release_handle(struct ping_host_struct *ping_host);
 
 #ifdef __cplusplus
 }

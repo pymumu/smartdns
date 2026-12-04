@@ -62,7 +62,7 @@ void dns_server_check_ipv6_ready(void)
 			return;
 		}
 
-		if (errno == EADDRNOTAVAIL) {
+		if (errno == EADDRNOTAVAIL || errno == EAFNOSUPPORT) {
 			is_ipv6_ready = 0;
 			return;
 		}
@@ -76,7 +76,7 @@ void dns_server_check_ipv6_ready(void)
 			return;
 		}
 
-		if (errno == EADDRNOTAVAIL) {
+		if (errno == EADDRNOTAVAIL || errno == EAFNOSUPPORT) {
 			is_ipv6_ready = 0;
 			return;
 		}
@@ -90,7 +90,7 @@ void dns_server_check_ipv6_ready(void)
 			return;
 		}
 
-		if (errno == EADDRNOTAVAIL) {
+		if (errno == EADDRNOTAVAIL || errno == EAFNOSUPPORT) {
 			is_ipv6_ready = 0;
 			return;
 		}
