@@ -25,7 +25,7 @@
 #include "server_socket.h"
 #include "server_tls.h"
 
-#include "smartdns/http_parse.h"
+#include "../http_parse/http_parse.h"
 
 #include <errno.h>
 #include <netinet/tcp.h>
@@ -121,7 +121,7 @@ int _dns_server_tcp_accept(struct dns_server_conn_tcp_server *tcpserver, struct 
 	tcpclient->localaddr_len = sizeof(struct sockaddr_storage);
 	if (_dns_server_epoll_ctl(&tcpclient->head, EPOLL_CTL_ADD, EPOLLIN) != 0) {
 		tlog(TLOG_ERROR, "epoll ctl failed.");
-		return -1;
+		goto errout;
 	}
 
 	if (getsocket_inet(tcpclient->head.fd, (struct sockaddr *)&tcpclient->localaddr, &tcpclient->localaddr_len) != 0) {
@@ -140,7 +140,7 @@ int _dns_server_tcp_accept(struct dns_server_conn_tcp_server *tcpserver, struct 
 
 	return 0;
 errout:
-	if (fd > 0) {
+	if (fd >= 0) {
 		close(fd);
 	}
 	if (tcpclient) {
@@ -263,6 +263,7 @@ static int _dns_server_tcp_process_one_request(struct dns_server_conn_tcp_client
 				goto out;
 			}
 
+			http_head->framed_request = 1;
 			len = http_head_parse(http_head, tcpclient->recvbuff.buf + proceed_len,
 								  tcpclient->recvbuff.size - proceed_len);
 			if (len < 0) {
@@ -481,6 +482,7 @@ static int _dns_server_tcp_send(struct dns_server_conn_tcp_client *tcpclient)
 		}
 
 		tcpclient->sndbuff.size -= len;
+		memmove(tcpclient->sndbuff.buf, tcpclient->sndbuff.buf + len, tcpclient->sndbuff.size);
 	}
 
 	if (_dns_server_epoll_ctl(&tcpclient->head, EPOLL_CTL_MOD, EPOLLIN) != 0) {
@@ -508,7 +510,7 @@ int _dns_server_process_tcp(struct dns_server_conn_tcp_client *dnsserver, struct
 	}
 
 	if (event->events & EPOLLOUT) {
-		if (_dns_server_tcp_send(dnsserver) != 0) {
+		if (_dns_server_tcp_send(dnsserver) < 0) {
 			_dns_server_client_close(&dnsserver->head);
 			tlog(TLOG_DEBUG, "send tcp failed.");
 			return RECV_ERROR_FAIL;

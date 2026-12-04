@@ -473,17 +473,23 @@ int http_head_serialize(struct http_head *http_head, void *buffer, int buffer_le
 	return -2;
 }
 
-void http_head_destroy(struct http_head *http_head)
+void _http_head_clear_fields(struct http_head *http_head)
 {
 	struct http_head_fields *fields = NULL, *tmp;
-	struct http_params *params = NULL, *tmp_params;
 
 	list_for_each_entry_safe(fields, tmp, &http_head->field_head.list, list)
 	{
 		list_del(&fields->list);
+		hash_del(&fields->node);
 		free(fields);
 	}
+}
 
+void http_head_destroy(struct http_head *http_head)
+{
+	struct http_params *params = NULL, *tmp_params;
+
+	_http_head_clear_fields(http_head);
 	list_for_each_entry_safe(params, tmp_params, &http_head->params.list, list)
 	{
 		list_del(&params->list);

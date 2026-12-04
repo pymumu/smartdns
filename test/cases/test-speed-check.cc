@@ -31,6 +31,60 @@ class SpeedCheck : public ::testing::Test
 	virtual void TearDown() {}
 };
 
+#include "dns_conf/speed_check_mode.h"
+#include "dns_server/dualstack.h"
+#include "dns_server/request.h"
+#include "dns_server/speed_check.h"
+#include "smartdns/dns_server.h"
+
+static thread_local int speed_check_connect_error;
+thread_local int (*override_connect)(int, const struct sockaddr *, socklen_t);
+
+extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
+extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t length)
+{
+	if (speed_check_connect_error != 0) {
+		errno = speed_check_connect_error;
+		return -1;
+	}
+	if (override_connect != nullptr) {
+		return override_connect(fd, address, length);
+	}
+	return __real_connect(fd, address, length);
+}
+
+TEST_F(SpeedCheck, ExpiredRequestDoesNotStartProbe)
+{
+	struct dns_domain_check_orders orders = {};
+	orders.orders[0] = {DOMAIN_CHECK_TCP, 1};
+	struct dns_request request = {};
+	request.check_order_list = &orders;
+	request.send_tick = get_tick_count() - DNS_PING_TIMEOUT;
+	char ip[] = "127.0.0.1";
+	EXPECT_EQ(_dns_server_check_speed(&request, ip), -1);
+}
+
+TEST_F(SpeedCheck, Ipv6ProbeFailureKeepsIpv6Ready)
+{
+	ASSERT_EQ(fast_ping_init(), 0);
+	struct dns_domain_check_orders orders = {};
+	orders.orders[0] = {DOMAIN_CHECK_TCP, 1};
+	struct dns_request request = {};
+	request.check_order_list = &orders;
+	char ip[] = "[2001:4860::1]";
+	int previous_ready = is_ipv6_ready;
+	for (int error : {EADDRNOTAVAIL, EACCES}) {
+		is_ipv6_ready = 1;
+		request.send_tick = get_tick_count();
+		speed_check_connect_error = error;
+		EXPECT_EQ(_dns_server_check_speed(&request, ip), -1);
+		speed_check_connect_error = 0;
+		EXPECT_EQ(dns_is_ipv6_ready(), 1);
+	}
+	is_ipv6_ready = previous_ready;
+	fast_ping_exit();
+}
+
 TEST_F(SpeedCheck, response_mode)
 {
 	smartdns::MockServer server_upstream;
@@ -415,4 +469,13 @@ domain-rules /b.com/ -c ping
 	EXPECT_EQ(client.GetAnswer()[0].GetTTL(), 600);
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
 	EXPECT_EQ(client.GetAnswer()[1].GetData(), "5.6.7.8");
+}
+TEST_F(SpeedCheck, InvalidModePreservesPreviousCheckOrder)
+{
+	struct dns_domain_check_orders orders = {};
+	ASSERT_EQ(_config_speed_check_mode_parser(&orders, "tcp:6001,tcp:6002"), 0);
+	EXPECT_EQ(_config_speed_check_mode_parser(&orders, "tcp:9001,unknown"), -1);
+	EXPECT_EQ(orders.orders[0].type, DOMAIN_CHECK_TCP);
+	EXPECT_EQ(orders.orders[0].tcp_port, 6001);
+	EXPECT_EQ(orders.orders[1].tcp_port, 6002);
 }

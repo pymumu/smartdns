@@ -17,6 +17,7 @@
  */
 
 #include "ptr.h"
+#include "../dns_conf/host_file.h"
 #include "context.h"
 #include "dns_server.h"
 #include "local_addr.h"
@@ -199,28 +200,20 @@ int _dns_server_process_ptr_query(struct dns_request *request)
 
 int _dns_server_process_ptrs(struct dns_request *request)
 {
-	uint32_t key = 0;
+	uint32_t key = hash_string(request->domain);
 	struct dns_ptr *ptr = NULL;
-	struct dns_ptr *ptr_tmp = NULL;
-	key = hash_string(request->domain);
-	hash_for_each_possible(dns_ptr_table.ptr, ptr_tmp, node, key)
+
+	pthread_rwlock_rdlock(&dns_hosts_lock);
+	hash_for_each_possible(dns_ptr_table.ptr, ptr, node, key)
 	{
-		if (strncmp(ptr_tmp->ptr_domain, request->domain, DNS_MAX_PTR_LEN) != 0) {
-			continue;
+		if (strncmp(ptr->ptr_domain, request->domain, DNS_MAX_PTR_LEN) == 0) {
+			request->has_ptr = 1;
+			safe_strncpy(request->ptr_hostname, ptr->hostname, DNS_MAX_CNAME_LEN);
+			pthread_rwlock_unlock(&dns_hosts_lock);
+			return 0;
 		}
-
-		ptr = ptr_tmp;
-		break;
 	}
-
-	if (ptr == NULL) {
-		goto errout;
-	}
-
-	request->has_ptr = 1;
-	safe_strncpy(request->ptr_hostname, ptr->hostname, DNS_MAX_CNAME_LEN);
-	return 0;
-errout:
+	pthread_rwlock_unlock(&dns_hosts_lock);
 	return -1;
 }
 

@@ -26,6 +26,8 @@
 extern "C" {
 #endif /*__cplusplus */
 
+void _dns_server_cache_wait_checkpoint(void);
+
 int _dns_server_cache_save(int check_lock);
 
 void _dns_server_save_cache_to_file(void);

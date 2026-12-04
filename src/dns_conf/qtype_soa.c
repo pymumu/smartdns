@@ -22,69 +22,64 @@
 
 static int _conf_qtype_soa(uint8_t *soa_table, int argc, char *argv[])
 {
-	int i = 0;
-	int j = 0;
-	int is_clear = 0;
-
 	if (argc <= 1) {
 		return -1;
 	}
 
-	if (argc >= 2) {
-		if (strncmp(argv[1], "-", sizeof("-")) == 0) {
-			if (argc == 2) {
-				memset(soa_table, 0, MAX_QTYPE_NUM / 8 + 1);
-				return 0;
-			}
-
-			is_clear = 1;
-		}
-
-		if (strncmp(argv[1], "-,", sizeof(",")) == 0) {
-			is_clear = 1;
-		}
+	uint8_t candidate[MAX_QTYPE_NUM / 8 + 1];
+	memcpy(candidate, soa_table, sizeof(candidate));
+	int clear = strcmp(argv[1], "-") == 0 || strncmp(argv[1], "-,", 2) == 0;
+	if (argc == 2 && strcmp(argv[1], "-") == 0) {
+		memset(soa_table, 0, sizeof(candidate));
+		return 0;
 	}
 
-	for (i = 1; i < argc; i++) {
-		char sub_arg[1024];
-		safe_strncpy(sub_arg, argv[i], sizeof(sub_arg));
-		for (char *tok = strtok(sub_arg, ","); tok; tok = strtok(NULL, ",")) {
-			char *dash = strstr(tok, "-");
-			if (dash != NULL) {
-				*dash = '\0';
-			}
-
-			if (*tok == '\0') {
+	int parsed = 0;
+	for (int i = 1; i < argc; i++) {
+		char input[DNS_MAX_OPT_LEN];
+		if (strlen(argv[i]) >= sizeof(input)) {
+			return -1;
+		}
+		safe_strncpy(input, argv[i], sizeof(input));
+		char *save = NULL;
+		for (char *token = strtok_r(input, ",", &save); token != NULL; token = strtok_r(NULL, ",", &save)) {
+			if (i == 1 && token == input && clear && strcmp(token, "-") == 0) {
 				continue;
 			}
-
-			long start = atol(tok);
-			long end = start;
-
-			if (start > MAX_QTYPE_NUM || start < 0) {
-				tlog(TLOG_ERROR, "invalid qtype %ld", start);
-				continue;
+			char *next;
+			long first = strtol(token, &next, 10);
+			if (next == token || first < 0 || first > MAX_QTYPE_NUM) {
+				return -1;
 			}
-
-			if (dash != NULL && *(dash + 1) != '\0') {
-				end = atol(dash + 1);
-				if (end > MAX_QTYPE_NUM) {
-					end = MAX_QTYPE_NUM;
+			long last = first;
+			if (*next == '-') {
+				const char *range_end = next + 1;
+				last = strtol(range_end, &next, 10);
+				if (next == range_end) {
+					return -1;
 				}
 			}
-
-			for (j = start; j <= end; j++) {
-				int offset = j / 8;
-				int bit = j % 8;
-				if (is_clear) {
-					soa_table[offset] &= ~(1 << bit);
+			if (*next != '\0' || last < first) {
+				return -1;
+			}
+			if (last > MAX_QTYPE_NUM) {
+				last = MAX_QTYPE_NUM;
+			}
+			for (long qtype = first; qtype <= last; qtype++) {
+				uint8_t bit = 1U << (qtype % 8);
+				if (clear) {
+					candidate[qtype / 8] &= ~bit;
 				} else {
-					soa_table[offset] |= (1 << bit);
+					candidate[qtype / 8] |= bit;
 				}
 			}
+			parsed++;
 		}
 	}
-
+	if (parsed == 0) {
+		return -1;
+	}
+	memcpy(soa_table, candidate, sizeof(candidate));
 	return 0;
 }
 

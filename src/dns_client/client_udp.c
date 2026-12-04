@@ -22,6 +22,7 @@
 
 #include "client_socket.h"
 #include "client_udp.h"
+#include "group.h"
 #include "server_info.h"
 
 #include <net/if.h>
@@ -465,7 +466,12 @@ void _dns_client_check_udp_nat(struct dns_query_struct *query)
 	 * create a new socket to communicate.
 	 */
 	pthread_mutex_lock(&client.server_list_lock);
-	list_for_each_entry(group_member, &query->server_group->head, list)
+	struct dns_server_group *group = _dns_client_get_query_group(query);
+	if (group == NULL) {
+		pthread_mutex_unlock(&client.server_list_lock);
+		return;
+	}
+	list_for_each_entry(group_member, &group->head, list)
 	{
 		server_info = group_member->server;
 		if (server_info->type != DNS_SERVER_UDP) {

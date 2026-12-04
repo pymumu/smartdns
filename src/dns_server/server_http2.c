@@ -31,7 +31,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS 4096
+#define DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS 100
+#define DNS_SERVER_HTTP2_MAX_POLL_LOOPS 4096
 
 static int _http2_server_bio_read(void *private_data, uint8_t *buf, int len)
 {
@@ -85,15 +86,11 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 	int len = 0;
 
 	const char *method = http2_stream_get_method(stream);
-	if (method == NULL) {
+	if (method == NULL || !http2_stream_is_remote_end(stream)) {
 		return;
 	}
 
 	if (strcasecmp(method, "POST") == 0) {
-		if (!http2_stream_is_remote_end(stream)) {
-			return;
-		}
-
 		/* Read request body */
 		len = http2_stream_read_body(stream, buf, sizeof(buf));
 		if (len < 0) {
@@ -124,7 +121,9 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 
 		/* Consume any empty body state to mark stream as read-handled. */
 		uint8_t discard;
-		http2_stream_read_body(stream, &discard, sizeof(discard));
+		if (http2_stream_read_body(stream, &discard, sizeof(discard)) < 0) {
+			goto close_out;
+		}
 
 		if (path == NULL) {
 			_dns_server_http2_send_response(stream, 404, "text/plain", "Not Found", 9);
@@ -198,7 +197,7 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 							 &tls_client->tcp.addr, tls_client->tcp.addr_len) != 0) {
 			_dns_server_http2_send_response(stream, 400, "text/plain", "Bad Request", 11);
 			_dns_server_conn_release(&stream_conn->head);
-			goto close_out;
+			return;
 		}
 
 		/* Release our reference (request holds one now) */
@@ -226,6 +225,7 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 		struct http2_settings settings;
 		memset(&settings, 0, sizeof(settings));
 		settings.max_concurrent_streams = DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS;
+		settings.recv_body_limit = DNS_IN_PACKSIZE;
 		ctx = http2_ctx_server_new("smartdns-server", _http2_server_bio_read, _http2_server_bio_write, tls_client,
 								   &settings);
 		if (ctx == NULL) {
@@ -253,8 +253,8 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 	if (event->events & EPOLLOUT) {
 		int loop = 0;
 		while (http2_ctx_want_write(ctx) && loop++ < 10) {
-			if (http2_ctx_poll(ctx, NULL, 0, NULL) < 0) {
-				break;
+			if (http2_ctx_flush_write(ctx) < 0) {
+				return -1;
 			}
 		}
 	}
@@ -264,7 +264,6 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 		struct http2_poll_item poll_items[128];
 		int poll_count = 0;
 		int loop_count = 0;
-		const int MAX_LOOP_COUNT = DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS;
 
 		/* Ensure handshake is complete */
 		ret = http2_ctx_handshake(ctx);
@@ -282,7 +281,7 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 		}
 
 		/* Poll and process */
-		while (loop_count++ < MAX_LOOP_COUNT) {
+		while (loop_count++ < DNS_SERVER_HTTP2_MAX_POLL_LOOPS) {
 			poll_count = 0;
 			ret = http2_ctx_poll_readable(ctx, poll_items, sizeof(poll_items) / sizeof(poll_items[0]), &poll_count);
 			if (ret < 0) {

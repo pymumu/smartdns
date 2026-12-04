@@ -715,3 +715,137 @@ fn test_rest_api_cache_domains() {
         assert!(domain.get("ttl_remaining").is_some());
     }
 }
+
+#[test]
+fn test_rest_api_query_log_not_equal_and_default_group() {
+    let mut server = common::TestServer::new();
+    assert!(server.start().is_ok());
+    for (domain, group, qtype) in [
+        ("empty-default.example", "", 1),
+        ("literal-default.example", "default", 28),
+        ("custom.example", "custom", 65),
+    ] {
+        let mut row = server.new_mock_domain_record();
+        row.domain = domain.to_string();
+        row.domain_group = group.to_string();
+        row.domain_type = qtype;
+        server.get_data_server().insert_domain(&row).unwrap();
+    }
+
+    let mut client = common::TestClient::new(&server.get_host());
+    client.login("admin", "password").unwrap();
+    for (filter, expected) in [
+        (
+            "domain_group=default",
+            vec!["empty-default.example", "literal-default.example"],
+        ),
+        (
+            "domain_group=default&domain_group_filter_mode=notEqual",
+            vec!["custom.example"],
+        ),
+        (
+            "domain_type=1&domain_type_filter_mode=notEqual",
+            vec!["custom.example", "literal-default.example"],
+        ),
+        (
+            "domain_type=1&domain_type_filter_mode=notEquals",
+            vec!["custom.example", "literal-default.example"],
+        ),
+    ] {
+        let (code, body) = client.get(&format!("/api/domain?{}", filter)).unwrap();
+        assert_eq!(code, 200, "{body}");
+        let mut domains: Vec<_> = http_api_msg::api_msg_parse_domain_list(&body)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.domain)
+            .collect();
+        domains.sort();
+        assert_eq!(domains, expected, "{filter}");
+    }
+}
+
+#[test]
+fn test_rest_api_raw_query_log_hides_future_rows() {
+    let mut server = common::TestServer::new();
+    assert!(server.start().is_ok());
+    let mut past = server.new_mock_domain_record();
+    past.domain = "past.example".into();
+    past.timestamp -= 60_000;
+    let mut future = past.clone();
+    future.domain = "future.example".into();
+    future.timestamp += 120_000;
+    server
+        .get_data_server()
+        .insert_domain_by_list(&vec![past, future])
+        .unwrap();
+
+    let mut client = common::TestClient::new(&server.get_host());
+    client.login("admin", "password").unwrap();
+    let (code, body) = client.get("/api/domain?page_size=1&order=desc").unwrap();
+    assert_eq!(code, 200);
+    let rows = http_api_msg::api_msg_parse_domain_list(&body).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].domain, "past.example");
+
+    let (code, body) = client.get("/api/domain/count").unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(http_api_msg::api_msg_parse_count(&body).unwrap(), 1);
+    let (code, _) = client.get(&format!("/api/domain/{}", rows[0].id + 1)).unwrap();
+    assert_eq!(code, 404);
+}
+
+#[test]
+fn test_aggregate_retention_logs_failed_deletes() {
+    use smartdns_ui::{data_server::DataServerConfig, data_stats::DataStats, db::DB};
+    use std::{
+        ffi::{c_int, c_void},
+        sync::{Arc, RwLock},
+    };
+
+    type LogOutput = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+    extern "C" {
+        fn tlog_reg_early_printf_output_callback(
+            callback: Option<LogOutput>,
+            log_screen: c_int,
+            data: *mut c_void,
+        );
+    }
+
+    unsafe extern "C" fn capture_log(
+        _info: *mut c_void,
+        buffer: *const c_char,
+        length: c_int,
+        data: *mut c_void,
+    ) -> c_int {
+        let bytes = std::slice::from_raw_parts(buffer.cast::<u8>(), length as usize);
+        (*(data.cast::<Vec<u8>>())).extend_from_slice(bytes);
+        length
+    }
+
+    let _lock = common::InstanceLockGuard::new_write_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stats.db");
+    let db = Arc::new(DB::new());
+    db.open(path.to_str().unwrap()).unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TABLE domain_hourly_count; DROP TABLE domain_daily_count;")
+        .unwrap();
+
+    let stats = DataStats::new(db, Arc::new(RwLock::new(DataServerConfig::new())));
+    let mut output = Vec::<u8>::new();
+    unsafe {
+        tlog_reg_early_printf_output_callback(
+            Some(capture_log),
+            0,
+            (&mut output as *mut Vec<u8>).cast(),
+        );
+    }
+    stats.refresh();
+    unsafe {
+        tlog_reg_early_printf_output_callback(None, 0, std::ptr::null_mut());
+    }
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("delete hourly query counts error:"), "{output}");
+    assert!(output.contains("delete daily query counts error:"), "{output}");
+}

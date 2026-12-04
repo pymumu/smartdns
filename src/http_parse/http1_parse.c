@@ -299,7 +299,7 @@ int http_head_parse_http1_1(struct http_head *http_head, const uint8_t *data, in
 	if (http_head->head_ok == 1) {
 		if (is_chunked == 0) {
 			int get_data_len = (http_head->expect_data_len > data_len) ? data_len : http_head->expect_data_len;
-			if (get_data_len == 0 && data_len > 0) {
+			if (get_data_len == 0 && data_len > 0 && !http_head->framed_request) {
 				get_data_len = data_len;
 			}
 

@@ -35,6 +35,8 @@ struct http2_settings {
 	/* Local limit advertised for streams initiated by the peer.
 	 * -1 = use default (8192), 0 = unlimited. */
 	int max_concurrent_streams;
+	/* Maximum received and decompressed body size in bytes. 0 uses the default. */
+	int recv_body_limit;
 };
 
 /* Error codes */
@@ -46,6 +48,8 @@ enum {
 	HTTP2_ERR_PROTOCOL = -4,
 	HTTP2_ERR_HTTP1 = -5,
 };
+
+#define HTTP2_RST_REFUSED_STREAM 7
 
 /* Convert error code to string */
 const char *http2_error_to_string(int ret);
@@ -148,6 +152,9 @@ int http2_ctx_poll(struct http2_ctx *ctx, struct http2_poll_item *items, int max
  */
 int http2_ctx_poll_readable(struct http2_ctx *ctx, struct http2_poll_item *items, int max_items, int *ret_count);
 
+/* Flush queued frames without reading from the connection. */
+int http2_ctx_flush_write(struct http2_ctx *ctx);
+
 /**
  * Check if context wants to read (EAGAIN on last read)
  * @param ctx HTTP/2 context
@@ -168,6 +175,9 @@ int http2_ctx_want_write(struct http2_ctx *ctx);
  * @return 1 if connection is closed/errored, 0 if still active
  */
 int http2_ctx_is_closed(struct http2_ctx *ctx);
+
+/* The peer sent GOAWAY. Existing streams can finish, but new streams cannot open. */
+int http2_ctx_is_draining(struct http2_ctx *ctx);
 
 /**
  * Stop all I/O on the context: bio_read/bio_write are never called again,
@@ -217,6 +227,9 @@ void http2_stream_put(struct http2_stream *stream);
  * @return Stream ID or -1 on error
  */
 int http2_stream_get_id(struct http2_stream *stream);
+
+/* Get the peer's reset code, or 0 if no reset was received. */
+uint32_t http2_stream_get_reset_code(struct http2_stream *stream);
 
 /* Header name-value pair for building header lists */
 struct http2_header_pair {

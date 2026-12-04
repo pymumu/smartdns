@@ -29,6 +29,11 @@ extern "C" {
 
 void _dns_server_request_release_complete(struct dns_request *request, int do_complete);
 
+void _dns_server_request_wait_inc(struct dns_request *request);
+
+/* Return the prior wait count and optionally snapshot the IP count under the same lock. */
+int _dns_server_request_wait_dec(struct dns_request *request, int *ip_num);
+
 void _dns_server_query_end(struct dns_request *request);
 
 void *dns_server_request_get_private(struct dns_request *request);
@@ -41,6 +46,8 @@ struct dns_request *_dns_server_new_child_request(struct dns_request *request, c
 const char *_dns_server_get_request_server_groupname(struct dns_request *request);
 
 int _dns_server_request_complete(struct dns_request *request);
+
+int _dns_server_request_complete_with_all_IPs(struct dns_request *request, int with_all_ips);
 
 int _dns_server_request_copy(struct dns_request *request, struct dns_request *from);
 

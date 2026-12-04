@@ -28,12 +28,37 @@
 #include <mutex>
 #include <signal.h>
 
+#include "dns_conf/dns_conf_group.h"
+#include "dns_conf/qtype_soa.h"
+
 class QtypeSOA : public ::testing::Test
 {
   protected:
 	virtual void SetUp() {}
 	virtual void TearDown() {}
 };
+
+TEST_F(QtypeSOA, RangeEndClampsToMaximum)
+{
+	ASSERT_EQ(_config_rule_group_init(), 0);
+	Defer
+	{
+		_config_rule_group_destroy();
+	};
+	ASSERT_EQ(_config_current_group_push_default(), 0);
+	Defer
+	{
+		_config_current_group_pop_all();
+	};
+	char directive[] = "force-qtype-SOA";
+	char range[] = "65-65536";
+	char *args[] = {directive, range, nullptr};
+	ASSERT_EQ(_config_qtype_soa(nullptr, 2, args), 0);
+	const uint8_t *table = _config_current_rule_group()->soa_table;
+	EXPECT_EQ(table[8] & 1, 0);
+	EXPECT_NE(table[8] & 2, 0);
+	EXPECT_NE(table[MAX_QTYPE_NUM / 8] & (1U << (MAX_QTYPE_NUM % 8)), 0);
+}
 
 TEST_F(QtypeSOA, AAAA_HTTPS)
 {
@@ -364,4 +389,68 @@ hosts-file )""" + hosts_file.GetPath() + "\n");
 	EXPECT_EQ((void *)cur.sa_handler, (void *)old_sigint.sa_handler);
 	sigaction(SIGTERM, nullptr, &cur);
 	EXPECT_EQ((void *)cur.sa_handler, (void *)old_sigterm.sa_handler);
+}
+
+TEST_F(QtypeSOA, AddressRuleBlockedStatusFollowsActualAnswer)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server(smartdns::Server::CREATE_MODE_THREAD);
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [](struct smartdns::ServerRequestContext *request) {
+		struct dns_rr_nested svcparam;
+		if (request->qtype == DNS_T_SVCB) {
+			dns_add_SVCB_start(&svcparam, request->response_packet, DNS_RRS_AN, request->domain.c_str(), 60, 1,
+							   "service.example");
+			dns_add_SVCB_end(&svcparam);
+		} else {
+			dns_add_HTTPS_start(&svcparam, request->response_packet, DNS_RRS_AN, request->domain.c_str(), 60, 1,
+								"service.example");
+			dns_add_HTTPS_end(&svcparam);
+		}
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"""(bind [::]:60053
+bind [::]:60153 -no-rule-soa
+server 127.0.0.1:61053
+speed-check-mode none
+address /blocked.example/#
+address /svcb.example/#
+address /bypass.example/#
+)"""));
+	struct smartdns_operations ops = {};
+	ops.server_query_complete = BlockedQueryComplete;
+	{
+		std::lock_guard<std::mutex> lock(blocked_lock);
+		blocked_result.clear();
+	}
+	ASSERT_EQ(dns_server_plugin_init(), 0);
+	ASSERT_EQ(smartdns_operations_register(&ops), 0);
+	Defer
+	{
+		smartdns_operations_unregister(&ops);
+		std::lock_guard<std::mutex> lock(blocked_lock);
+		blocked_result.clear();
+	};
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("svcb.example TYPE64", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	ASSERT_TRUE(client.Query("bypass.example HTTPS", 60153));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	ASSERT_TRUE(client.Query("blocked.example HTTPS", 60053));
+	ASSERT_EQ(client.GetAuthorityNum(), 1);
+	EXPECT_EQ(client.GetAuthority()[0].GetType(), "SOA");
+
+	for (int i = 0; i < 100; i++) {
+		{
+			std::lock_guard<std::mutex> lock(blocked_lock);
+			if (blocked_result.size() == 3) {
+				EXPECT_EQ(blocked_result.at("svcb.example 64"), 0);
+				EXPECT_EQ(blocked_result.at("bypass.example 65"), 0);
+				EXPECT_EQ(blocked_result.at("blocked.example 65"), 1);
+				return;
+			}
+		}
+		usleep(1000);
+	}
+	FAIL() << "Missing query completion";
 }

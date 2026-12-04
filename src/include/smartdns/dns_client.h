@@ -129,10 +129,6 @@ int dns_client_query(const char *domain, int qtype, dns_client_callback callback
 
 void dns_client_exit(void);
 
-struct client_dns_server_flag_udp {
-	int ttl;
-};
-
 struct client_dns_server_flag_mdns {
 	int padding;
 };
@@ -181,7 +177,6 @@ struct client_dns_server_flags {
 	struct client_dns_server_flag_ecs ipv6_ecs;
 
 	union {
-		struct client_dns_server_flag_udp udp;
 		struct client_dns_server_flag_tls tls;
 		struct client_dns_server_flag_https https;
 		struct client_dns_server_flag_mdns mdns;

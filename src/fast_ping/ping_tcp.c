@@ -59,6 +59,7 @@ int _fast_ping_sendping_tcp(struct ping_host_struct *ping_host)
 	set_sock_lingertime(fd, 0);
 
 	ping_host->seq++;
+	_fast_ping_gettime(&ping_host->last);
 	if (connect(fd, &ping_host->addr, ping_host->addr_len) != 0) {
 		if (errno != EINPROGRESS) {
 			char ping_host_name[PING_MAX_HOSTLEN];
@@ -80,7 +81,6 @@ int _fast_ping_sendping_tcp(struct ping_host_struct *ping_host)
 		}
 	}
 
-	gettimeofday(&ping_host->last, NULL);
 	ping_host->fd = fd;
 	memset(&event, 0, sizeof(event));
 	event.events = EPOLLIN | EPOLLOUT | EPOLLERR;
@@ -93,7 +93,7 @@ int _fast_ping_sendping_tcp(struct ping_host_struct *ping_host)
 	return 0;
 
 errout:
-	if (fd > 0) {
+	if (fd >= 0) {
 		close(fd);
 		ping_host->fd = -1;
 	}

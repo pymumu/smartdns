@@ -22,7 +22,13 @@
 #include "server.h"
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
+#include "dns_server/cname.h"
 
 class IPRule : public ::testing::Test
 {
@@ -474,4 +480,124 @@ ip-rules 192.0.2.0/24 -cname target.test
 	ASSERT_EQ(client.GetAnswerNum(), 1);
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "192.0.2.99");
 	EXPECT_EQ(target_queries.load(), 1);
+}
+
+TEST_F(IPRule, CnameRewritesEachAddressWithItsOwnTarget)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [](struct smartdns::ServerRequestContext *request) {
+		bool ipv4 = request->qtype == DNS_T_A;
+		if (request->domain == "first-target.test") {
+			/* One replacement is also the source address of another rule. */
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), ipv4 ? "192.0.2.2" : "2001:db8::2", 300);
+		} else if (request->domain == "second-target.test") {
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), ipv4 ? "203.0.113.2" : "2001:db8:1::2", 300);
+		} else {
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), ipv4 ? "192.0.2.1" : "2001:db8::1", 77);
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), ipv4 ? "192.0.2.2" : "2001:db8::2", 77);
+		}
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:60053
+server 127.0.0.1:61053
+speed-check-mode none
+dualstack-ip-selection no
+cache-size 0
+rr-ttl-min 1
+ip-rules 192.0.2.1/32 -cname first-target.test
+ip-rules 192.0.2.2/32 -cname second-target.test
+ip-rules 2001:db8::1/128 -cname first-target.test
+ip-rules 2001:db8::2/128 -cname second-target.test
+)"));
+
+	smartdns::Client client;
+	for (bool ipv4 : {true, false}) {
+		ASSERT_TRUE(client.Query(ipv4 ? "source.test A" : "source.test AAAA", 60053));
+		ASSERT_EQ(client.GetAnswerNum(), 2);
+		std::vector<std::string> answers;
+		for (auto &answer : client.GetAnswer()) {
+			EXPECT_EQ(answer.GetTTL(), 77);
+			EXPECT_EQ(answer.GetName(), "source.test");
+			answers.push_back(answer.GetData());
+		}
+		auto first = ipv4 ? "192.0.2.2" : "2001:db8::2";
+		auto second = ipv4 ? "203.0.113.2" : "2001:db8:1::2";
+		EXPECT_NE(std::find(answers.begin(), answers.end(), first), answers.end());
+		EXPECT_NE(std::find(answers.begin(), answers.end(), second), answers.end());
+	}
+}
+
+namespace
+{
+struct CnamePingOverlap {
+	std::mutex lock;
+	std::condition_variable changed;
+	bool source_ping_lookup = false;
+	bool replacement_started = false;
+	bool source_entry_locked = false;
+};
+std::atomic<CnamePingOverlap *> cname_ping_overlap;
+} // namespace
+
+extern "C" void dns_server_test_ip_rule_cname_event(struct dns_request *request, enum ip_rule_cname_test_event event)
+{
+	auto *overlap = cname_ping_overlap.load();
+	if (overlap == nullptr || strcmp(request->domain, "ping-overlap.test") != 0) {
+		return;
+	}
+
+	std::unique_lock<std::mutex> lock(overlap->lock);
+	if (event == IP_RULE_CNAME_TEST_PING_LOOKUP) {
+		overlap->source_ping_lookup = true;
+		overlap->changed.notify_all();
+		overlap->changed.wait_for(lock, std::chrono::seconds(2), [&]() { return overlap->replacement_started; });
+	} else {
+		int ret = pthread_mutex_trylock(&request->ip_map_lock);
+		if (ret == 0) {
+			pthread_mutex_unlock(&request->ip_map_lock);
+		}
+		overlap->source_entry_locked = ret == EBUSY && overlap->source_ping_lookup;
+		overlap->replacement_started = true;
+		overlap->changed.notify_all();
+	}
+}
+
+TEST_F(IPRule, CnameReplacementWaitsForSourcePingLookup)
+{
+	CnamePingOverlap overlap;
+	cname_ping_overlap.store(&overlap);
+	Defer
+	{
+		cname_ping_overlap.store(nullptr);
+	};
+	smartdns::MockServer upstream;
+	smartdns::Server server(smartdns::Server::CREATE_MODE_THREAD);
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [&](struct smartdns::ServerRequestContext *request) {
+		if (request->domain == "target.test") {
+			std::unique_lock<std::mutex> lock(overlap.lock);
+			overlap.changed.wait_for(lock, std::chrono::seconds(2), [&]() { return overlap.source_ping_lookup; });
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), "203.0.113.9", 300);
+		} else {
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), "192.0.2.1", 77);
+		}
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	server.MockPing(PING_TYPE_ICMP, "192.0.2.1", 60, 60);
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:60053
+server 127.0.0.1:61053
+speed-check-mode ping
+domain-rules /target.test/ -speed-check-mode none
+dualstack-ip-selection no
+cache-size 0
+rr-ttl-min 1
+ip-rules 192.0.2.1/32 -cname target.test
+)"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("ping-overlap.test A", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "203.0.113.9");
+	std::lock_guard<std::mutex> lock(overlap.lock);
+	EXPECT_TRUE(overlap.replacement_started);
+	EXPECT_TRUE(overlap.source_entry_locked);
 }

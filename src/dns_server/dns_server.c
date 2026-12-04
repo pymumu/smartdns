@@ -375,11 +375,11 @@ int _dns_server_do_query(struct dns_request *request, int skip_notify_event)
 	}
 
 	// Get reference for DNS query
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	_dns_server_request_get(request);
 	if (dns_client_query(request_domain, request->qtype, dns_server_resolve_callback, request, server_group_name,
 						 &options) != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		_dns_server_request_release(request);
 		tlog(TLOG_DEBUG, "send dns request failed.");
 		goto errout;
@@ -687,6 +687,7 @@ static void _dns_server_period_run_second(void)
 	sec++;
 
 	_dns_server_tcp_idle_check();
+	_dns_server_expire_pending(get_tick_count());
 	_dns_server_check_need_exit();
 
 	if (sec % IPV6_READY_CHECK_TIME == 0 && is_ipv6_ready == 0) {
@@ -905,6 +906,7 @@ int dns_server_init(void)
 	}
 
 	memset(&server, 0, sizeof(server));
+	server.local_addr_cache.fd_netlink = -1;
 	server.neigh_netlink_fd = -1;
 
 	pthread_mutexattr_init(&attr);
@@ -996,15 +998,14 @@ void dns_server_exit(void)
 		server.event_fd = -1;
 	}
 
-	if (server.cache_save_pid > 0) {
-		kill(server.cache_save_pid, SIGKILL);
-		server.cache_save_pid = 0;
-	}
+	_dns_server_cache_wait_checkpoint();
 
 	_dns_server_close_socket();
 	_dns_server_local_addr_cache_destroy();
 	_dns_server_neighbor_cache_remove_all();
-	_dns_server_cache_save(0);
+	if (server.cache_save_pid == 0) {
+		_dns_server_cache_save(0);
+	}
 	_dns_server_request_remove_all();
 	pthread_mutex_destroy(&server.request_list_lock);
 	dns_cache_destroy();

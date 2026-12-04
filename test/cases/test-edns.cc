@@ -24,6 +24,8 @@
 #include "gtest/gtest.h"
 #include <fstream>
 
+#include "dns_client/packet.h"
+
 class EDNS : public ::testing::Test
 {
   protected:
@@ -92,6 +94,57 @@ speed-check-mode none
 	EXPECT_EQ(client.GetAnswer()[0].GetTTL(), 700);
 	EXPECT_EQ(client.GetAnswer()[0].GetType(), "A");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+TEST_F(EDNS, keepalive_only_repack_preserves_query_ecs)
+{
+	struct dns_server_info upstream = {};
+	upstream.flags.tcp_keepalive = 42;
+	struct dns_query_struct query = {};
+	safe_strncpy(query.domain, "a.com", sizeof(query.domain));
+	query.qtype = DNS_T_A;
+	query.ecs.enable = true;
+	query.ecs.ecs.family = 1;
+	query.ecs.ecs.source_prefix = 24;
+	const unsigned char address[] = {192, 0, 2, 0};
+	memcpy(query.ecs.ecs.addr, address, sizeof(address));
+
+	unsigned char packet_buffer[DNS_PACKSIZE];
+	auto *packet = reinterpret_cast<struct dns_packet *>(packet_buffer);
+	struct dns_head head = {};
+	ASSERT_EQ(dns_packet_init(packet, sizeof(packet_buffer), &head), 0);
+	ASSERT_EQ(dns_add_domain(packet, query.domain, query.qtype, DNS_C_IN), 0);
+	dns_set_OPT_payload_size(packet, DNS_IN_PACKSIZE);
+	ASSERT_EQ(dns_add_OPT_ECS(packet, &query.ecs.ecs), 0);
+	unsigned char default_packet[DNS_IN_PACKSIZE];
+	int default_len = dns_encode(default_packet, sizeof(default_packet), packet);
+	ASSERT_GT(default_len, 0);
+
+	unsigned char repacked[DNS_IN_PACKSIZE];
+	void *data = nullptr;
+	int len = 0;
+	ASSERT_EQ(_dns_client_setup_server_packet(&upstream, &query, default_packet, default_len, repacked, &data, &len),
+			  0);
+	ASSERT_EQ(data, repacked);
+	ASSERT_EQ(dns_decode(packet, sizeof(packet_buffer), repacked, len), 0);
+
+	int count = 0;
+	struct dns_rrs *rrs = dns_get_rrs_start(packet, DNS_RRS_OPT, &count);
+	ASSERT_EQ(count, 2);
+	ASSERT_NE(rrs, nullptr);
+	ASSERT_EQ(rrs->type, DNS_OPT_T_TCP_KEEPALIVE);
+	unsigned short timeout = 0;
+	EXPECT_EQ(dns_get_OPT_TCP_KEEPALIVE(rrs, &timeout), 0);
+	EXPECT_EQ(timeout, 42);
+
+	rrs = dns_get_rrs_next(packet, rrs);
+	ASSERT_NE(rrs, nullptr);
+	ASSERT_EQ(rrs->type, DNS_OPT_T_ECS);
+	struct dns_opt_ecs ecs = {};
+	ASSERT_EQ(dns_get_OPT_ECS(rrs, &ecs), 0);
+	EXPECT_EQ(ecs.family, 1);
+	EXPECT_EQ(ecs.source_prefix, 24);
+	EXPECT_EQ(memcmp(ecs.addr, address, sizeof(address)), 0);
 }
 
 TEST_F(EDNS, server)

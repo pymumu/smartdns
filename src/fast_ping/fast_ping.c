@@ -142,17 +142,13 @@ errout:
 	return -1;
 }
 
-static int _fast_ping_sendping(struct ping_host_struct *ping_host)
+static int _fast_ping_sendping(struct ping_host_struct *ping_host, struct fast_ping_fake_ip *fake)
 {
 	int ret = -1;
-	struct fast_ping_fake_ip *fake = NULL;
-	gettimeofday(&ping_host->last, NULL);
+	_fast_ping_gettime(&ping_host->last);
 
-	fake = _fast_ping_fake_find(ping_host->type, &ping_host->addr, ping_host->addr_len);
 	if (fake) {
-		ret = _fast_ping_send_fake(ping_host, fake);
-		_fast_ping_fake_put(fake);
-		return ret;
+		return _fast_ping_send_fake(ping_host, fake);
 	}
 
 	if (ping_host->type == FAST_PING_ICMP) {
@@ -229,7 +225,6 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 	FAST_PING_TYPE ping_type = FAST_PING_END;
 	int ret = 0;
 	struct fast_ping_fake_ip *fake = NULL;
-	int fake_time_fd = -1;
 
 	if (parse_ip(host, ip_str, &port) != 0) {
 		goto errout;
@@ -250,6 +245,7 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 	}
 	safe_strncpy(ping_host->host, host, PING_MAX_HOSTLEN);
 	ping_host->fd = -1;
+	ping_host->fake_time_fd = -1;
 	ping_host->timeout = timeout;
 	ping_host->count = count;
 	ping_host->type = ping_type;
@@ -276,14 +272,13 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 
 	fake = _fast_ping_fake_find(ping_host->type, gai->ai_addr, gai->ai_addrlen);
 	if (fake) {
-		fake_time_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-		if (fake_time_fd < 0) {
+		ping_host->fake_time_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+		if (ping_host->fake_time_fd < 0) {
 			tlog(TLOG_ERROR, "timerfd_create failed, %s", strerror(errno));
 			goto errout;
 		}
 		/* already take ownership by find. */
 		ping_host->fake = fake;
-		ping_host->fake_time_fd = fake_time_fd;
 		fake = NULL;
 	}
 
@@ -292,18 +287,18 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 	_fast_ping_host_get(ping_host);
 	_fast_ping_host_get(ping_host);
 	// for ping race condition, get reference count twice
-	if (_fast_ping_sendping(ping_host) != 0) {
-		goto errout_remove;
-	}
-
 	pthread_mutex_lock(&ping.map_lock);
 	_fast_ping_host_get(ping_host);
 	if (hash_empty(ping.addrmap)) {
 		_fast_ping_wakeup_thread();
 	}
 	hash_add(ping.addrmap, &ping_host->addr_node, addrkey);
-	ping_host->run = 1;
+	ret = _fast_ping_sendping(ping_host, ping_host->fake);
+	ping_host->run = (ret == 0);
 	pthread_mutex_unlock(&ping.map_lock);
+	if (ret != 0) {
+		goto errout_remove;
+	}
 	freeaddrinfo(gai);
 	_fast_ping_host_put(ping_host);
 	return ping_host;
@@ -320,10 +315,6 @@ errout:
 
 	if (ping_host) {
 		free(ping_host);
-	}
-
-	if (fake_time_fd > 0) {
-		close(fake_time_fd);
 	}
 
 	if (fake) {
@@ -352,6 +343,14 @@ void tv_sub(struct timeval *out, struct timeval *in)
 		out->tv_usec += 1000000;
 	}
 	out->tv_sec -= in->tv_sec;
+}
+
+void _fast_ping_gettime(struct timeval *tv)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	tv->tv_sec = ts.tv_sec;
+	tv->tv_usec = ts.tv_nsec / 1000;
 }
 
 static int _fast_ping_process(struct ping_host_struct *ping_host, struct epoll_event *event, struct timeval *now)
@@ -394,10 +393,9 @@ static void _fast_ping_period_run(void)
 	struct hlist_node *tmp = NULL;
 	unsigned long i = 0;
 	struct timeval now;
-	struct timezone tz;
 	struct timeval interval;
 	int64_t millisecond = 0;
-	gettimeofday(&now, &tz);
+	_fast_ping_gettime(&now);
 	LIST_HEAD(action);
 
 	pthread_mutex_lock(&ping.map_lock);
@@ -451,7 +449,11 @@ static void _fast_ping_period_run(void)
 			ping_host->count--;
 		}
 
-		_fast_ping_sendping(ping_host);
+		struct fast_ping_fake_ip *fake = _fast_ping_fake_find(ping_host->type, &ping_host->addr, ping_host->addr_len);
+		_fast_ping_sendping(ping_host, fake);
+		if (fake != NULL) {
+			_fast_ping_fake_put(fake);
+		}
 		list_del_init(&ping_host->action_list);
 		_fast_ping_host_put(ping_host);
 	}
@@ -476,6 +478,7 @@ static void *_fast_ping_work(void *arg)
 	expect_time = now + sleep;
 	
 	while (atomic_read(&ping.run)) {
+		_fast_ping_retire_hosts();
 		now = get_tick_count();
 		
 		if (now >= expect_time) {
@@ -512,7 +515,7 @@ static void *_fast_ping_work(void *arg)
 			continue;
 		}
 
-		gettimeofday(&tvnow, NULL);
+		_fast_ping_gettime(&tvnow);
 		for (i = 0; i < num; i++) {
 			struct epoll_event *event = &events[i];
 			/* read event */
@@ -524,12 +527,18 @@ static void *_fast_ping_work(void *arg)
 			}
 
 			struct ping_host_struct *ping_host = (struct ping_host_struct *)event->data.ptr;
+			/* Per-probe fds may become ready during submission or after stop. */
+			if (ping_host->ping_callback != NULL) {
+				pthread_mutex_lock(&ping.map_lock);
+				int active = ping_host->run && hash_hashed(&ping_host->addr_node);
+				pthread_mutex_unlock(&ping.map_lock);
+				if (!active) {
+					continue;
+				}
+			}
 			_fast_ping_process(ping_host, event, &tvnow);
 		}
 	}
-
-	close(ping.epoll_fd);
-	ping.epoll_fd = -1;
 
 	return NULL;
 }
@@ -549,8 +558,6 @@ static void _fast_ping_stop_notify_worker(void)
 
 int fast_ping_init(void)
 {
-	pthread_attr_t attr;
-	int epollfd = -1;
 	int ret = 0;
 	bool_print_log = 1;
 
@@ -563,13 +570,7 @@ int fast_ping_init(void)
 	}
 
 	memset(&ping, 0, sizeof(ping));
-	pthread_attr_init(&attr);
-
-	epollfd = epoll_create1(EPOLL_CLOEXEC);
-	if (epollfd < 0) {
-		tlog(TLOG_ERROR, "create epoll failed, %s\n", strerror(errno));
-		goto errout;
-	}
+	ping.event_fd = -1;
 
 	pthread_mutex_init(&ping.map_lock, NULL);
 	pthread_mutex_init(&ping.lock, NULL);
@@ -577,23 +578,11 @@ int fast_ping_init(void)
 	pthread_cond_init(&ping.notify_cond, NULL);
 
 	INIT_LIST_HEAD(&ping.notify_event_list);
+	INIT_LIST_HEAD(&ping.retired_hosts);
 
-	hash_init(ping.addrmap);
-	hash_init(ping.fake);
-	ping.no_unprivileged_ping = !has_unprivileged_ping();
-	ping.ident = (getpid() & 0XFFFF);
-	atomic_set(&ping.run, 1);
-
-	ping.epoll_fd = epollfd;
-	ret = pthread_create(&ping.tid, &attr, _fast_ping_work, NULL);
-	if (ret != 0) {
-		tlog(TLOG_ERROR, "create ping work thread failed, %s\n", strerror(ret));
-		goto errout;
-	}
-
-	ret = pthread_create(&ping.notify_tid, &attr, _fast_ping_notify_worker, NULL);
-	if (ret != 0) {
-		tlog(TLOG_ERROR, "create ping notifier work thread failed, %s\n", strerror(ret));
+	ping.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	if (ping.epoll_fd < 0) {
+		tlog(TLOG_ERROR, "create epoll failed, %s\n", strerror(errno));
 		goto errout;
 	}
 
@@ -603,13 +592,28 @@ int fast_ping_init(void)
 		goto errout;
 	}
 
+	hash_init(ping.addrmap);
+	hash_init(ping.fake);
+	ping.no_unprivileged_ping = !has_unprivileged_ping();
+	ping.ident = (getpid() & 0XFFFF);
+	atomic_set(&ping.run, 1);
+
+	ret = pthread_create(&ping.tid, NULL, _fast_ping_work, NULL);
+	if (ret != 0) {
+		tlog(TLOG_ERROR, "create ping work thread failed, %s\n", strerror(ret));
+		ping.tid = 0;
+		goto errout;
+	}
+
+	ret = pthread_create(&ping.notify_tid, NULL, _fast_ping_notify_worker, NULL);
+	if (ret != 0) {
+		tlog(TLOG_ERROR, "create ping notifier work thread failed, %s\n", strerror(ret));
+		goto errout;
+	}
+
 	is_fast_ping_init = 1;
 	return 0;
 errout:
-	if (ping.notify_tid) {
-		_fast_ping_stop_notify_worker();
-	}
-
 	if (ping.tid) {
 		void *retval = NULL;
 		atomic_set(&ping.run, 0);
@@ -618,14 +622,12 @@ errout:
 		ping.tid = 0;
 	}
 
-	if (epollfd > 0) {
-		close(epollfd);
-		ping.epoll_fd = -1;
+	if (ping.epoll_fd >= 0) {
+		close(ping.epoll_fd);
 	}
 
-	if (ping.event_fd) {
+	if (ping.event_fd >= 0) {
 		close(ping.event_fd);
-		ping.event_fd = -1;
 	}
 
 	pthread_cond_destroy(&ping.notify_cond);
@@ -662,15 +664,16 @@ void fast_ping_exit(void)
 		ping.tid = 0;
 	}
 
-	if (ping.event_fd > 0) {
-		close(ping.event_fd);
-		ping.event_fd = -1;
-	}
-
 	_fast_ping_close_fds();
 	_fast_ping_remove_all();
+	_fast_ping_retire_hosts();
 	_fast_ping_remove_all_fake_ip();
 	_fast_ping_remove_all_notify_event();
+
+	close(ping.event_fd);
+	close(ping.epoll_fd);
+	ping.event_fd = -1;
+	ping.epoll_fd = -1;
 
 	pthread_cond_destroy(&ping.notify_cond);
 	pthread_mutex_destroy(&ping.notify_lock);

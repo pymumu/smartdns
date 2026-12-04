@@ -29,12 +29,13 @@
 #include <math.h>
 
 static void _dns_server_record_ip_rule_cname_original(struct dns_request *request, char *cname, unsigned char *addr,
-													  int addr_len, int ttl)
+													  int addr_len, int ttl, const char *target)
 {
 	char ip[INET6_ADDRSTRLEN] = {0};
 	int ip_ttl = _dns_server_get_conf_ttl(request, ttl);
 	dns_type_t addr_type = addr_len == DNS_RR_A_LEN ? DNS_T_A : DNS_T_AAAA;
 
+	pthread_mutex_lock(&request->ip_map_lock);
 	if (request->ip_ttl == 0 || ip_ttl < request->ip_ttl) {
 		request->ip_ttl = ip_ttl;
 	}
@@ -42,7 +43,28 @@ static void _dns_server_record_ip_rule_cname_original(struct dns_request *reques
 	request->has_ip = 1;
 	request->ip_addr_type = addr_type;
 	memcpy(request->ip_addr, addr, addr_len);
-	_dns_ip_address_check_add(request, cname, addr, addr_type, 0, NULL);
+
+	int i = 0;
+	for (; i < request->ip_rule_cname_original_count; i++) {
+		if (memcmp(request->ip_rule_cname_originals[i].ip, addr, addr_len) == 0) {
+			break;
+		}
+	}
+	if (i == request->ip_rule_cname_original_count && i < MAX_IP_NUM) {
+		if (i == 0) {
+			/* Keep the source query open until the target lookups have been started. */
+			atomic_set(&request->ip_rule_cname_wait, 1);
+		}
+		request->ip_rule_cname_original_count++;
+		request->ip_rule_cname_originals[i].target = target;
+		memcpy(request->ip_rule_cname_originals[i].ip, addr, addr_len);
+	}
+
+	int added = _dns_ip_address_check_add_locked(request, cname, addr, addr_type, 0, NULL);
+	pthread_mutex_unlock(&request->ip_map_lock);
+	if (added != 0) {
+		return;
+	}
 	inet_ntop(addr_len == DNS_RR_A_LEN ? AF_INET : AF_INET6, addr, ip, sizeof(ip));
 	_dns_server_request_get(request);
 	if (_dns_server_check_speed(request, ip) != 0) {
@@ -58,16 +80,17 @@ static int _dns_server_process_answer_A_IP(struct dns_request *request, char *cn
 	unsigned char *paddrs[MAX_IP_NUM];
 	int paddr_num = 0;
 	struct dns_iplist_ip_addresses *alias = NULL;
+	const char *cname_target = NULL;
 
 	paddrs[paddr_num] = addr;
 	paddr_num = 1;
 
 	/* ip rule check */
-	ip_check_result = _dns_server_process_ip_rule(request, addr, 4, DNS_T_A, result_flag, &alias);
+	ip_check_result = _dns_server_process_ip_rule(request, addr, 4, DNS_T_A, result_flag, &alias, &cname_target);
 	if (ip_check_result == 0) {
 		/* match */
-		if (request->ip_rule_cname[0] != '\0') {
-			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_A_LEN, ttl);
+		if (cname_target != NULL) {
+			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_A_LEN, ttl, cname_target);
 		}
 		return -1;
 	} else if (ip_check_result == -2 || ip_check_result == -3) {
@@ -86,15 +109,15 @@ static int _dns_server_process_answer_A_IP(struct dns_request *request, char *cn
 			request->has_ip = 1;
 			request->ip_addr_type = DNS_T_A;
 			memcpy(request->ip_addr, paddr, DNS_RR_A_LEN);
-			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			if (request->qtype != DNS_T_HTTPS) {
+				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			}
 			if (cname[0] != 0 && request->has_cname == 0 && request->conf->dns_force_no_cname == 0) {
 				request->has_cname = 1;
 				safe_strncpy(request->cname, cname, DNS_MAX_CNAME_LEN);
 			}
-		} else {
-			if (ttl < request->ip_ttl) {
-				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-			}
+		} else if (request->qtype != DNS_T_HTTPS && ttl < request->ip_ttl) {
+			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
 		}
 
 		/* Ad blocking result */
@@ -131,16 +154,17 @@ static int _dns_server_process_answer_AAAA_IP(struct dns_request *request, char 
 	int ip_check_result = 0;
 	unsigned char *paddrs[MAX_IP_NUM];
 	struct dns_iplist_ip_addresses *alias = NULL;
+	const char *cname_target = NULL;
 	int paddr_num = 0;
 
 	paddrs[paddr_num] = addr;
 	paddr_num = 1;
 
-	ip_check_result = _dns_server_process_ip_rule(request, addr, 16, DNS_T_AAAA, result_flag, &alias);
+	ip_check_result = _dns_server_process_ip_rule(request, addr, 16, DNS_T_AAAA, result_flag, &alias, &cname_target);
 	if (ip_check_result == 0) {
 		/* match */
-		if (request->ip_rule_cname[0] != '\0') {
-			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_AAAA_LEN, ttl);
+		if (cname_target != NULL) {
+			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_AAAA_LEN, ttl, cname_target);
 		}
 		return -1;
 	} else if (ip_check_result == -2 || ip_check_result == -3) {
@@ -159,15 +183,15 @@ static int _dns_server_process_answer_AAAA_IP(struct dns_request *request, char 
 			request->has_ip = 1;
 			request->ip_addr_type = DNS_T_AAAA;
 			memcpy(request->ip_addr, paddr, DNS_RR_AAAA_LEN);
-			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			if (request->qtype != DNS_T_HTTPS) {
+				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
+			}
 			if (cname[0] != 0 && request->has_cname == 0 && request->conf->dns_force_no_cname == 0) {
 				request->has_cname = 1;
 				safe_strncpy(request->cname, cname, DNS_MAX_CNAME_LEN);
 			}
-		} else {
-			if (ttl < request->ip_ttl) {
-				request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-			}
+		} else if (request->qtype != DNS_T_HTTPS && ttl < request->ip_ttl) {
+			request->ip_ttl = _dns_server_get_conf_ttl(request, ttl);
 		}
 
 		/* Ad blocking result */
@@ -290,6 +314,7 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	if (https_svcb == NULL) {
 		return -1;
 	}
+	int first_record = list_empty(&request->https_svcb_list);
 	INIT_LIST_HEAD(&https_svcb->list);
 	list_add_tail(&https_svcb->list, &request->https_svcb_list);
 
@@ -302,7 +327,7 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	 * raw TTL here overwrote what earlier records and their hints had set, so the cache, the reply and the
 	 * ipset/nftset timeout of the hint addresses got the raw TTL of whichever record came last. */
 	int ip_ttl = _dns_server_get_conf_ttl(request, ttl);
-	if (request->ip_ttl == 0 || ip_ttl < request->ip_ttl) {
+	if (first_record || ip_ttl < request->ip_ttl) {
 		request->ip_ttl = ip_ttl;
 	}
 

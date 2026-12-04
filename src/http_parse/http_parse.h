@@ -62,6 +62,7 @@ struct http_head {
 	const uint8_t *data;
 	int data_len;
 	int expect_data_len;
+	int framed_request;
 	struct http_head_fields field_head;
 	struct http_params params;
 	DECLARE_HASHTABLE(field_map, 4);
@@ -69,6 +70,7 @@ struct http_head {
 };
 
 int _http_head_buffer_left_len(struct http_head *http_head);
+void _http_head_clear_fields(struct http_head *http_head);
 uint8_t *_http_head_buffer_get_end(struct http_head *http_head);
 uint8_t *_http_head_buffer_append(struct http_head *http_head, const uint8_t *data, int data_len);
 
