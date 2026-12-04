@@ -302,15 +302,16 @@ disable_auto_update()
 	local cron_entry pattern
 	if [ -f "$SMARTDNS_CRON_ENTRY_FILE" ]; then
 		IFS= read -r cron_entry < "$SMARTDNS_CRON_ENTRY_FILE"
-	else
-		cron_entry="$(auto_update_cron_entry)"
-	fi
-	if [ -n "$cron_entry" ] && grep -Fqx -- "$cron_entry" "$SMARTDNS_CRONTAB" 2>/dev/null; then
+		if [ -z "$cron_entry" ] || ! grep -Fqx -- "$cron_entry" "$SMARTDNS_CRONTAB" 2>/dev/null; then
+			rm -f "$SMARTDNS_CRON_ENTRY_FILE"
+			return
+		fi
 		pattern="$(printf '%s\n' "$cron_entry" | sed 's/[][\.^$*|]/\\&/g')"
 		sed -i "\\|^${pattern}\$|d" "$SMARTDNS_CRONTAB" || return 1
 	else
-		rm -f "$SMARTDNS_CRON_ENTRY_FILE"
-		return
+		pattern='^([0-9]+|\*) ([0-9]+|\*) \* \* ([0-9]+|\*) /etc/init\.d/smartdns updatefiles$'
+		grep -Eq -- "$pattern" "$SMARTDNS_CRONTAB" 2>/dev/null || return 0
+		sed -E -i "\\#$pattern#d" "$SMARTDNS_CRONTAB" || return 1
 	fi
 	rm -f "$SMARTDNS_CRON_ENTRY_FILE"
 
@@ -324,12 +325,12 @@ disable_auto_update()
 enable_auto_update()
 {
 	local cron_entry="$(auto_update_cron_entry)"
-	local previous
+	local previous=""
 	if [ -f "$SMARTDNS_CRON_ENTRY_FILE" ]; then
 		IFS= read -r previous < "$SMARTDNS_CRON_ENTRY_FILE"
-		if [ "$previous" != "$cron_entry" ]; then
-			disable_auto_update 1 || return 1
-		fi
+	fi
+	if [ "$previous" != "$cron_entry" ]; then
+		disable_auto_update 1 || return 1
 	fi
 
 	printf '%s\n' "$cron_entry" > "$SMARTDNS_CRON_ENTRY_FILE" || return 1

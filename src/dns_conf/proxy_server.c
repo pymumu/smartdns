@@ -53,7 +53,7 @@ int _config_proxy_server(void *data, int argc, char *argv[])
 	}
 
 	ip = argv[1];
-	if (parse_uri_ext(ip, scheme, server->username, server->password, server->server, &port, NULL) != 0) {
+	if (parse_uri_ext(ip, scheme, server->username, server->password, server->server, &port, NULL, 0) != 0) {
 		goto errout;
 	}
 

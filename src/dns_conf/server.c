@@ -98,7 +98,7 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	server->tcp_keepalive = tcp_keepalive;
 	server->subnet_all_query_types = 0;
 
-	if (parse_uri(ip, scheme, server->server, &port, server->path) != 0) {
+	if (parse_uri(ip, scheme, server->server, &port, server->path, sizeof(server->path)) != 0) {
 		return -1;
 	}
 

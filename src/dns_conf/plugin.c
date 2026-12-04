@@ -137,7 +137,7 @@ int _config_plugin(void *data, int argc, char *argv[])
 	}
 	safe_strncpy(plugin->file, file, sizeof(plugin->file) - 1);
 	ptr = plugin->args;
-	ptr_end = plugin->args + sizeof(plugin->args);
+	ptr_end = plugin->args + ARRAY_SIZE(plugin->args);
 	for (i = 1; i < argc; i++) {
 		size_t len = strlen(argv[i]) + 1;
 		if (len > (size_t)(ptr_end - ptr)) {

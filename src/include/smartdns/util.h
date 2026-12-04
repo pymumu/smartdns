@@ -103,9 +103,10 @@ int check_is_ipv6(const char *ip);
 
 int parser_mac_address(const char *in_mac, uint8_t mac[6]);
 
-int parse_uri(const char *value, char *scheme, char *host, int *port, char *path);
+int parse_uri(const char *value, char *scheme, char *host, int *port, char *path, size_t path_size);
 
-int parse_uri_ext(const char *value, char *scheme, char *user, char *password, char *host, int *port, char *path);
+int parse_uri_ext(const char *value, char *scheme, char *user, char *password, char *host, int *port, char *path,
+				  size_t path_size);
 
 int urldecode(char *dst, int dst_maxlen, const char *src);
 
