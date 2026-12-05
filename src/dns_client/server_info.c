@@ -27,6 +27,7 @@
 #include "pending_server.h"
 
 #include "smartdns/fast_ping.h"
+#include "../fast_ping/fast_ping.h"
 #include "smartdns/lib/stringutil.h"
 #include "smartdns/util.h"
 
@@ -250,6 +251,16 @@ static int _dns_client_server_exist(const char *server_ip, int port, dns_server_
 
 	pthread_mutex_unlock(&client.server_list_lock);
 	return -1;
+}
+
+static void _dns_client_ping_userptr_get(void *userptr)
+{
+	dns_client_server_info_get((struct dns_server_info *)userptr);
+}
+
+static void _dns_client_ping_userptr_put(void *userptr)
+{
+	dns_client_server_info_release((struct dns_server_info *)userptr);
 }
 
 static void _dns_client_server_update_ttl(struct ping_host_struct *ping_host, const char *host, FAST_PING_RESULT result,
@@ -479,9 +490,17 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	if (server_type == DNS_SERVER_UDP) {
 		if (ttl <= 0 && (server_info->flags.result_flag & DNSSERVER_FLAG_CHECK_TTL)) {
 			server_info->ping_host =
-				fast_ping_start(PING_TYPE_DNS, server_ip, 0, 60000, 1000, _dns_client_server_update_ttl, server_info);
+				_fast_ping_create(PING_TYPE_DNS, server_ip, 0, 60000, 1000, _dns_client_server_update_ttl,
+								  server_info, _dns_client_ping_userptr_get, _dns_client_ping_userptr_put);
 			if (server_info->ping_host == NULL) {
 				tlog(TLOG_ERROR, "start ping failed.");
+				goto errout;
+			}
+
+			if (_fast_ping_activate(server_info->ping_host) != 0) {
+				tlog(TLOG_ERROR, "activate ping failed.");
+				_fast_ping_release_handle(server_info->ping_host);
+				server_info->ping_host = NULL;
 				goto errout;
 			}
 
@@ -575,7 +594,6 @@ void _dns_client_server_close(struct dns_server_info *server_info)
 		if (fast_ping_stop(server_info->ping_host) != 0) {
 			tlog(TLOG_ERROR, "stop ping failed.\n");
 		}
-
 		server_info->ping_host = NULL;
 	}
 

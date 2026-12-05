@@ -58,12 +58,12 @@ void _fast_ping_close_host_sock(struct ping_host_struct *ping_host)
 
 void _fast_ping_host_put(struct ping_host_struct *ping_host)
 {
-	int ref_cnt = atomic_dec_and_test(&ping_host->ref);
-	if (!ref_cnt) {
-		if (ref_cnt < 0) {
-
-			BUG("invalid refcount of ping_host %s", ping_host->host);
-		}
+	long ref_cnt = atomic_dec_return(&ping_host->ref);
+	if (ref_cnt > 0) {
+		return;
+	}
+	if (ref_cnt < 0) {
+		BUG("invalid refcount of ping_host %s", ping_host->host);
 		return;
 	}
 
@@ -73,18 +73,6 @@ void _fast_ping_host_put(struct ping_host_struct *ping_host)
 		ping_host->fake = NULL;
 	}
 
-	pthread_mutex_lock(&ping.map_lock);
-	hash_del(&ping_host->addr_node);
-	pthread_mutex_unlock(&ping.map_lock);
-
-	if (atomic_inc_return(&ping_host->notified) == 1) {
-		struct timeval tv;
-		tv.tv_sec = 0;
-		tv.tv_usec = 0;
-
-		_fast_ping_send_notify_event(ping_host, PING_RESULT_END, ping_host->seq, ping_host->ttl, &tv);
-	}
-
 	tlog(TLOG_DEBUG, "ping %s end, id %d", ping_host->host, ping_host->sid);
 	ping_host->type = FAST_PING_END;
 	free(ping_host);
@@ -92,26 +80,7 @@ void _fast_ping_host_put(struct ping_host_struct *ping_host)
 
 void _fast_ping_host_remove(struct ping_host_struct *ping_host)
 {
-	_fast_ping_close_host_sock(ping_host);
-
-	pthread_mutex_lock(&ping.map_lock);
-	if (!hash_hashed(&ping_host->addr_node)) {
-		pthread_mutex_unlock(&ping.map_lock);
-		return;
-	}
-	hash_del(&ping_host->addr_node);
-
-	pthread_mutex_unlock(&ping.map_lock);
-
-	if (atomic_inc_return(&ping_host->notified) == 1) {
-		struct timeval tv;
-		tv.tv_sec = 0;
-		tv.tv_usec = 0;
-
-		_fast_ping_send_notify_event(ping_host, PING_RESULT_END, ping_host->seq, ping_host->ttl, &tv);
-	}
-
-	_fast_ping_host_put(ping_host);
+	_fast_ping_stop_task(ping_host);
 }
 
 void _fast_ping_remove_all(void)

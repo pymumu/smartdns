@@ -95,6 +95,7 @@ struct addrinfo *_fast_ping_getaddr(const char *host, const char *port, int type
 	struct addrinfo hints;
 	struct addrinfo *result = NULL;
 	int errcode = 0;
+	int saved_errno = errno;
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
@@ -102,6 +103,17 @@ struct addrinfo *_fast_ping_getaddr(const char *host, const char *port, int type
 	hints.ai_protocol = protocol;
 	errcode = getaddrinfo(host, port, &hints, &result);
 	if (errcode != 0) {
+		if (errcode == EAI_SYSTEM) {
+			errno = saved_errno;
+		} else if (errcode == EAI_ADDRFAMILY) {
+			errno = EAFNOSUPPORT;
+		} else if (errcode == EAI_AGAIN) {
+			errno = EAGAIN;
+		} else if (errcode == EAI_MEMORY) {
+			errno = ENOMEM;
+		} else {
+			errno = EINVAL;
+		}
 		tlog(TLOG_ERROR, "get addr info failed. host:%s, port: %s, error %s\n", host != NULL ? host : "",
 			 port != NULL ? port : "", gai_strerror(errcode));
 		goto errout;
@@ -191,7 +203,7 @@ static void _fast_ping_print_result(struct ping_host_struct *ping_host, const ch
 	} else if (result == PING_RESULT_ERROR) {
 		tlog(TLOG_DEBUG, "from %15s: error is %s\n", host, strerror(error));
 	} else if (result == PING_RESULT_END) {
-		fast_ping_stop(ping_host);
+		_fast_ping_stop_task(ping_host);
 	}
 }
 
@@ -218,12 +230,12 @@ int _fast_ping_get_addr_by_type(PING_TYPE type, const char *ip_str, int port, st
 	return -1;
 }
 
-struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int count, int interval, int timeout,
-										 fast_ping_result ping_callback, void *userptr)
+struct ping_host_struct *_fast_ping_create(PING_TYPE type, const char *host, int count, int interval, int timeout,
+										   fast_ping_result ping_callback, void *userptr,
+										   void (*userptr_get)(void *userptr), void (*userptr_put)(void *userptr))
 {
 	struct ping_host_struct *ping_host = NULL;
 	struct addrinfo *gai = NULL;
-	uint32_t addrkey = 0;
 	char ip_str[PING_MAX_HOSTLEN];
 	int port = -1;
 	FAST_PING_TYPE ping_type = FAST_PING_END;
@@ -232,6 +244,7 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 	int fake_time_fd = -1;
 
 	if (parse_ip(host, ip_str, &port) != 0) {
+		errno = EINVAL;
 		goto errout;
 	}
 
@@ -239,8 +252,12 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 		timeout = 100;
 	}
 
+	errno = 0;
 	ret = _fast_ping_get_addr_by_type(type, ip_str, port, &gai, &ping_type);
 	if (ret != 0) {
+		if (errno == 0) {
+			errno = EINVAL;
+		}
 		goto errout;
 	}
 
@@ -254,8 +271,11 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 	ping_host->count = count;
 	ping_host->type = ping_type;
 	ping_host->userptr = userptr;
-	atomic_set(&ping_host->ref, 0);
+	ping_host->userptr_get = userptr_get;
+	ping_host->userptr_put = userptr_put;
+	atomic_set(&ping_host->ref, 1);
 	atomic_set(&ping_host->notified, 0);
+	atomic_set(&ping_host->notify_count, 0);
 	ping_host->sid = atomic_inc_return(&ping_sid);
 	ping_host->run = 0;
 	if (ping_callback) {
@@ -268,6 +288,7 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 	ping_host->port = port;
 	ping_host->ss_family = gai->ai_family;
 	if (gai->ai_addrlen > sizeof(struct sockaddr_in6)) {
+		errno = EINVAL;
 		goto errout;
 	}
 	memcpy(&ping_host->addr, gai->ai_addr, gai->ai_addrlen);
@@ -287,32 +308,8 @@ struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int c
 		fake = NULL;
 	}
 
-	addrkey = _fast_ping_hash_key(ping_host->sid, &ping_host->addr);
-
-	_fast_ping_host_get(ping_host);
-	_fast_ping_host_get(ping_host);
-	// for ping race condition, get reference count twice
-	if (_fast_ping_sendping(ping_host) != 0) {
-		goto errout_remove;
-	}
-
-	pthread_mutex_lock(&ping.map_lock);
-	_fast_ping_host_get(ping_host);
-	if (hash_empty(ping.addrmap)) {
-		_fast_ping_wakeup_thread();
-	}
-	hash_add(ping.addrmap, &ping_host->addr_node, addrkey);
-	ping_host->run = 1;
-	pthread_mutex_unlock(&ping.map_lock);
 	freeaddrinfo(gai);
-	_fast_ping_host_put(ping_host);
 	return ping_host;
-errout_remove:
-	ping_host->ping_callback(ping_host, ping_host->host, PING_RESULT_ERROR, &ping_host->addr, ping_host->addr_len,
-							 ping_host->seq, ping_host->ttl, NULL, ping_host->error, ping_host->userptr);
-	fast_ping_stop(ping_host);
-	_fast_ping_host_put(ping_host);
-	ping_host = NULL;
 errout:
 	if (gai) {
 		freeaddrinfo(gai);
@@ -333,15 +330,136 @@ errout:
 	return NULL;
 }
 
+int _fast_ping_activate(struct ping_host_struct *ping_host)
+{
+	uint32_t addrkey = 0;
+	int err = 0;
+	struct timeval tv;
+
+	if (ping_host == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	addrkey = _fast_ping_hash_key(ping_host->sid, &ping_host->addr);
+	if (_fast_ping_sendping(ping_host) != 0) {
+		err = ping_host->error != 0 ? ping_host->error : errno;
+		if (err == 0) {
+			err = EADDRNOTAVAIL;
+		}
+		_fast_ping_close_host_sock(ping_host);
+		tv.tv_sec = 0;
+		tv.tv_usec = 0;
+		ping_host->error = err;
+		_fast_ping_send_notify_event(ping_host, PING_RESULT_ERROR, ping_host->seq, ping_host->ttl, &tv);
+		errno = err;
+		return -1;
+	}
+
+	pthread_mutex_lock(&ping.map_lock);
+	if (ping_host->userptr_get) {
+		ping_host->userptr_get(ping_host->userptr);
+	}
+	_fast_ping_host_get(ping_host);
+	if (hash_empty(ping.addrmap)) {
+		_fast_ping_wakeup_thread();
+	}
+	hash_add(ping.addrmap, &ping_host->addr_node, addrkey);
+	ping_host->run = 1;
+	pthread_mutex_unlock(&ping.map_lock);
+
+	return 0;
+}
+
+void _fast_ping_release_handle(struct ping_host_struct *ping_host)
+{
+	if (ping_host == NULL) {
+		return;
+	}
+
+	_fast_ping_host_put(ping_host);
+}
+
+int _fast_ping_stop_task(struct ping_host_struct *ping_host)
+{
+	struct timeval tv;
+
+	if (ping_host == NULL) {
+		return 0;
+	}
+
+	pthread_mutex_lock(&ping.map_lock);
+	if (!hash_hashed(&ping_host->addr_node)) {
+		pthread_mutex_unlock(&ping.map_lock);
+		return 0;
+	}
+	hash_del(&ping_host->addr_node);
+	ping_host->run = 0;
+	pthread_mutex_unlock(&ping.map_lock);
+
+	_fast_ping_close_host_sock(ping_host);
+
+	tv.tv_sec = 0;
+	tv.tv_usec = 0;
+	_fast_ping_send_notify_event(ping_host, PING_RESULT_END, ping_host->seq, ping_host->ttl, &tv);
+
+	if (ping_host->userptr_put) {
+		ping_host->userptr_put(ping_host->userptr);
+	}
+
+	_fast_ping_host_put(ping_host);
+	return 0;
+}
+
+/* Caller must keep its handle reference until this returns. */
+void _fast_ping_wait_callbacks(struct ping_host_struct *ping_host)
+{
+	if (ping_host == NULL) {
+		return;
+	}
+
+	pthread_mutex_lock(&ping.notify_lock);
+	while (atomic_read(&ping_host->notify_count) > 0) {
+		pthread_cond_wait(&ping.notify_cond, &ping.notify_lock);
+	}
+	pthread_mutex_unlock(&ping.notify_lock);
+}
+
+struct ping_host_struct *fast_ping_start(PING_TYPE type, const char *host, int count, int interval, int timeout,
+										 fast_ping_result ping_callback, void *userptr)
+{
+	struct ping_host_struct *ping_host = NULL;
+	int err = 0;
+
+	ping_host = _fast_ping_create(type, host, count, interval, timeout, ping_callback, userptr, NULL, NULL);
+	if (ping_host == NULL) {
+		return NULL;
+	}
+
+	if (_fast_ping_activate(ping_host) != 0) {
+		err = errno;
+		_fast_ping_stop_task(ping_host);
+		_fast_ping_release_handle(ping_host);
+		errno = err;
+		return NULL;
+	}
+
+	return ping_host;
+}
+
+/*
+ * The caller reference is owned by the caller until this call.
+ * The END callback only stops the task; callers must call fast_ping_stop()
+ * exactly once even when the task finished naturally.
+ */
 int fast_ping_stop(struct ping_host_struct *ping_host)
 {
 	if (ping_host == NULL) {
 		return 0;
 	}
 
-	atomic_inc_return(&ping_host->notified);
-	_fast_ping_host_remove(ping_host);
-	_fast_ping_host_put(ping_host);
+	_fast_ping_stop_task(ping_host);
+	_fast_ping_release_handle(ping_host);
 	return 0;
 }
 
