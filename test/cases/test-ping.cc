@@ -177,3 +177,25 @@ TEST_F(Ping, fake_icmp)
 	fast_ping_stop(ping_host);
 	EXPECT_GE(count, 5);
 }
+
+/*
+ * Regression test: with the old implementation the default callback called
+ * fast_ping_stop() on PING_RESULT_END, releasing the caller reference before
+ * the caller stopped; the stop below then used freed memory. With the new
+ * ownership model the END callback only stops the task, so this is safe.
+ * Uses only the public API so it also compiles against the old code.
+ */
+TEST_F(Ping, fast_end_then_caller_stop)
+{
+	const char *ip = "1.2.3.7";
+
+	ASSERT_EQ(fast_ping_fake_ip_add(PING_TYPE_ICMP, ip, 60, 0), 0);
+	struct ping_host_struct *ping_host = fast_ping_start(PING_TYPE_ICMP, ip, 1, 0, 100, nullptr, nullptr);
+	ASSERT_NE(ping_host, nullptr);
+
+	/* Let the immediate fake timer fire and the END callback finish. */
+	usleep(200000);
+	fast_ping_stop(ping_host);
+
+	EXPECT_EQ(fast_ping_fake_ip_remove(PING_TYPE_ICMP, ip), 0);
+}
