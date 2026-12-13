@@ -57,7 +57,7 @@ void _dns_server_post_context_init_from(struct dns_server_post_context *context,
 	context->packet_maxlen = sizeof(context->packet_buff);
 	context->inpacket = inpacket;
 	context->inpacket_len = inpacket_len;
-	context->inpacket_maxlen = sizeof(context->inpacket);
+	context->inpacket_maxlen = sizeof(context->inpacket_buff);
 	context->qtype = request->qtype;
 	context->request = request;
 }

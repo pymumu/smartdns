@@ -258,7 +258,7 @@ static int _dns_server_tcp_process_one_request(struct dns_server_conn_tcp_client
 				goto out;
 			}
 
-			http_head = http_head_init(4096, HTTP_VERSION_1_1);
+			http_head = http_head_init(DNS_PACKSIZE, HTTP_VERSION_1_1);
 			if (http_head == NULL) {
 				goto out;
 			}

@@ -160,7 +160,7 @@ static int _dns_client_process_tcp_buff(struct dns_server_info *server_info)
 
 	while (1) {
 		if (server_info->type == DNS_SERVER_HTTPS) {
-			http_head = http_head_init(4096, HTTP_VERSION_1_1);
+			http_head = http_head_init(DNS_PACKSIZE, HTTP_VERSION_1_1);
 			if (http_head == NULL) {
 				goto out;
 			}

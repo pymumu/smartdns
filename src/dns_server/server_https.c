@@ -63,20 +63,20 @@ int _dns_server_reply_https(struct dns_request *request, struct dns_server_conn_
 {
 	int send_len = 0;
 	int http_len = 0;
-	unsigned char inpacket_data[DNS_IN_PACKSIZE];
+	unsigned char inpacket_data[DNS_PACKSIZE];
 	unsigned char *inpacket = inpacket_data;
 
-	http_len = snprintf((char *)inpacket, sizeof(inpacket),
+	http_len = snprintf((char *)inpacket, sizeof(inpacket_data),
 						"HTTP/1.1 200 OK\r\n"
 						"Content-Type: application/dns-message\r\n"
 						"Content-Length: %d\r\n"
 						"\r\n",
 						len);
-	if (http_len < 0 || http_len >= (int)sizeof(inpacket)) {
+	if (http_len < 0 || http_len >= (int)sizeof(inpacket_data)) {
 		tlog(TLOG_ERROR, "http header size is invalid.");
 		return -1;
 	}
-	if (len > (int)sizeof(inpacket) - http_len) {
+	if (len > (int)sizeof(inpacket_data) - http_len) {
 		tlog(TLOG_ERROR, "http response is too large.");
 		return -1;
 	}
