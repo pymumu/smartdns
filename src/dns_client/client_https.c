@@ -30,7 +30,7 @@ int _dns_client_format_https_packet(struct dns_server_info *server_info, void *p
 	int http_len = 0;
 	struct client_dns_server_flag_https *https_flag = NULL;
 
-	if (len > outpacket_max - 2) {
+	if (outpacket_max <= 0) {
 		tlog(TLOG_ERROR, "packet size is invalid.");
 		return -1;
 	}
@@ -48,6 +48,10 @@ int _dns_client_format_https_packet(struct dns_server_info *server_info, void *p
 						https_flag->path, https_flag->httphost, len);
 	if (http_len < 0 || http_len >= outpacket_max) {
 		tlog(TLOG_ERROR, "http header size is invalid.");
+		return -1;
+	}
+	if (len > outpacket_max - http_len) {
+		tlog(TLOG_ERROR, "http request is too large.");
 		return -1;
 	}
 
