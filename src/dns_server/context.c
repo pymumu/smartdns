@@ -405,6 +405,10 @@ static int _dns_add_rrs(struct dns_server_post_context *context)
 		ret |= dns_add_OPT_ECS(context->packet, &request->ecs);
 	}
 
+	if (request->tcp_keepalive > 0) {
+		ret |= dns_add_OPT_TCP_KEEPALIVE(context->packet, request->tcp_keepalive);
+	}
+
 	if (!list_empty(&request->srv_list)) {
 		ret |= _dns_server_add_srv(context);
 	}

@@ -320,6 +320,9 @@ struct dns_request {
 	int has_ecs;
 	struct dns_opt_ecs ecs;
 	int edns0_do;
+	/* accepted EDNS TCP keepalive (RFC 7828) value in units of 100ms,
+	 * echoed back in the response for TCP/TLS connections. */
+	unsigned short tcp_keepalive;
 
 	struct list_head https_svcb_list;
 

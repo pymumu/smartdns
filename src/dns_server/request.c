@@ -1406,6 +1406,18 @@ int _dns_server_parser_request(struct dns_request *request, struct dns_packet *p
 				continue;
 			}
 
+			/* RFC 7828: TCP keepalive applies only to TCP and TLS connections. */
+			if (request->conn->type != DNS_CONN_TYPE_TCP_CLIENT &&
+				request->conn->type != DNS_CONN_TYPE_TLS_CLIENT) {
+				continue;
+			}
+
+			/* clamp by tcp-idle-time (0 = no limit, adopt client value). */
+			if (dns_conf.tcp_idle_time > 0 && idle_timeout > dns_conf.tcp_idle_time * 10) {
+				idle_timeout = dns_conf.tcp_idle_time * 10;
+			}
+
+			request->tcp_keepalive = idle_timeout;
 			tlog(TLOG_DEBUG, "set tcp connection timeout to %u", idle_timeout);
 			_dns_server_update_request_connection_timeout(request->conn, idle_timeout / 10);
 		} break;
