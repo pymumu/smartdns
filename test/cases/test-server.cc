@@ -184,22 +184,22 @@ max-query-limit 2
 
 	std::vector<std::thread> threads;
 	int success_num = 0;
-	int refused_num = 0;
+	int timeout_num = 0;
 	for (int i = 0; i < 5; i++) {
 		auto t = std::thread([&]() {
 			smartdns::Client client;
-			ASSERT_TRUE(client.Query("a.com", 60053));
-			if (client.GetStatus() == "NOERROR") {
-				success_num++;
-				EXPECT_EQ(client.GetStatus(), "NOERROR");
-				ASSERT_EQ(client.GetAnswerNum(), 1);
-				EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.com");
-				EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
-			} else if (client.GetStatus() == "REFUSED") {
-				refused_num++;
-			} else {
-				FAIL();
+			/* The upstream sleeps 1 second, so exceed dig's default 1s timeout. */
+			if (client.Query("a.com +time=3", 60053) == false) {
+				/* Over-limit UDP queries are silently dropped, so dig times out. */
+				timeout_num++;
+				return;
 			}
+
+			EXPECT_EQ(client.GetStatus(), "NOERROR");
+			ASSERT_EQ(client.GetAnswerNum(), 1);
+			EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.com");
+			EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+			success_num++;
 		});
 		threads.push_back(std::move(t));
 	}
@@ -209,11 +209,11 @@ max-query-limit 2
 	}
 
 	EXPECT_EQ(success_num, 2);
-	EXPECT_EQ(refused_num, 3);
+	EXPECT_EQ(timeout_num, 3);
 
 	for (int i = 0; i < 5; i++) {
 		smartdns::Client client;
-		ASSERT_TRUE(client.Query("a.com", 60053));
+		ASSERT_TRUE(client.Query("a.com +time=3", 60053));
 		EXPECT_EQ(client.GetStatus(), "NOERROR");
 		ASSERT_EQ(client.GetAnswerNum(), 1);
 		EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.com");

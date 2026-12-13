@@ -34,6 +34,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
 						  unsigned int inlen, void *arg)
@@ -300,6 +301,7 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 	DNS_CONN_TYPE conn_type;
 	socklen_t addr_len = sizeof(addr);
 	int fd = -1;
+	int query_limit_reject = 0;
 	SSL *ssl = NULL;
 
 	fd = accept4(tls_server->head.fd, (struct sockaddr *)&addr, &addr_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -317,6 +319,22 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 		goto errout;
 	}
 
+	if (_dns_server_is_query_limit_exceeded()) {
+		if (tls_server->head.type == DNS_CONN_TYPE_TLS_SERVER) {
+			/* New TLS connection over the limit: reject it with a TCP RST. */
+			struct linger so_linger;
+			memset(&so_linger, 0, sizeof(so_linger));
+			so_linger.l_onoff = 1;
+			so_linger.l_linger = 0;
+			setsockopt(fd, SOL_SOCKET, SO_LINGER, &so_linger, sizeof(so_linger));
+			close(fd);
+			return 0;
+		}
+
+		/* New HTTPS connection over the limit: reply 429 after the TLS handshake. */
+		query_limit_reject = 1;
+	}
+
 	tls_client = zalloc(1, sizeof(*tls_client));
 	if (tls_client == NULL) {
 		tlog(TLOG_ERROR, "malloc for tls_client failed.");
@@ -326,6 +344,7 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 	tls_client->tcp.head.server_flags = tls_server->head.server_flags;
 	tls_client->tcp.head.dns_group = tls_server->head.dns_group;
 	tls_client->tcp.head.ipset_nftset_rule = tls_server->head.ipset_nftset_rule;
+	tls_client->tcp.head.query_limit_reject = query_limit_reject;
 	tls_client->tcp.conn_idle_timeout = dns_conf.tcp_idle_time;
 
 	atomic_set(&tls_client->tcp.head.refcnt, 0);
@@ -432,6 +451,17 @@ int _dns_server_process_tls(struct dns_server_conn_tls_client *tls_client, struc
 			tlog(TLOG_ERROR, "epoll ctl failed, %s", strerror(errno));
 			goto errout;
 		}
+	}
+
+	/* New HTTPS connection rejected due to query limit. */
+	if (tls_client->tcp.head.query_limit_reject) {
+		if (strcmp(tls_client->alpn_selected, "h2") != 0) {
+			/* HTTP/1.1: reply 429 and close after the response is flushed. */
+			tls_client->tcp.head.query_limit_reject = 0;
+			_dns_server_reply_http_error(&tls_client->tcp, 429, "Too Many Requests", "Too Many Requests");
+			tls_client->tcp.head.close_after_send = 1;
+		}
+		/* h2: keep query_limit_reject set, reply 429 when the first stream arrives. */
 	}
 
 	/* if HTTP/2 was negotiated */

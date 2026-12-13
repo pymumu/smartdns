@@ -31,6 +31,7 @@
 #include <netinet/tcp.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 
 int _dns_server_reply_tcp_to_buffer(struct dns_server_conn_tcp_client *tcpclient, void *packet, int len)
 {
@@ -93,6 +94,7 @@ int _dns_server_tcp_accept(struct dns_server_conn_tcp_server *tcpserver, struct 
 	struct dns_server_conn_tcp_client *tcpclient = NULL;
 	socklen_t addr_len = sizeof(addr);
 	int fd = -1;
+	int query_limit_reject = 0;
 	DNS_CONN_TYPE client_type = DNS_CONN_TYPE_TCP_CLIENT;
 
 	fd = accept4(tcpserver->head.fd, (struct sockaddr *)&addr, &addr_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -105,6 +107,22 @@ int _dns_server_tcp_accept(struct dns_server_conn_tcp_server *tcpserver, struct 
 		client_type = DNS_CONN_TYPE_HTTP_CLIENT;
 	}
 
+	if (_dns_server_is_query_limit_exceeded()) {
+		if (tcpserver->head.type == DNS_CONN_TYPE_TCP_SERVER) {
+			/* TCP over the query limit: reject the new connection with a TCP RST. */
+			struct linger so_linger;
+			memset(&so_linger, 0, sizeof(so_linger));
+			so_linger.l_onoff = 1;
+			so_linger.l_linger = 0;
+			setsockopt(fd, SOL_SOCKET, SO_LINGER, &so_linger, sizeof(so_linger));
+			close(fd);
+			return 0;
+		}
+
+		/* Plain HTTP over the query limit: reply 429, same as HTTPS. */
+		query_limit_reject = 1;
+	}
+
 	tcpclient = zalloc(1, sizeof(*tcpclient));
 	if (tcpclient == NULL) {
 		tlog(TLOG_ERROR, "malloc for tcpclient failed.");
@@ -114,6 +132,7 @@ int _dns_server_tcp_accept(struct dns_server_conn_tcp_server *tcpserver, struct 
 	tcpclient->head.server_flags = tcpserver->head.server_flags;
 	tcpclient->head.dns_group = tcpserver->head.dns_group;
 	tcpclient->head.ipset_nftset_rule = tcpserver->head.ipset_nftset_rule;
+	tcpclient->head.query_limit_reject = query_limit_reject;
 	tcpclient->conn_idle_timeout = dns_conf.tcp_idle_time;
 
 	memcpy(&tcpclient->addr, &addr, addr_len);
@@ -375,6 +394,12 @@ static int _dns_server_tcp_process_one_request(struct dns_server_conn_tcp_client
 			goto errout;
 		}
 
+		if (tcpclient->head.close_after_send) {
+			/* The connection is being closed after the last response; stop processing
+			 * further buffered requests to avoid allocating more dns_request. */
+			break;
+		}
+
 		if (http_head != NULL) {
 			http_head_destroy(http_head);
 			http_head = NULL;
@@ -495,7 +520,14 @@ int _dns_server_process_tcp(struct dns_server_conn_tcp_client *dnsserver, struct
 {
 	int ret = 0;
 
-	if (event->events & EPOLLIN) {
+	/* New plain-HTTP connection rejected due to query limit: reply 429 and close. */
+	if (dnsserver->head.query_limit_reject) {
+		dnsserver->head.query_limit_reject = 0;
+		_dns_server_reply_http_error(dnsserver, 429, "Too Many Requests", "Too Many Requests");
+		dnsserver->head.close_after_send = 1;
+	}
+
+	if (event->events & EPOLLIN && dnsserver->head.close_after_send == 0) {
 		ret = _dns_server_tcp_process_requests(dnsserver);
 		if (ret != 0) {
 			_dns_server_client_close(&dnsserver->head);
@@ -513,6 +545,11 @@ int _dns_server_process_tcp(struct dns_server_conn_tcp_client *dnsserver, struct
 			tlog(TLOG_DEBUG, "send tcp failed.");
 			return RECV_ERROR_FAIL;
 		}
+	}
+
+	if (dnsserver->head.close_after_send && dnsserver->sndbuff.size <= 0) {
+		/* The rejection response has been flushed; close the connection. */
+		_dns_server_client_close(&dnsserver->head);
 	}
 
 	return 0;

@@ -146,6 +146,8 @@ struct dns_server_conn_head {
 	const char *dns_group;
 	uint32_t server_flags;
 	struct nftset_ipset_rules *ipset_nftset_rule;
+	int close_after_send;
+	int query_limit_reject;
 };
 
 struct dns_server_post_context {
@@ -440,6 +442,8 @@ struct dns_server {
 };
 
 extern struct dns_server server;
+
+int _dns_server_is_query_limit_exceeded(void);
 
 int _dns_server_recv(struct dns_server_conn_head *conn, unsigned char *inpacket, int inpacket_len,
 					 struct sockaddr_storage *local, socklen_t local_len, struct sockaddr_storage *from,

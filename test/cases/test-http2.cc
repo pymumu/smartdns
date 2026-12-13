@@ -972,6 +972,18 @@ std::string DnsResponseSummary(const std::vector<uint8_t> &response)
 		   ", ancount=" + std::to_string(packet->head.ancount);
 }
 
+int DnsResponseRcode(const std::vector<uint8_t> &response)
+{
+	unsigned char packet_buff[DNS_PACKSIZE];
+	struct dns_packet *packet = (struct dns_packet *)packet_buff;
+
+	if (dns_decode(packet, sizeof(packet_buff), (unsigned char *)response.data(), response.size()) != 0) {
+		return -1;
+	}
+
+	return packet->head.rcode;
+}
+
 bool DnsResponseHasA(const std::vector<uint8_t> &response, const char *expected_ip, std::string *error)
 {
 	unsigned char packet_buff[DNS_PACKSIZE];
@@ -2291,4 +2303,138 @@ log-level debug
 	ASSERT_TRUE(client.Query("example.com", 61053));
 	EXPECT_EQ(client.GetStatus(), "NOERROR");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+TEST(HTTP2, ServerQueryLimitConcurrentSameConnection)
+{
+	Defer
+	{
+		unlink(HTTP2_TEST_CERT_FILE);
+		unlink(HTTP2_TEST_KEY_FILE);
+	};
+
+	ASSERT_TRUE(EnsureHTTP2TestCert());
+
+	smartdns::MockServer slow_upstream;
+	ASSERT_TRUE(slow_upstream.Start("udp://127.0.0.1:61053",
+									[](smartdns::ServerRequestContext *request) -> smartdns::ServerRequestResult {
+										std::this_thread::sleep_for(std::chrono::seconds(1));
+										smartdns::MockServer::AddIP(request, request->domain.c_str(), "1.2.3.4", 60);
+										return smartdns::SERVER_REQUEST_OK;
+									}));
+
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
+bind-cert-file /tmp/smartdns-http2-test-cert.pem
+bind-cert-key-file /tmp/smartdns-http2-test-key.pem
+server 127.0.0.1:61053
+max-query-limit 1
+speed-check-mode none
+log-level error
+)"""));
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+	HTTP2DoHClient client;
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60053)) << client.LastError();
+
+	std::vector<uint8_t> request1 = BuildDnsQuery("a.com", 0x1111);
+	std::vector<uint8_t> request2 = BuildDnsQuery("b.com", 0x2222);
+	ASSERT_FALSE(request1.empty());
+	ASSERT_FALSE(request2.empty());
+
+	std::vector<HTTP2DoHClient::PendingResponse> pending(2);
+	ASSERT_TRUE(client.StartQuery(request1, &pending[0])) << client.LastError();
+	ASSERT_TRUE(client.StartQuery(request2, &pending[1])) << client.LastError();
+
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (std::chrono::steady_clock::now() < deadline && (!pending[0].done || !pending[1].done)) {
+		ASSERT_TRUE(client.PumpPending(&pending, 10)) << client.LastError();
+	}
+
+	/* 两个请求都应完成（SERVFAIL 不能中断另一个请求） */
+	EXPECT_TRUE(pending[0].done) << "request 0 timed out: " << client.LastError();
+	EXPECT_TRUE(pending[1].done) << "request 1 timed out: " << client.LastError();
+
+	/* h2 多路复用下两个 stream 的服务端处理顺序不确定（http2 库按头插法遍历 streams），
+	 * 因此不依赖发起顺序，只断言：恰好一个 NOERROR+A、一个 SERVFAIL。 */
+	int noerror_count = 0;
+	int servfail_count = 0;
+	for (int i = 0; i < 2; i++) {
+		EXPECT_TRUE(pending[i].ok);
+		int rcode = DnsResponseRcode(pending[i].response);
+		if (rcode == DNS_RC_NOERROR) {
+			noerror_count++;
+			std::string error;
+			EXPECT_TRUE(DnsResponseHasA(pending[i].response, "1.2.3.4", &error)) << error;
+		} else if (rcode == DNS_RC_SERVFAIL) {
+			servfail_count++;
+		} else {
+			FAIL() << "unexpected rcode: " << rcode << ", summary: " << DnsResponseSummary(pending[i].response);
+		}
+	}
+	EXPECT_EQ(noerror_count, 1);
+	EXPECT_EQ(servfail_count, 1);
+
+	client.ClosePending(&pending);
+}
+
+TEST(HTTP2, ServerQueryLimitNewConnection429)
+{
+	Defer
+	{
+		unlink(HTTP2_TEST_CERT_FILE);
+		unlink(HTTP2_TEST_KEY_FILE);
+	};
+
+	ASSERT_TRUE(EnsureHTTP2TestCert());
+
+	smartdns::MockServer slow_upstream;
+	ASSERT_TRUE(slow_upstream.Start("udp://127.0.0.1:61053",
+									[](smartdns::ServerRequestContext *request) -> smartdns::ServerRequestResult {
+										std::this_thread::sleep_for(std::chrono::seconds(1));
+										smartdns::MockServer::AddIP(request, request->domain.c_str(), "1.2.3.4", 60);
+										return smartdns::SERVER_REQUEST_OK;
+									}));
+
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
+bind-cert-file /tmp/smartdns-http2-test-cert.pem
+bind-cert-key-file /tmp/smartdns-http2-test-key.pem
+server 127.0.0.1:61053
+max-query-limit 1
+speed-check-mode none
+log-level error
+)"""));
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+	HTTP2DoHClient client1;
+	ASSERT_TRUE(client1.Connect("127.0.0.1", 60053)) << client1.LastError();
+	std::vector<uint8_t> request1 = BuildDnsQuery("a.com", 0x1111);
+	ASSERT_FALSE(request1.empty());
+	std::vector<HTTP2DoHClient::PendingResponse> pending1(1);
+	ASSERT_TRUE(client1.StartQuery(request1, &pending1[0])) << client1.LastError();
+	ASSERT_TRUE(client1.PumpPending(&pending1, 50)) << client1.LastError();
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+	HTTP2DoHClient client2;
+	ASSERT_TRUE(client2.Connect("127.0.0.1", 60053)) << client2.LastError();
+	std::vector<uint8_t> request2 = BuildDnsQuery("b.com", 0x2222);
+	ASSERT_FALSE(request2.empty());
+	int status = 0;
+	std::vector<uint8_t> response;
+	ASSERT_TRUE(client2.QueryStatus(request2, &status, &response)) << client2.LastError();
+	EXPECT_EQ(status, 429);
+
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (std::chrono::steady_clock::now() < deadline && !pending1[0].done) {
+		ASSERT_TRUE(client1.PumpPending(&pending1, 10)) << client1.LastError();
+	}
+	EXPECT_TRUE(pending1[0].done);
+	EXPECT_TRUE(pending1[0].ok);
+	EXPECT_EQ(DnsResponseRcode(pending1[0].response), DNS_RC_NOERROR);
+
+	client1.ClosePending(&pending1);
 }
