@@ -277,7 +277,7 @@ struct ping_host_struct *_fast_ping_create(PING_TYPE type, const char *host, int
 	atomic_set(&ping_host->notified, 0);
 	atomic_set(&ping_host->notify_count, 0);
 	ping_host->sid = atomic_inc_return(&ping_sid);
-	ping_host->run = 0;
+	atomic_set(&ping_host->run, 0);
 	if (ping_callback) {
 		ping_host->ping_callback = ping_callback;
 	} else {
@@ -365,7 +365,7 @@ int _fast_ping_activate(struct ping_host_struct *ping_host)
 		_fast_ping_wakeup_thread();
 	}
 	hash_add(ping.addrmap, &ping_host->addr_node, addrkey);
-	ping_host->run = 1;
+	atomic_set(&ping_host->run, 1);
 	pthread_mutex_unlock(&ping.map_lock);
 
 	return 0;
@@ -394,7 +394,7 @@ int _fast_ping_stop_task(struct ping_host_struct *ping_host)
 		return 0;
 	}
 	hash_del(&ping_host->addr_node);
-	ping_host->run = 0;
+	atomic_set(&ping_host->run, 0);
 	pthread_mutex_unlock(&ping.map_lock);
 
 	_fast_ping_close_host_sock(ping_host);
@@ -521,7 +521,7 @@ static void _fast_ping_period_run(void)
 	pthread_mutex_lock(&ping.map_lock);
 	hash_for_each_safe(ping.addrmap, i, tmp, ping_host, addr_node)
 	{
-		if (ping_host->run == 0) {
+		if (atomic_read(&ping_host->run) == 0) {
 			continue;
 		}
 

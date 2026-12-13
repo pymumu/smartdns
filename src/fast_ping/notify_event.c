@@ -73,24 +73,30 @@ int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_R
 	notify_event->tvresult = *tvresult;
 
 	pthread_mutex_lock(&ping.map_lock);
-	if (ping_host->run == 0 && ping_result != PING_RESULT_END && ping_result != PING_RESULT_ERROR) {
+	if (atomic_read(&ping_host->run) == 0 && ping_result != PING_RESULT_END && ping_result != PING_RESULT_ERROR) {
 		pthread_mutex_unlock(&ping.map_lock);
 		goto errout;
 	}
+	_fast_ping_host_get(ping_host);
+	pthread_mutex_unlock(&ping.map_lock);
+
 	pthread_mutex_lock(&ping.notify_lock);
+	if (atomic_read(&ping_host->run) == 0 && ping_result != PING_RESULT_END && ping_result != PING_RESULT_ERROR) {
+		pthread_mutex_unlock(&ping.notify_lock);
+		_fast_ping_host_put(ping_host);
+		goto errout;
+	}
 	if (list_empty(&ping.notify_event_list)) {
 		pthread_cond_signal(&ping.notify_cond);
 	}
 	list_add_tail(&notify_event->list, &ping.notify_event_list);
 	notify_event->ping_host = ping_host;
-	_fast_ping_host_get(ping_host);
 	atomic_inc(&ping_host->notify_count);
 	/* Only a queued event takes a userptr reference; failure paths take none. */
 	if (ping_host->userptr_get) {
 		ping_host->userptr_get(ping_host->userptr);
 	}
 	pthread_mutex_unlock(&ping.notify_lock);
-	pthread_mutex_unlock(&ping.map_lock);
 
 	return 0;
 

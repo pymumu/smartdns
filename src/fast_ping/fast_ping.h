@@ -122,7 +122,7 @@ struct ping_host_struct {
 	int timeout;
 	int count;
 	int send;
-	int run;
+	atomic_t run;
 	unsigned short sid;
 	unsigned short port;
 	unsigned short tcp_local_port;
