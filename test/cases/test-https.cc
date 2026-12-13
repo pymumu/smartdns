@@ -806,3 +806,51 @@ cache-persist no)""");
 	EXPECT_EQ(client.GetAnswer()[0].GetType(), "HTTPS");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1 a.com. alpn=\"h2,h3-19\" port=443 ipv4hint=1.2.3.4 ech=AEX+DQA=");
 }
+
+TEST_F(HTTPS, alpn_too_long_is_discarded)
+{
+	smartdns::MockServer server_upstream;
+	smartdns::Server server;
+
+	server_upstream.Start("udp://0.0.0.0:61053", [&](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_HTTPS) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+
+		/* 600 bytes of valid ALPN wire format (200 x "\x02h2"). The mock
+		 * upstream source buffer is intentionally large; the bug was that
+		 * the answer path copied only DNS_MAX_ALPN_LEN bytes but kept the
+		 * original length, so the reply builder read past the 32-byte field. */
+		unsigned char oversized_alpn[600];
+		for (size_t i = 0; i < sizeof(oversized_alpn); i += 3) {
+			oversized_alpn[i] = 2;
+			oversized_alpn[i + 1] = 'h';
+			oversized_alpn[i + 2] = '2';
+		}
+
+		struct dns_packet *packet = request->response_packet;
+		struct dns_rr_nested svcparam_buffer;
+		dns_add_HTTPS_start(&svcparam_buffer, packet, DNS_RRS_AN, request->domain.c_str(), 3, 1, "b.com");
+		dns_HTTPS_add_alpn(&svcparam_buffer, (const char *)oversized_alpn, sizeof(oversized_alpn));
+		dns_add_HTTPS_end(&svcparam_buffer);
+
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+log-console yes
+dualstack-ip-selection no
+log-level debug
+cache-persist no)""");
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.com HTTPS", 60053));
+	std::cout << client.GetResult() << std::endl;
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetStatus(), "NOERROR");
+	EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.com");
+	EXPECT_EQ(client.GetAnswer()[0].GetType(), "HTTPS");
+
+	std::string data = client.GetAnswer()[0].GetData();
+	EXPECT_EQ(data.find("alpn="), std::string::npos) << "oversized ALPN must be discarded: " << data;
+}

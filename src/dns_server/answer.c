@@ -312,7 +312,11 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 		case DNS_HTTPS_T_MANDATORY: {
 		} break;
 		case DNS_HTTPS_T_ALPN: {
-			memcpy(https_svcb->alpn, p->value, sizeof(https_svcb->alpn));
+			if (p->len > sizeof(https_svcb->alpn)) {
+				tlog(TLOG_WARN, "alpn too long");
+				break;
+			}
+			memcpy(https_svcb->alpn, p->value, p->len);
 			https_svcb->alpn_len = p->len;
 		} break;
 		case DNS_HTTPS_T_NO_DEFAULT_ALPN: {
