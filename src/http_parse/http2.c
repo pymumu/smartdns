@@ -97,7 +97,11 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_DEFAULT_MAX_FRAME_SIZE 16384
 #define HTTP2_FRAME_HEADER_SIZE 9
 #define HTTP2_MAX_HEADER_TABLE_SIZE HPACK_MAX_DYNAMIC_TABLE_SIZE
+/* Cap on the compressed HPACK block buffer. */
 #define HTTP2_MAX_HEADER_BLOCK_SIZE 65536
+/* Default header list size used for outgoing header blocks. RFC 7540 Section 6.5.2
+ * defines SETTINGS_MAX_HEADER_LIST_SIZE over the uncompressed header list. */
+#define HTTP2_MAX_HEADER_LIST_SIZE 65536
 #define HTTP2_INITIAL_HEADER_TABLE_SIZE 4096 /* RFC 7540 Section 6.5.2 */
 #define HTTP2_CONNECTION_PREFACE "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 #define HTTP2_CONNECTION_PREFACE_LEN 24
@@ -1505,6 +1509,7 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			ctx->peer_max_frame_size = value;
 			break;
 		case HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE:
+			/* Peer-advertised limit for header lists sent on this connection. */
 			ctx->peer_max_header_list_size = value;
 			break;
 		default:
@@ -1943,7 +1948,7 @@ static void _http2_ctx_init_common(struct http2_ctx *ctx, const struct http2_ctx
 	ctx->recv_conn_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->peer_max_frame_size = HTTP2_DEFAULT_MAX_FRAME_SIZE;
 	ctx->local_max_frame_size = HTTP2_DEFAULT_MAX_FRAME_SIZE;
-	ctx->peer_max_header_list_size = HTTP2_MAX_HEADER_BLOCK_SIZE;
+	ctx->peer_max_header_list_size = HTTP2_MAX_HEADER_LIST_SIZE;
 	ctx->send_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->recv_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->active_local_streams = 0;
