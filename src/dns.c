@@ -1300,7 +1300,7 @@ int dns_add_SVCB_start(struct dns_rr_nested *svcparam_buffer, struct dns_packet 
 
 int dns_SVCB_add_raw(struct dns_rr_nested *svcparam, unsigned short key, unsigned char *value, unsigned short len)
 {
-	if (_dns_left_len(&svcparam->context) < 2 + len) {
+	if (_dns_left_len(&svcparam->context) < 4 + len) {
 		return -1;
 	}
 
@@ -1549,14 +1549,39 @@ int dns_svcparm_start(struct dns_rrs *rrs, struct dns_svcparam **https_param, ch
 		return 0;
 	}
 
-	*https_param = (struct dns_svcparam *)data;
+	if (rr_len < (int)sizeof(struct dns_svcparam)) {
+		return -1;
+	}
+
+	struct dns_svcparam *sp = (struct dns_svcparam *)data;
+	if (rr_len < (int)(sizeof(struct dns_svcparam) + sp->len)) {
+		return -1;
+	}
+
+	*https_param = sp;
 
 	return 0;
 }
 
 struct dns_svcparam *dns_svcparm_next(struct dns_rrs *rrs, struct dns_svcparam *param)
 {
-	return dns_get_rr_nested_next(rrs, param, sizeof(struct dns_svcparam) + param->len);
+	if (rrs == NULL || param == NULL) {
+		return NULL;
+	}
+
+	struct dns_svcparam *next = dns_get_rr_nested_next(rrs, param, sizeof(struct dns_svcparam) + param->len);
+	if (next == NULL) {
+		return NULL;
+	}
+
+	unsigned char *end = rrs->data + rrs->len;
+	unsigned char *next_ptr = (unsigned char *)next;
+	if (next_ptr + sizeof(struct dns_svcparam) > end ||
+		next->len > (size_t)(end - (next_ptr + sizeof(struct dns_svcparam)))) {
+		return NULL;
+	}
+
+	return next;
 }
 
 /*
@@ -2472,7 +2497,9 @@ static int _dns_decode_SVCB_HTTPS(struct dns_context *context, const char *domai
 	}
 
 	/* Use unified function with qtype parameter */
-	_dns_add_SVCB_HTTPS_start(&param, packet, DNS_RRS_AN, qtype, domain, ttl, priority, target);
+	if (_dns_add_SVCB_HTTPS_start(&param, packet, DNS_RRS_AN, qtype, domain, ttl, priority, target) != 0) {
+		return -1;
+	}
 
 	while (context->ptr - start < rr_len) {
 		if (_dns_left_len(context) < 4) {
@@ -2497,7 +2524,9 @@ static int _dns_decode_SVCB_HTTPS(struct dns_context *context, const char *domai
 		case DNS_HTTPS_T_IPV4HINT:
 		case DNS_HTTPS_T_ECH:
 		case DNS_HTTPS_T_IPV6HINT: {
-			dns_SVCB_add_raw(&param, key, value, value_len);
+			if (dns_SVCB_add_raw(&param, key, value, value_len) != 0) {
+				return -1;
+			}
 		} break;
 		default:
 			tlog(TLOG_DEBUG, "DNS HTTPS key = %d not supported", key);
@@ -2508,7 +2537,9 @@ static int _dns_decode_SVCB_HTTPS(struct dns_context *context, const char *domai
 	}
 
 	/* Use unified end function */
-	dns_add_SVCB_end(&param);
+	if (dns_add_SVCB_end(&param) != 0) {
+		return -1;
+	}
 
 	return 0;
 }

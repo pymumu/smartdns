@@ -893,3 +893,88 @@ cache-persist no)""");
 	EXPECT_EQ(client.GetAnswer()[0].GetType(), "HTTPS");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1 b.com. port=443");
 }
+
+TEST_F(HTTPS, decode_near_full_packet_does_not_leak_svcparam)
+{
+	unsigned char wire[512];
+	int offset = 0;
+	auto append_u16 = [&](uint16_t v) {
+		wire[offset++] = (v >> 8) & 0xff;
+		wire[offset++] = v & 0xff;
+	};
+	auto append_u32 = [&](uint32_t v) {
+		wire[offset++] = (v >> 24) & 0xff;
+		wire[offset++] = (v >> 16) & 0xff;
+		wire[offset++] = (v >> 8) & 0xff;
+		wire[offset++] = v & 0xff;
+	};
+	auto append_name_a_com = [&]() {
+		wire[offset++] = 1;
+		wire[offset++] = 'a';
+		wire[offset++] = 3;
+		wire[offset++] = 'c';
+		wire[offset++] = 'o';
+		wire[offset++] = 'm';
+		wire[offset++] = 0;
+	};
+
+	/* DNS Header: ID=0x1234, QR=1, QDCOUNT=1, ANCOUNT=2 */
+	append_u16(0x1234);
+	append_u16(0x8180);
+	append_u16(1);
+	append_u16(2);
+	append_u16(0);
+	append_u16(0);
+
+	/* Question: a.com HTTPS IN */
+	append_name_a_com();
+	append_u16(DNS_T_HTTPS);
+	append_u16(DNS_C_IN);
+
+	/* Answer 1: CNAME with long target to consume most of small packet buffer */
+	append_name_a_com();
+	append_u16(DNS_T_CNAME);
+	append_u16(DNS_C_IN);
+	append_u32(60);
+	int cname_rdlen_pos = offset;
+	append_u16(0);
+	int cname_start = offset;
+	wire[offset++] = 60;
+	memset(wire + offset, 'x', 60);
+	offset += 60;
+	wire[offset++] = 3;
+	wire[offset++] = 'c';
+	wire[offset++] = 'o';
+	wire[offset++] = 'm';
+	wire[offset++] = 0;
+	int cname_rdlen = offset - cname_start;
+	wire[cname_rdlen_pos] = (cname_rdlen >> 8) & 0xff;
+	wire[cname_rdlen_pos + 1] = cname_rdlen & 0xff;
+
+	/* Answer 2: HTTPS record with svcparam (key=1, len=4, value=05 00 00 02) */
+	append_name_a_com();
+	append_u16(DNS_T_HTTPS);
+	append_u16(DNS_C_IN);
+	append_u32(60);
+	int https_rdlen_pos = offset;
+	append_u16(0);
+	int https_start = offset;
+	append_u16(1); /* priority */
+	wire[offset++] = 0; /* root target "." */
+	append_u16(1); /* key = ALPN */
+	append_u16(4); /* len = 4 */
+	wire[offset++] = 0x05;
+	wire[offset++] = 0x00;
+	wire[offset++] = 0x00;
+	wire[offset++] = 0x02;
+	int https_rdlen = offset - https_start;
+	wire[https_rdlen_pos] = (https_rdlen >> 8) & 0xff;
+	wire[https_rdlen_pos + 1] = https_rdlen & 0xff;
+
+	/* Use a small dns_packet buffer so Answer 1 fits, but Answer 2 overflows */
+	unsigned char pkt_buf[sizeof(struct dns_packet) + 128];
+	memset(pkt_buf, 0xaa, sizeof(pkt_buf));
+	struct dns_packet *packet = (struct dns_packet *)pkt_buf;
+
+	EXPECT_NE(dns_decode(packet, sizeof(pkt_buf), wire, offset), 0);
+}
