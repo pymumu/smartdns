@@ -139,10 +139,23 @@ errout:
 	return -1;
 }
 
+static int _dns_hex_to_int(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
 static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *addr, int *addr_len, int max_addr_len)
 {
 	int high, low;
-	char *endptr = NULL;
 
 	if (arpa == NULL || addr == NULL || addr_len == NULL || max_addr_len < 4) {
 		return -1;
@@ -159,22 +172,22 @@ static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *ad
 	}
 
 	for (int i = 15; i >= 0; i--) {
-		low = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || *endptr != '.' || *endptr == '\0') {
+		low = _dns_hex_to_int(arpa[0]);
+		if (low < 0 || arpa[1] != '.') {
 			return -1;
 		}
+		arpa += 2;
 
-		arpa = endptr + 1;
-		high = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || *endptr != '.' || *endptr == '\0') {
+		high = _dns_hex_to_int(arpa[0]);
+		if (high < 0 || arpa[1] != '.') {
 			return -1;
 		}
+		arpa += 2;
 
-		arpa = endptr + 1;
-		addr[i] = (high << 4) | low;
+		addr[i] = (unsigned char)((high << 4) | low);
 	}
 
-	if (strstr(arpa, "ip6.arpa") == NULL) {
+	if (strcasecmp(arpa, "ip6.arpa") != 0 && strcasecmp(arpa, "ip6.arpa.") != 0) {
 		return -1;
 	}
 
