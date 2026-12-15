@@ -132,6 +132,7 @@ build()
 			--info "origin: https://github.com/pymumu/smartdns.git" \
 			--info "depends:libc libpthread" \
 			--script "post-install:$ROOT/control/postinst" \
+			--script "post-upgrade:$ROOT/control/postinst" \
 			--script "pre-deinstall:$ROOT/control/prerm" \
 			--files "$ROOT/root/" \
 			--output "$OUTPUTDIR/smartdns.$VER.$FILEARCH.apk"
