@@ -2910,3 +2910,73 @@ TEST_F(LIBHTTP2, HeaderListSizeLimitRejectsOversizedDecodedHeaders)
 	http2_ctx_close(server_ctx);
 	http2_ctx_close(client_ctx);
 }
+
+TEST_F(LIBHTTP2, SettingsFloodTriggersGoaway)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* Handshake consumed 1 SETTINGS frame; 32nd additional SETTINGS within 1s exceeds HTTP2_MAX_SETTINGS_PER_SEC (32) */
+	const uint8_t settings_frame[15] = {0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xff};
+	int poll_ret = 0;
+	for (int i = 0; i < 40; i++) {
+		ASSERT_EQ(write(client_sock, settings_frame, sizeof(settings_frame)), (ssize_t)sizeof(settings_frame));
+		poll_ret = http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		if (poll_ret == HTTP2_ERR_PROTOCOL) {
+			break;
+		}
+		ASSERT_TRUE(poll_ret >= 0 || poll_ret == HTTP2_ERR_EAGAIN);
+	}
+	EXPECT_EQ(poll_ret, HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, OversizedSettingsFrameTriggersGoaway)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* 33 entries * 6 bytes = 198 bytes > HTTP2_MAX_SETTINGS_ENTRIES * 6 */
+	const int payload_len = 33 * 6;
+	std::vector<uint8_t> frame(9 + payload_len, 0);
+	frame[1] = (payload_len >> 8) & 0xff;
+	frame[2] = payload_len & 0xff;
+	frame[3] = 0x04; /* SETTINGS */
+	for (int i = 0; i < 33; i++) {
+		frame[9 + i * 6 + 1] = 0x04; /* INITIAL_WINDOW_SIZE */
+	}
+	ASSERT_EQ(write(client_sock, frame.data(), frame.size()), (ssize_t)frame.size());
+
+	EXPECT_EQ(http2_ctx_poll(server_ctx, NULL, 0, NULL), HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}

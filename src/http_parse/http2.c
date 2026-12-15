@@ -110,6 +110,8 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_MAX_CONSECUTIVE_REFUSED_STREAMS 64
 #define HTTP2_MAX_HEADER_LIST_SIZE 65536
 #define HTTP2_MAX_HEADER_COUNT 256
+#define HTTP2_MAX_SETTINGS_PER_SEC 32
+#define HTTP2_MAX_SETTINGS_ENTRIES 32
 
 /* Stream states */
 typedef enum {
@@ -218,6 +220,8 @@ struct http2_ctx {
 	int continuation_active;
 	int continuation_refuse_stream;
 	int consecutive_refused_streams;
+	unsigned long settings_window_start_ms;
+	int settings_frame_count;
 };
 
 /* Public API implementation */
@@ -1653,6 +1657,25 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 		return -1;
 	}
 
+	if (len > HTTP2_MAX_SETTINGS_ENTRIES * 6) {
+		_http2_send_goaway(ctx, 0, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
+		ctx->status = HTTP2_ERR_PROTOCOL;
+		return -1;
+	}
+
+	{
+		unsigned long now_ms = get_tick_count();
+		if (ctx->settings_window_start_ms == 0 || now_ms < ctx->settings_window_start_ms ||
+			(now_ms - ctx->settings_window_start_ms) >= 1000UL) {
+			ctx->settings_window_start_ms = now_ms;
+			ctx->settings_frame_count = 1;
+		} else if (++ctx->settings_frame_count > HTTP2_MAX_SETTINGS_PER_SEC) {
+			_http2_send_goaway(ctx, 0, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
+			ctx->status = HTTP2_ERR_PROTOCOL;
+			return -1;
+		}
+	}
+
 	/* Process settings */
 	int offset = 0;
 	while (offset + 6 <= len) {
@@ -1690,17 +1713,19 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			}
 			{
 				int delta = (int)value - ctx->send_initial_window_size;
-				struct http2_stream *stream = NULL;
 				ctx->send_initial_window_size = (int)value;
-				list_for_each_entry(stream, &ctx->streams, node)
-				{
-					if ((delta > 0 && stream->send_window_size > INT_MAX - delta) ||
-						(delta < 0 && stream->send_window_size < INT_MIN - delta)) {
-						_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
-						ctx->status = HTTP2_ERR_PROTOCOL;
-						return -1;
+				if (delta != 0) {
+					struct http2_stream *stream = NULL;
+					list_for_each_entry(stream, &ctx->streams, node)
+					{
+						if ((delta > 0 && stream->send_window_size > INT_MAX - delta) ||
+							(delta < 0 && stream->send_window_size < INT_MIN - delta)) {
+							_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+							ctx->status = HTTP2_ERR_PROTOCOL;
+							return -1;
+						}
+						stream->send_window_size += delta;
 					}
-					stream->send_window_size += delta;
 				}
 			}
 			break;
