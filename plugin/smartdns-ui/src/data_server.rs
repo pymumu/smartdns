@@ -47,6 +47,7 @@ pub const MAX_LOG_AGE_VALUE_MIN: u64 = 600;
 pub const MAX_LOG_AGE_VALUE_MAX: u64 = 365 * 24 * 60 * 60 * 10;
 pub const MIN_FREE_DISK_SPACE: u64 = 1024 * 1024 * 8;
 pub const DB_FILE_NAME: &str = "smartdns.db";
+pub const LOG_DB_FILE_NAME: &str = "smartdns-log.db";
 
 #[derive(Clone)]
 pub struct OverviewData {
@@ -75,7 +76,9 @@ pub struct MetricsData {
 #[derive(Clone)]
 pub struct DataServerConfig {
     pub db_file: String,
+    pub log_db_file: String,
     pub data_path: String,
+    pub log_dir: String,
     pub max_log_age_ms: u64,
 }
 
@@ -84,6 +87,8 @@ impl DataServerConfig {
         DataServerConfig {
             data_path: Plugin::dns_conf_data_dir(),
             db_file: Plugin::dns_conf_data_dir() + "/" + DB_FILE_NAME,
+            log_db_file: Plugin::dns_conf_data_dir() + "/" + LOG_DB_FILE_NAME,
+            log_dir: String::new(),
             max_log_age_ms: DEFAULT_MAX_LOG_AGE_MS,
         }
     }
@@ -329,9 +334,18 @@ impl DataServer {
             .into());
         }
 
+        if conf_clone.log_dir.is_empty() {
+            conf_clone.log_dir = conf_clone.data_path.clone();
+        }
         conf_clone.db_file = conf_clone.data_path.clone() + "/" + DB_FILE_NAME;
-        dns_log!(LogLevel::INFO, "open db: {}", conf_clone.db_file);
-        let ret = self.db.open(&conf_clone.db_file);
+        conf_clone.log_db_file = conf_clone.log_dir.clone() + "/" + LOG_DB_FILE_NAME;
+        dns_log!(
+            LogLevel::INFO,
+            "open db: {}, log db: {}",
+            conf_clone.db_file,
+            conf_clone.log_db_file
+        );
+        let ret = self.db.open(&conf_clone.db_file, &conf_clone.log_db_file);
         if let Err(e) = ret {
             return Err(e);
         }
@@ -500,7 +514,11 @@ impl DataServer {
     }
 
     pub fn get_free_disk_space(&self) -> u64 {
-        utils::get_free_disk_space(&self.get_data_server_config().db_file)
+        let conf = self.get_data_server_config();
+        if self.db.log_in_memory() {
+            return utils::get_free_disk_space(&conf.data_path);
+        }
+        utils::get_free_disk_space(&conf.log_dir)
     }
 
     pub fn get_overview(&self) -> Result<OverviewData, Box<dyn Error + Send>> {

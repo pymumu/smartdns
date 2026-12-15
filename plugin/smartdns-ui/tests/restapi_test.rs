@@ -824,13 +824,18 @@ fn test_aggregate_retention_logs_failed_deletes() {
 
     let _lock = common::InstanceLockGuard::new_write_guard();
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stats.db");
+    let path = directory.path().join("stats-log.db");
+    let settings = directory.path().join("stats.db");
     let db = Arc::new(DB::new());
-    db.open(path.to_str().unwrap()).unwrap();
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch("DROP TABLE domain_hourly_count; DROP TABLE domain_daily_count;")
+    db.open(settings.to_str().unwrap(), path.to_str().unwrap())
         .unwrap();
+    // a table the log lacks would be found in the settings file
+    for file in [&path, &settings] {
+        rusqlite::Connection::open(file)
+            .unwrap()
+            .execute_batch("DROP TABLE domain_hourly_count; DROP TABLE domain_daily_count;")
+            .unwrap();
+    }
 
     let stats = DataStats::new(db, Arc::new(RwLock::new(DataServerConfig::new())));
     let mut output = Vec::<u8>::new();
@@ -848,4 +853,25 @@ fn test_aggregate_retention_logs_failed_deletes() {
     let output = String::from_utf8_lossy(&output);
     assert!(output.contains("delete hourly query counts error:"), "{output}");
     assert!(output.contains("delete daily query counts error:"), "{output}");
+}
+
+#[test]
+fn test_log_dir_option_puts_the_log_file_there() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let mut server = common::TestServer::new();
+    server.add_args(vec![
+        "--log-dir".to_string(),
+        log_dir.path().to_str().unwrap().to_string(),
+    ]);
+    assert!(server.start().is_ok());
+
+    let conf = server.get_data_server().get_data_server_config();
+    let data_dir = std::path::Path::new(&conf.data_path);
+    assert!(data_dir.join("smartdns.db").exists());
+    assert!(!data_dir.join("smartdns-log.db").exists());
+    assert!(log_dir.path().join("smartdns-log.db").exists());
+    assert_eq!(
+        conf.log_db_file,
+        format!("{}/smartdns-log.db", log_dir.path().display())
+    );
 }
