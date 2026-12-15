@@ -236,6 +236,11 @@ static int _dns_get_domain_from_packet(unsigned char *packet, int packet_size, u
 		}
 
 		ptr++;
+		/* The dotted-string path below is NUL-terminated and cannot represent
+		 * a 0x00 inside a label; fail decoding rather than truncating it. */
+		if (memchr(ptr, 0, len) != NULL) {
+			return -1;
+		}
 		if (output_len < size - 1) {
 			/* copy sub string */
 			copy_len = (len < size - output_len) ? len : size - 1 - output_len;

@@ -139,6 +139,45 @@ errout:
 	return -1;
 }
 
+/* An ip6.arpa nibble label must be exactly one hex digit. strtol() also
+ * accepts signs, "0x" prefixes and values above 15, which would make the
+ * following (high << 4) undefined or corrupt the address. */
+static int _dns_server_parser_is_hex_label(const char *label, int len)
+{
+	if (len != 1) {
+		return -1;
+	}
+
+	unsigned char c = (unsigned char)label[0];
+	if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		return 0;
+	}
+
+	return -1;
+}
+
+/* IPv4 reverse labels are decimal octets: no sign, at most 3 digits, <= 255.
+ * sscanf("%hhu") would silently accept "-1"/"999" and wrap them modulo 256. */
+static int _dns_server_parser_is_decimal_label(const char *label, int len, int *value)
+{
+	int val = 0;
+
+	if (len <= 0 || len > 3) {
+		return -1;
+	}
+	for (int i = 0; i < len; i++) {
+		if (label[i] < '0' || label[i] > '9') {
+			return -1;
+		}
+		val = val * 10 + (label[i] - '0');
+	}
+	if (val > 255) {
+		return -1;
+	}
+	*value = val;
+	return 0;
+}
+
 static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *addr, int *addr_len, int max_addr_len)
 {
 	int high, low;
@@ -148,8 +187,19 @@ static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *ad
 		return -1;
 	}
 
-	int ret = sscanf(arpa, "%hhu.%hhu.%hhu.%hhu.in-addr.arpa", &addr[3], &addr[2], &addr[1], &addr[0]);
-	if (ret == 4 && strstr(arpa, ".in-addr.arpa") != NULL) {
+	int i = 0;
+	int octet = 0;
+	char *p = (char *)arpa;
+	/* Validate each octet before storing; avoid silent modulo wrapping. */
+	for (i = 3; i >= 0; i--) {
+		char *dot = strchr(p, '.');
+		if (dot == NULL || _dns_server_parser_is_decimal_label(p, dot - p, &octet) != 0) {
+			break;
+		}
+		addr[i] = (unsigned char)octet;
+		p = dot + 1;
+	}
+	if (i < 0 && strcmp(p, "in-addr.arpa") == 0) {
 		*addr_len = 4;
 		return 0;
 	}
@@ -159,14 +209,24 @@ static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *ad
 	}
 
 	for (int i = 15; i >= 0; i--) {
+		char *dot = strchr(arpa, '.');
+		/* Validate before strtol(): non-hex labels such as "-1000" would
+		 * otherwise be parsed and shifted with an undefined result. */
+		if (dot == NULL || _dns_server_parser_is_hex_label(arpa, dot - arpa) != 0) {
+			return -1;
+		}
 		low = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || *endptr != '.' || *endptr == '\0') {
+		if (endptr == NULL || endptr != dot) {
 			return -1;
 		}
 
 		arpa = endptr + 1;
+		dot = strchr(arpa, '.');
+		if (dot == NULL || _dns_server_parser_is_hex_label(arpa, dot - arpa) != 0) {
+			return -1;
+		}
 		high = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || *endptr != '.' || *endptr == '\0') {
+		if (endptr == NULL || endptr != dot) {
 			return -1;
 		}
 

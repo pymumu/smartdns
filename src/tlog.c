@@ -377,6 +377,42 @@ void *tlog_get_private(tlog_log *log)
     return log->private_data;
 }
 
+/* Escape non-printable bytes as '\' + three decimal digits (e.g. '\n' -> "\010"),
+ * so they cannot break a log line and stay observable. The formatter's own
+ * trailing newline is kept; one byte is reserved for it. */
+static int _tlog_escape(char *buff, int len, int maxlen)
+{
+    char tmp[maxlen];
+    int i = 0;
+    int j = 0;
+    int end = len;
+    int newline = 0;
+
+    if (end > 0 && buff[end - 1] == '\n') {
+        end--;
+        newline = 1;
+    }
+    for (i = 0; i < end; i++) {
+        unsigned char c = (unsigned char)buff[i];
+        if (c >= ' ' && c <= '~') {
+            if (j + 2 > maxlen) {
+                break;
+            }
+            tmp[j++] = (char)c;
+        } else {
+            if (j + 5 > maxlen) {
+                break;
+            }
+            j += sprintf(tmp + j, "\\%03d", c);
+        }
+    }
+    if (newline) {
+        tmp[j++] = '\n';
+    }
+    memcpy(buff, tmp, j);
+    return j;
+}
+
 static int _tlog_root_default_format(char *buff, int maxlen, struct tlog_loginfo *info, void *userptr, const char *format, va_list ap)
 {
     int len = 0;
@@ -412,6 +448,7 @@ static int _tlog_root_default_format(char *buff, int maxlen, struct tlog_loginfo
     if (len < 0 || len == maxlen) {
         return -1;
     }
+    len = _tlog_escape(buff, len, maxlen);
     buff += len;
     total_len += len;
 
@@ -471,7 +508,6 @@ static int _tlog_root_log_buffer(char *buff, int maxlen, void *userptr, const ch
 static int _tlog_print_buffer(char *buff, int maxlen, void *userptr, const char *format, va_list ap)
 {
     int len;
-    int total_len = 0;
     void *unused __attribute__((unused));
 
     unused = userptr;
@@ -481,11 +517,7 @@ static int _tlog_print_buffer(char *buff, int maxlen, void *userptr, const char 
     if (len < 0 || len == maxlen) {
         return -1;
     }
-    buff += len;
-    total_len += len;
-
-    /* return total length */
-    return total_len;
+    return _tlog_escape(buff, len, maxlen);
 }
 
 static int _tlog_need_drop(struct tlog_log *log)
@@ -782,6 +814,7 @@ static int _tlog_early_print(struct tlog_info_inter *info_inter, const char *for
     } else if (len >= sizeof(log_buf) - 1) {
         out_len = sizeof(log_buf) - 1;
     }
+    out_len = _tlog_escape(log_buf, (int)out_len, sizeof(log_buf));
 
     if (log_buf[out_len - 1] != '\n') {
         log_buf[out_len] = '\n';
