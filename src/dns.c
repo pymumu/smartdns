@@ -1504,6 +1504,30 @@ int dns_HTTPS_add_ipv6hint(struct dns_rr_nested *svcparam, unsigned char *addr[]
 	return dns_SVCB_add_ipv6hint(svcparam, addr, addr_num);
 }
 
+static struct dns_svcparam *_dns_svcparam_check(struct dns_rrs *rrs, struct dns_svcparam *param)
+{
+	unsigned char *start = NULL;
+	unsigned char *end = NULL;
+	int remaining = 0;
+
+	if (rrs == NULL || param == NULL) {
+		return NULL;
+	}
+
+	start = (unsigned char *)param;
+	end = rrs->data + rrs->len;
+	if (start < rrs->data || start >= end) {
+		return NULL;
+	}
+
+	remaining = (int)(end - start);
+	if (remaining < (int)sizeof(*param) || (int)param->len > remaining - (int)sizeof(*param)) {
+		return NULL;
+	}
+
+	return param;
+}
+
 int dns_svcparm_start(struct dns_rrs *rrs, struct dns_svcparam **https_param, char *domain, int maxsize,
 								int *ttl, int *priority, char *target, int target_size)
 {
@@ -1549,14 +1573,22 @@ int dns_svcparm_start(struct dns_rrs *rrs, struct dns_svcparam **https_param, ch
 		return 0;
 	}
 
-	*https_param = (struct dns_svcparam *)data;
+	*https_param = _dns_svcparam_check(rrs, (struct dns_svcparam *)data);
+	if (*https_param == NULL) {
+		return -1;
+	}
 
 	return 0;
 }
 
 struct dns_svcparam *dns_svcparm_next(struct dns_rrs *rrs, struct dns_svcparam *param)
 {
-	return dns_get_rr_nested_next(rrs, param, sizeof(struct dns_svcparam) + param->len);
+	param = _dns_svcparam_check(rrs, param);
+	if (param == NULL) {
+		return NULL;
+	}
+
+	return _dns_svcparam_check(rrs, dns_get_rr_nested_next(rrs, param, sizeof(*param) + param->len));
 }
 
 /*
@@ -2472,7 +2504,11 @@ static int _dns_decode_SVCB_HTTPS(struct dns_context *context, const char *domai
 	}
 
 	/* Use unified function with qtype parameter */
-	_dns_add_SVCB_HTTPS_start(&param, packet, DNS_RRS_AN, qtype, domain, ttl, priority, target);
+	ret = _dns_add_SVCB_HTTPS_start(&param, packet, DNS_RRS_AN, qtype, domain, ttl, priority, target);
+	if (ret < 0) {
+		tlog(TLOG_DEBUG, "add https start failed, %s", domain);
+		return -1;
+	}
 
 	while (context->ptr - start < rr_len) {
 		if (_dns_left_len(context) < 4) {

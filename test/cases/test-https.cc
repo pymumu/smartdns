@@ -854,3 +854,36 @@ cache-persist no)""");
 	std::string data = client.GetAnswer()[0].GetData();
 	EXPECT_EQ(data.find("alpn="), std::string::npos) << "oversized ALPN must be discarded: " << data;
 }
+
+TEST_F(HTTPS, svcparam_length_is_bounded_by_record)
+{
+	unsigned char packet_buff[DNS_PACKSIZE];
+	struct dns_packet *packet = (struct dns_packet *)packet_buff;
+	struct dns_head head;
+	memset(&head, 0, sizeof(head));
+	ASSERT_EQ(dns_packet_init(packet, sizeof(packet_buff), &head), 0);
+
+	struct dns_rr_nested svcparam_buffer;
+	ASSERT_EQ(dns_add_HTTPS_start(&svcparam_buffer, packet, DNS_RRS_AN, "a.com", 60, 1, "b.com"), 0);
+	unsigned char ech[] = {1, 2, 3, 4};
+	ASSERT_EQ(dns_HTTPS_add_ech(&svcparam_buffer, ech, sizeof(ech)), 0);
+	ASSERT_EQ(dns_add_HTTPS_end(&svcparam_buffer), 0);
+
+	int rr_count = 0;
+	struct dns_rrs *rrs = dns_get_rrs_start(packet, DNS_RRS_AN, &rr_count);
+	ASSERT_NE(rrs, nullptr);
+
+	char domain[DNS_MAX_CNAME_LEN] = {0};
+	char target[DNS_MAX_CNAME_LEN] = {0};
+	int ttl = 0;
+	int priority = 0;
+	struct dns_svcparam *param = nullptr;
+	ASSERT_EQ(dns_svcparm_start(rrs, &param, domain, sizeof(domain), &ttl, &priority, target, sizeof(target)), 0);
+	ASSERT_NE(param, nullptr);
+	ASSERT_EQ(param->key, DNS_HTTPS_T_ECH);
+
+	/* A 512-byte value must not be accepted where the record holds only 4. */
+	param->len = 512;
+	EXPECT_EQ(dns_svcparm_next(rrs, param), nullptr);
+	EXPECT_EQ(dns_svcparm_start(rrs, &param, domain, sizeof(domain), &ttl, &priority, target, sizeof(target)), -1);
+}
