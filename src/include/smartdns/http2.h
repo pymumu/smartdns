@@ -35,6 +35,14 @@ struct http2_settings {
 	/* Local limit advertised for streams initiated by the peer.
 	 * -1 = use default (8192), 0 = unlimited. */
 	int max_concurrent_streams;
+	/* Max pending send body bytes per stream (0 = use default 64KB, -1 = unlimited). */
+	int max_pending_send_bytes;
+	/* Max total pending send body bytes per connection (0 = use default 512KB, -1 = unlimited). */
+	int max_conn_pending_send_bytes;
+	/* Max seconds a stream with pending send data may stall without send progress (0 = use default 30s, -1 = no timeout). */
+	int pending_send_timeout_sec;
+	/* Max total received body bytes buffered per connection (0 = use default 4MB, -1 = unlimited). */
+	int max_conn_recv_body_bytes;
 };
 
 /* Error codes */

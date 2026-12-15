@@ -102,6 +102,10 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_CONNECTION_PREFACE "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 #define HTTP2_CONNECTION_PREFACE_LEN 24
 #define HTTP2_MAX_STREAM_ID UINT32_C(0x7fffffff) /* RFC 9113 Section 5.1.1 */
+#define HTTP2_DEFAULT_MAX_PENDING_SEND_BYTES (64 * 1024)
+#define HTTP2_DEFAULT_MAX_CONN_PENDING_SEND_BYTES (512 * 1024)
+#define HTTP2_DEFAULT_PENDING_SEND_TIMEOUT_SEC 30
+#define HTTP2_DEFAULT_MAX_CONN_RECV_BODY_BYTES (4 * 1024 * 1024)
 
 /* Stream states */
 typedef enum {
@@ -127,6 +131,7 @@ struct http2_stream {
 	int body_buffer_size;
 	int body_buffer_len;
 	int body_read_offset;
+	size_t recv_body_accounted;
 	int end_stream_received;
 	int end_stream_sent;
 	int end_stream_read_handled; /* Flag to track if EOF has been reported to app */
@@ -140,6 +145,7 @@ struct http2_stream {
 	int pending_send_body_offset;
 	int pending_send_end_stream;
 	int close_after_send;
+	unsigned long pending_send_stall_since_ms;
 	void *ex_data;
 	struct hlist_node hash_node;
 	struct list_head node;
@@ -175,6 +181,8 @@ struct http2_ctx {
 	int active_peer_streams;
 	struct http2_settings settings; /* Local settings advertised to the peer. */
 	uint32_t peer_max_concurrent_streams;
+	size_t total_pending_send_bytes;
+	size_t total_recv_body_bytes;
 
 	/* I/O state */
 	int want_read;
@@ -881,12 +889,6 @@ static struct http2_stream *_http2_create_stream(struct http2_ctx *ctx, uint32_t
 
 	stream->send_window_size = ctx->send_initial_window_size;
 	stream->recv_window_size = ctx->recv_initial_window_size;
-	stream->body_buffer_size = 8192;
-	stream->body_buffer = zalloc(1, stream->body_buffer_size);
-	if (!stream->body_buffer) {
-		free(stream);
-		return NULL;
-	}
 
 	/* Initialize header structures */
 	INIT_LIST_HEAD(&stream->header_list.list);
@@ -915,6 +917,8 @@ static struct http2_stream *_http2_create_stream(struct http2_ctx *ctx, uint32_t
 	return stream;
 }
 
+static void _http2_stream_clear_pending_send(struct http2_stream *stream);
+
 static int _http2_remove_stream(struct http2_stream *stream, int do_put)
 {
 	struct http2_ctx *ctx = NULL;
@@ -934,6 +938,17 @@ static int _http2_remove_stream(struct http2_stream *stream, int do_put)
 
 	/* Try to remove from list */
 	if (!list_empty(&stream->node)) {
+		if (ctx) {
+			if (stream->recv_body_accounted > 0) {
+				if (ctx->total_recv_body_bytes >= stream->recv_body_accounted) {
+					ctx->total_recv_body_bytes -= stream->recv_body_accounted;
+				} else {
+					ctx->total_recv_body_bytes = 0;
+				}
+				stream->recv_body_accounted = 0;
+			}
+			_http2_stream_clear_pending_send(stream);
+		}
 		list_del_init(&stream->node);
 		stream->ctx = NULL; /* Break link to ctx to prevent UAF if ctx dies first */
 		if (ctx) {
@@ -973,10 +988,51 @@ static int _http2_stream_has_pending_send(struct http2_stream *stream)
 	return stream->pending_send_end_stream && !stream->end_stream_sent;
 }
 
+static int _http2_get_max_pending_send_bytes(const struct http2_ctx *ctx)
+{
+	if (!ctx || ctx->settings.max_pending_send_bytes == 0) {
+		return HTTP2_DEFAULT_MAX_PENDING_SEND_BYTES;
+	}
+	return ctx->settings.max_pending_send_bytes;
+}
+
+static int _http2_get_max_conn_pending_send_bytes(const struct http2_ctx *ctx)
+{
+	if (!ctx || ctx->settings.max_conn_pending_send_bytes == 0) {
+		return HTTP2_DEFAULT_MAX_CONN_PENDING_SEND_BYTES;
+	}
+	return ctx->settings.max_conn_pending_send_bytes;
+}
+
+static int _http2_get_pending_send_timeout_sec(const struct http2_ctx *ctx)
+{
+	if (!ctx || ctx->settings.pending_send_timeout_sec == 0) {
+		return HTTP2_DEFAULT_PENDING_SEND_TIMEOUT_SEC;
+	}
+	return ctx->settings.pending_send_timeout_sec;
+}
+
+static int _http2_get_max_conn_recv_body_bytes(const struct http2_ctx *ctx)
+{
+	if (!ctx || ctx->settings.max_conn_recv_body_bytes == 0) {
+		return HTTP2_DEFAULT_MAX_CONN_RECV_BODY_BYTES;
+	}
+	return ctx->settings.max_conn_recv_body_bytes;
+}
+
 static void _http2_stream_clear_pending_send(struct http2_stream *stream)
 {
 	if (!stream) {
 		return;
+	}
+
+	if (stream->ctx && stream->pending_send_body_len > stream->pending_send_body_offset) {
+		size_t queued = (size_t)(stream->pending_send_body_len - stream->pending_send_body_offset);
+		if (stream->ctx->total_pending_send_bytes >= queued) {
+			stream->ctx->total_pending_send_bytes -= queued;
+		} else {
+			stream->ctx->total_pending_send_bytes = 0;
+		}
 	}
 
 	free(stream->pending_send_body);
@@ -985,6 +1041,7 @@ static void _http2_stream_clear_pending_send(struct http2_stream *stream)
 	stream->pending_send_body_len = 0;
 	stream->pending_send_body_offset = 0;
 	stream->pending_send_end_stream = 0;
+	stream->pending_send_stall_since_ms = 0;
 }
 
 static void _http2_stream_mark_end_sent(struct http2_stream *stream)
@@ -1043,6 +1100,12 @@ static int _http2_stream_flush_pending_send(struct http2_stream *stream)
 		stream->pending_send_body_offset += to_send;
 		stream->send_window_size -= to_send;
 		ctx->send_conn_window_size -= to_send;
+		if (ctx->total_pending_send_bytes >= (size_t)to_send) {
+			ctx->total_pending_send_bytes -= (size_t)to_send;
+		} else {
+			ctx->total_pending_send_bytes = 0;
+		}
+		stream->pending_send_stall_since_ms = get_tick_count();
 
 		if (end_stream) {
 			_http2_stream_mark_end_sent(stream);
@@ -1064,8 +1127,16 @@ static int _http2_stream_flush_pending_send(struct http2_stream *stream)
 static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint8_t *data, int len, int end_stream)
 {
 	int needed;
+	struct http2_ctx *ctx;
+	int max_stream_bytes;
+	int max_conn_bytes;
 
 	if (!stream || len < 0 || (len > 0 && !data)) {
+		return -1;
+	}
+
+	ctx = stream->ctx;
+	if (!ctx) {
 		return -1;
 	}
 
@@ -1074,7 +1145,45 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 		return -1;
 	}
 
+	/* Compact already-flushed prefix before growing or checking per-stream buffer limit */
+	if (stream->pending_send_body_offset > 0) {
+		int remain = stream->pending_send_body_len - stream->pending_send_body_offset;
+		if (remain > 0) {
+			memmove(stream->pending_send_body, stream->pending_send_body + stream->pending_send_body_offset, remain);
+		}
+		stream->pending_send_body_len = remain;
+		stream->pending_send_body_offset = 0;
+	}
+
+	if (len > INT_MAX - stream->pending_send_body_len) {
+		errno = ENOBUFS;
+		return -1;
+	}
 	needed = stream->pending_send_body_len + len;
+
+	max_stream_bytes = _http2_get_max_pending_send_bytes(ctx);
+	if (max_stream_bytes > 0 && needed > max_stream_bytes) {
+		_http2_stream_clear_pending_send(stream);
+		http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
+		stream->state = HTTP2_STREAM_CLOSED;
+		errno = ENOBUFS;
+		return -1;
+	}
+
+	max_conn_bytes = _http2_get_max_conn_pending_send_bytes(ctx);
+	if (max_conn_bytes > 0 && ctx->total_pending_send_bytes + (size_t)len > (size_t)max_conn_bytes) {
+		_http2_stream_clear_pending_send(stream);
+		if (ctx->send_conn_window_size <= 0) {
+			_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+			ctx->status = HTTP2_ERR_PROTOCOL;
+		} else {
+			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
+			stream->state = HTTP2_STREAM_CLOSED;
+		}
+		errno = ENOBUFS;
+		return -1;
+	}
+
 	if (needed > stream->pending_send_body_size) {
 		int new_size = stream->pending_send_body_size ? safe_buffer_size(stream->pending_send_body_size, 2) : 512;
 		if (new_size < 0) {
@@ -1099,10 +1208,15 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 	if (len > 0) {
 		memcpy(stream->pending_send_body + stream->pending_send_body_len, data, len);
 		stream->pending_send_body_len += len;
+		ctx->total_pending_send_bytes += (size_t)len;
 	}
 
 	if (end_stream) {
 		stream->pending_send_end_stream = 1;
+	}
+
+	if (stream->pending_send_stall_since_ms == 0 && _http2_stream_has_pending_send(stream)) {
+		stream->pending_send_stall_since_ms = get_tick_count();
 	}
 
 	return 0;
@@ -1111,9 +1225,16 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 static void _http2_ctx_flush_pending_send_bodies(struct http2_ctx *ctx)
 {
 	struct http2_stream *stream, *tmp;
+	int timeout_sec;
+	unsigned long now_ms = 0;
 
 	if (!ctx) {
 		return;
+	}
+
+	timeout_sec = _http2_get_pending_send_timeout_sec(ctx);
+	if (timeout_sec > 0) {
+		now_ms = get_tick_count();
 	}
 
 	list_for_each_entry_safe(stream, tmp, &ctx->streams, node)
@@ -1126,7 +1247,23 @@ static void _http2_ctx_flush_pending_send_bodies(struct http2_ctx *ctx)
 			continue;
 		}
 
-		if (!_http2_stream_has_pending_send(stream) && stream->close_after_send) {
+		if (!_http2_stream_has_pending_send(stream)) {
+			if (stream->close_after_send) {
+				_http2_remove_stream(stream, 1);
+			}
+			continue;
+		}
+
+		if (timeout_sec > 0 && stream->pending_send_stall_since_ms > 0 &&
+			now_ms > stream->pending_send_stall_since_ms &&
+			(now_ms - stream->pending_send_stall_since_ms) >= (unsigned long)timeout_sec * 1000UL) {
+			if (ctx->send_conn_window_size <= 0) {
+				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+				ctx->status = HTTP2_ERR_PROTOCOL;
+				return;
+			}
+			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
+			stream->state = HTTP2_STREAM_CLOSED;
 			_http2_remove_stream(stream, 1);
 		}
 	}
@@ -1188,9 +1325,16 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 		return -1;
 	}
 
-	/* Limit body buffer to 1MB to prevent OOM DOS */
+	/* Limit body buffer to 1MB per stream and connection-level cap to prevent OOM DOS */
 	if (stream->body_buffer_len + len > 1024 * 1024) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_INTERNAL_ERROR);
+		ctx->status = HTTP2_ERR_PROTOCOL;
+		return -1;
+	}
+
+	int max_conn_recv_bytes = _http2_get_max_conn_recv_body_bytes(ctx);
+	if (max_conn_recv_bytes > 0 && ctx->total_recv_body_bytes + (size_t)len > (size_t)max_conn_recv_bytes) {
+		_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
 		ctx->status = HTTP2_ERR_PROTOCOL;
 		return -1;
 	}
@@ -1202,9 +1346,9 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 		return -1;
 	}
 
-	/* Append to body buffer */
-	if (stream->body_buffer_len + len > stream->body_buffer_size) {
-		int new_size = safe_buffer_size(stream->body_buffer_size, 2);
+	/* Append to body buffer (lazy allocation) */
+	if (len > 0 && stream->body_buffer_len + len > stream->body_buffer_size) {
+		int new_size = stream->body_buffer_size ? safe_buffer_size(stream->body_buffer_size, 2) : 512;
 		if (new_size < 0) {
 			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_INTERNAL_ERROR);
 			return -1;
@@ -1226,8 +1370,12 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 		stream->body_buffer_size = new_size;
 	}
 
-	memcpy(stream->body_buffer + stream->body_buffer_len, data, len);
-	stream->body_buffer_len += len;
+	if (len > 0) {
+		memcpy(stream->body_buffer + stream->body_buffer_len, data, len);
+		stream->body_buffer_len += len;
+		stream->recv_body_accounted += (size_t)len;
+		ctx->total_recv_body_bytes += (size_t)len;
+	}
 	stream->recv_window_size -= len;
 	ctx->recv_conn_window_size -= len;
 
