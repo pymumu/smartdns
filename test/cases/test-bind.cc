@@ -25,7 +25,9 @@
 #include <netinet/in.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 static bool cert_has_san(const char *path, int type, const char *value)
@@ -468,4 +470,145 @@ log-level debug
     std::string cmd = "curl -k --http2 'https://127.0.0.1:60053/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE=' > /dev/null 2>&1";
     ret = system(cmd.c_str());
     ASSERT_EQ(ret, 0);
+}
+
+TEST(Bind, tls_session_resumption)
+{
+	Defer
+	{
+		unlink("/tmp/smartdns-cert.pem");
+		unlink("/tmp/smartdns-key.pem");
+	};
+
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-tls [::]:60053
+address /example.com/1.2.3.4
+log-level error
+)"""));
+	usleep(100000);
+
+	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+	ASSERT_NE(ctx, nullptr);
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION);
+	SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+
+	auto connect_tcp = []() -> int {
+		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0) {
+			return -1;
+		}
+		struct sockaddr_in sa = {};
+		sa.sin_family = AF_INET;
+		sa.sin_port = htons(60053);
+		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+			close(fd);
+			return -1;
+		}
+		return fd;
+	};
+
+	int fd1 = connect_tcp();
+	ASSERT_GE(fd1, 0);
+	SSL *ssl1 = SSL_new(ctx);
+	ASSERT_NE(ssl1, nullptr);
+	SSL_set_fd(ssl1, fd1);
+	ASSERT_EQ(SSL_connect(ssl1), 1);
+	SSL_SESSION *sess = SSL_get1_session(ssl1);
+	ASSERT_NE(sess, nullptr);
+	SSL_shutdown(ssl1);
+	SSL_free(ssl1);
+	close(fd1);
+
+	int fd2 = connect_tcp();
+	ASSERT_GE(fd2, 0);
+	SSL *ssl2 = SSL_new(ctx);
+	ASSERT_NE(ssl2, nullptr);
+	SSL_set_fd(ssl2, fd2);
+	ASSERT_EQ(SSL_set_session(ssl2, sess), 1);
+	ASSERT_EQ(SSL_connect(ssl2), 1);
+	EXPECT_EQ(SSL_session_reused(ssl2), 1);
+
+	SSL_shutdown(ssl2);
+	SSL_free(ssl2);
+	close(fd2);
+	SSL_SESSION_free(sess);
+	SSL_CTX_free(ctx);
+}
+
+TEST(Bind, tls_inflight_handshake_limit)
+{
+	Defer
+	{
+		unlink("/tmp/smartdns-cert.pem");
+		unlink("/tmp/smartdns-key.pem");
+	};
+
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind [::]:60053
+bind-tls [::]:60053
+address /example.com/1.2.3.4
+log-level error
+)"""));
+	usleep(100000);
+
+	auto connect_tcp = []() -> int {
+		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0) {
+			return -1;
+		}
+		struct sockaddr_in sa = {};
+		sa.sin_family = AF_INET;
+		sa.sin_port = htons(60053);
+		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+			close(fd);
+			return -1;
+		}
+		return fd;
+	};
+
+	std::vector<int> fds;
+	for (int i = 0; i < 128; i++) {
+		int fd = connect_tcp();
+		ASSERT_GE(fd, 0);
+		fds.push_back(fd);
+	}
+	usleep(50000);
+
+	/* 129th connection should be rejected immediately by server */
+	int extra_fd = connect_tcp();
+	ASSERT_GE(extra_fd, 0);
+	struct pollfd pfd = {extra_fd, POLLIN, 0};
+	ASSERT_GT(poll(&pfd, 1, 1000), 0);
+	char buf[16];
+	EXPECT_EQ(recv(extra_fd, buf, sizeof(buf), 0), 0);
+	close(extra_fd);
+
+	/* UDP 60053 still responds normally */
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("example.com", 60053));
+	EXPECT_EQ(client.GetStatus(), "NOERROR");
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+
+	/* Release held handshakes and verify TLS accepts new connections again */
+	for (int fd : fds) {
+		close(fd);
+	}
+	usleep(50000);
+
+	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+	ASSERT_NE(ctx, nullptr);
+	int ok_fd = connect_tcp();
+	ASSERT_GE(ok_fd, 0);
+	SSL *ssl = SSL_new(ctx);
+	ASSERT_NE(ssl, nullptr);
+	SSL_set_fd(ssl, ok_fd);
+	EXPECT_EQ(SSL_connect(ssl), 1);
+	SSL_shutdown(ssl);
+	SSL_free(ssl);
+	close(ok_fd);
+	SSL_CTX_free(ctx);
 }

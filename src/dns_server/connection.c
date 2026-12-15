@@ -58,6 +58,10 @@ void _dns_server_conn_release(struct dns_server_conn_head *conn)
 
 	if (conn->type == DNS_CONN_TYPE_TLS_CLIENT || conn->type == DNS_CONN_TYPE_HTTPS_CLIENT) {
 		struct dns_server_conn_tls_client *tls_client = (struct dns_server_conn_tls_client *)conn;
+		if (tls_client->handshaking) {
+			tls_client->handshaking = 0;
+			atomic_dec(&server.tls_handshaking_num);
+		}
 		if (tls_client->ssl != NULL) {
 			SSL_free(tls_client->ssl);
 			tls_client->ssl = NULL;

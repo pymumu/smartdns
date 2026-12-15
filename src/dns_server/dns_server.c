@@ -919,6 +919,7 @@ int dns_server_init(void)
 	INIT_LIST_HEAD(&server.conn_list);
 	time(&server.cache_save_time);
 	atomic_set(&server.request_num, 0);
+	atomic_set(&server.tls_handshaking_num, 0);
 	pthread_mutex_init(&server.request_list_lock, NULL);
 	pthread_mutex_init(&server.conn_list_lock, &attr);
 	INIT_LIST_HEAD(&server.request_list);

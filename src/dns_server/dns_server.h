@@ -216,6 +216,7 @@ struct dns_server_conn_tls_client {
 	struct dns_server_conn_tcp_client tcp;
 	SSL *ssl;
 	int ssl_want_write;
+	int handshaking;
 	pthread_mutex_t ssl_lock;
 	void *http2_ctx;
 	char alpn_selected[32];
@@ -429,6 +430,7 @@ struct dns_server {
 	pthread_mutex_t request_list_lock;
 	struct list_head request_list;
 	atomic_t request_num;
+	atomic_t tls_handshaking_num;
 
 	DECLARE_HASHTABLE(request_pending, 12);
 	pthread_mutex_t request_pending_lock;
