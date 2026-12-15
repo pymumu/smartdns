@@ -589,3 +589,15 @@ server 127.0.0.1:61053
 	EXPECT_EQ(client.GetAnswer()[0].GetName(), "A.cOm");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
 }
+
+TEST_F(Server, nul_byte_in_label_rejected)
+{
+	unsigned char wire[] = {
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x01, 0x61, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01
+	};
+	unsigned char pkt_buf[sizeof(struct dns_packet) + 1024];
+	struct dns_packet *packet = (struct dns_packet *)pkt_buf;
+
+	EXPECT_NE(dns_decode(packet, sizeof(pkt_buf), wire, sizeof(wire)), 0);
+}
