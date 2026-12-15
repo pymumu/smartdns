@@ -36,12 +36,15 @@ int _dns_server_reply_http_error(struct dns_server_conn_tcp_client *tcpclient, i
 	unsigned char data[DNS_IN_PACKSIZE];
 	int msg_len = strlen(message);
 
-	http_len = snprintf((char *)data, DNS_IN_PACKSIZE,
+	http_len = snprintf((char *)data, sizeof(data),
 						"HTTP/1.1 %d %s\r\n"
 						"Content-Length: %d\r\n"
 						"\r\n"
 						"%s\r\n",
 						code, code_msg, msg_len + 2, message);
+	if (http_len < 0 || http_len >= (int)sizeof(data)) {
+		return -1;
+	}
 
 	send_len = _dns_server_tcp_socket_send(tcpclient, data, http_len);
 	if (send_len < 0) {
@@ -63,21 +66,21 @@ int _dns_server_reply_https(struct dns_request *request, struct dns_server_conn_
 {
 	int send_len = 0;
 	int http_len = 0;
-	unsigned char inpacket_data[DNS_IN_PACKSIZE];
+	unsigned char inpacket_data[DNS_IN_PACKSIZE + 256];
 	unsigned char *inpacket = inpacket_data;
 
-	if (len > sizeof(inpacket_data)) {
+	if (len > DNS_IN_PACKSIZE) {
 		tlog(TLOG_ERROR, "packet size is invalid.");
 		return -1;
 	}
 
-	http_len = snprintf((char *)inpacket, DNS_IN_PACKSIZE,
+	http_len = snprintf((char *)inpacket, sizeof(inpacket_data),
 						"HTTP/1.1 200 OK\r\n"
 						"Content-Type: application/dns-message\r\n"
 						"Content-Length: %d\r\n"
 						"\r\n",
 						len);
-	if (http_len < 0 || http_len >= DNS_IN_PACKSIZE) {
+	if (http_len < 0 || http_len >= (int)sizeof(inpacket_data) || len > (int)sizeof(inpacket_data) - http_len) {
 		tlog(TLOG_ERROR, "http header size is invalid.");
 		return -1;
 	}

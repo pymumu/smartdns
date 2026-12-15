@@ -31,6 +31,7 @@
 #include <cstring>
 #include <vector>
 #include <string>
+#include <thread>
 
 class HTTP : public ::testing::Test
 {
@@ -523,4 +524,102 @@ log-level debug
 		ASSERT_TRUE(client.Query(query, &response));
 		EXPECT_TRUE(DnsResponseHasAnswer(response));
 	}
+}
+
+TEST(HTTP_DNS, LargeDnsReplyDoesNotOverflowStack)
+{
+	int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	ASSERT_GE(udp_fd, 0);
+	int reuse = 1;
+	setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+	struct sockaddr_in udp_addr = {};
+	udp_addr.sin_family = AF_INET;
+	udp_addr.sin_port = htons(61053);
+	inet_pton(AF_INET, "127.0.0.1", &udp_addr.sin_addr);
+	ASSERT_EQ(bind(udp_fd, (struct sockaddr *)&udp_addr, sizeof(udp_addr)), 0);
+
+	std::thread upstream_thread([udp_fd]() {
+		unsigned char req[512];
+		struct sockaddr_in peer = {};
+		socklen_t peer_len = sizeof(peer);
+		ssize_t n = recvfrom(udp_fd, req, sizeof(req), 0, (struct sockaddr *)&peer, &peer_len);
+		if (n < 12) {
+			return;
+		}
+
+		/* Build a valid 4096-byte wire DNS response with 16 TXT RRs */
+		std::vector<uint8_t> resp(DNS_IN_PACKSIZE, 0);
+		memcpy(resp.data(), req, 2); /* txid */
+		resp[2] = 0x81;
+		resp[3] = 0x80; /* QR=1, RD=1, RA=1, NOERROR */
+		resp[5] = 1;    /* qdcount = 1 */
+		resp[7] = 16;   /* ancount = 16 */
+
+		/* Copy question section */
+		size_t q_end = 12;
+		while (q_end < (size_t)n && req[q_end] != 0) {
+			q_end += 1 + req[q_end];
+		}
+		q_end += 5; /* NUL + qtype(2) + qclass(2) */
+		memcpy(resp.data() + 12, req + 12, q_end - 12);
+
+		size_t pos = q_end;
+		size_t remain = DNS_IN_PACKSIZE - pos;
+		for (int i = 0; i < 16; i++) {
+			size_t rr_total = (i < 15) ? (remain / (16 - i)) : remain;
+			size_t rdlen = rr_total - 12;
+			size_t txt_len = rdlen - 1;
+			resp[pos++] = 0xc0;
+			resp[pos++] = 0x0c; /* compressed name */
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x10; /* TXT */
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x01; /* IN */
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x00;
+			resp[pos++] = 60; /* TTL = 60 */
+			resp[pos++] = (rdlen >> 8) & 0xff;
+			resp[pos++] = rdlen & 0xff;
+			resp[pos++] = (uint8_t)txt_len;
+			memset(resp.data() + pos, 'a', txt_len);
+			pos += txt_len;
+			remain -= rr_total;
+		}
+
+		sendto(udp_fd, resp.data(), pos, 0, (struct sockaddr *)&peer, peer_len);
+	});
+
+	smartdns::Server server;
+	server.Start(R"""(bind-http [::]:60084
+server 127.0.0.1:61053
+speed-check-mode none
+log-level error
+)""");
+
+	HTTP1DoHClient client;
+	usleep(200000);
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60084));
+
+	unsigned char qbuf[DNS_PACKSIZE];
+	struct dns_packet *q = (struct dns_packet *)qbuf;
+	struct dns_head head = {};
+	head.id = 0x5678;
+	head.qr = DNS_QR_QUERY;
+	head.opcode = DNS_OP_QUERY;
+	head.rd = 1;
+	ASSERT_EQ(dns_packet_init(q, sizeof(qbuf), &head), 0);
+	ASSERT_EQ(dns_add_domain(q, "large-txt.com", DNS_T_TXT, DNS_C_IN), 0);
+	unsigned char wire[DNS_PACKSIZE];
+	int qlen = dns_encode(wire, sizeof(wire), q);
+	ASSERT_GT(qlen, 0);
+
+	std::vector<uint8_t> query(wire, wire + qlen);
+	std::vector<uint8_t> response;
+	ASSERT_TRUE(client.Query(query, &response));
+	EXPECT_EQ(response.size(), (size_t)DNS_IN_PACKSIZE);
+	EXPECT_TRUE(DnsResponseHasAnswer(response));
+
+	upstream_thread.join();
+	close(udp_fd);
 }
