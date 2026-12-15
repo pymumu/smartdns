@@ -312,13 +312,22 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 		case DNS_HTTPS_T_MANDATORY: {
 		} break;
 		case DNS_HTTPS_T_ALPN: {
-			memcpy(https_svcb->alpn, p->value, sizeof(https_svcb->alpn));
+			if (p->len == 0 || p->len > sizeof(https_svcb->alpn)) {
+				tlog(TLOG_WARN, "alpn len invalid: %u", p->len);
+				break;
+			}
+			memcpy(https_svcb->alpn, p->value, p->len);
 			https_svcb->alpn_len = p->len;
 		} break;
 		case DNS_HTTPS_T_NO_DEFAULT_ALPN: {
 		} break;
 		case DNS_HTTPS_T_PORT: {
-			int port = *(unsigned short *)(p->value);
+			unsigned short port = 0;
+			if (p->len != sizeof(port)) {
+				tlog(TLOG_WARN, "port len invalid: %u", p->len);
+				break;
+			}
+			memcpy(&port, p->value, sizeof(port));
 			https_svcb->port = ntohs(port);
 		} break;
 		case DNS_HTTPS_T_IPV4HINT: {
