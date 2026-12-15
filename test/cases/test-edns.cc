@@ -22,7 +22,11 @@
 #include "server.h"
 #include "smartdns/util.h"
 #include "gtest/gtest.h"
+#include <arpa/inet.h>
 #include <fstream>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 class EDNS : public ::testing::Test
 {
@@ -338,4 +342,52 @@ edns-client-subnet 64:ff9b::/96
 	EXPECT_EQ(client.GetAnswer()[0].GetTTL(), 700);
 	EXPECT_EQ(client.GetAnswer()[0].GetType(), "A");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+TEST_F(EDNS, tcp_keepalive_capped_by_idle_time)
+{
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-tcp [::]:60053
+address /a.com/1.2.3.4
+tcp-idle-time 2
+log-level error
+)"""));
+	usleep(100000);
+
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	ASSERT_GE(fd, 0);
+	struct sockaddr_in sa = {};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(60053);
+	ASSERT_EQ(inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr), 1);
+	ASSERT_EQ(connect(fd, (struct sockaddr *)&sa, sizeof(sa)), 0);
+
+	unsigned char packet_buff[DNS_PACKSIZE];
+	struct dns_packet *packet = (struct dns_packet *)packet_buff;
+	struct dns_head head = {};
+	head.id = 0x1234;
+	head.qr = DNS_QR_QUERY;
+	head.opcode = DNS_OP_QUERY;
+	head.rd = 1;
+	ASSERT_EQ(dns_packet_init(packet, sizeof(packet_buff), &head), 0);
+	ASSERT_EQ(dns_add_domain(packet, "a.com", DNS_T_A, DNS_C_IN), 0);
+	ASSERT_EQ(dns_add_OPT_TCP_KEEPALIVE(packet, 65535), 0);
+
+	unsigned char wire[DNS_PACKSIZE + 2];
+	int encoded_len = dns_encode(wire + 2, DNS_PACKSIZE, packet);
+	ASSERT_GT(encoded_len, 0);
+	wire[0] = (encoded_len >> 8) & 0xff;
+	wire[1] = encoded_len & 0xff;
+	ASSERT_EQ(send(fd, wire, 2 + encoded_len, 0), 2 + encoded_len);
+
+	/* Read DNS TCP response */
+	struct pollfd pfd = {fd, POLLIN, 0};
+	ASSERT_GT(poll(&pfd, 1, 2000), 0);
+	unsigned char resp[512];
+	ASSERT_GT(recv(fd, resp, sizeof(resp), 0), 0);
+
+	/* Server must still close the idle connection around tcp-idle-time (2s), not 6553s */
+	ASSERT_GT(poll(&pfd, 1, 4000), 0);
+	EXPECT_EQ(recv(fd, resp, sizeof(resp), 0), 0);
+	close(fd);
 }
