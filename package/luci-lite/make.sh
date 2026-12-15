@@ -64,6 +64,8 @@ build()
 	chmod +x $ROOT/files/root/etc/init.d/smartdns-lite
 
 	cp $ROOT/files/root/* $ROOT/root/ -avf
+	# Only root may change the installed files, whatever the umask of the build.
+	chmod -R go-w "$ROOT/root"
 	INST_SIZE="`du -sb $ROOT/root/ | awk '{print $1}'`"
 	
 	sed -i "s/^Architecture.*/Architecture: all/g" $ROOT/control/control
@@ -75,17 +77,22 @@ build()
 
 	cd $ROOT/control
 	chmod +x *
-	tar zcf ../control.tar.gz ./
+	tar zcf ../control.tar.gz --owner=0 --group=0 ./
 	cd $ROOT
 
-	tar zcf $ROOT/data.tar.gz -C root .
-	tar zcf $OUTPUTDIR/luci-app-smartdns-lite.$VER.$FILEARCH.ipk ./control.tar.gz ./data.tar.gz ./debian-binary
+	tar zcf $ROOT/data.tar.gz -C root --owner=0 --group=0 .
+	tar zcf $OUTPUTDIR/luci-app-smartdns-lite.$VER.$FILEARCH.ipk --owner=0 --group=0 ./control.tar.gz ./data.tar.gz ./debian-binary
 
 	which apk >/dev/null 2>&1
 	if [ $? -eq 0 ]; then
 		APK_VER="`echo $VER | sed 's/[-]/-r/'`"
 		ARCH="`echo $ARCH | sed 's/all/noarch/g'`"
-		apk mkpkg \
+		# mkpkg has no owner option: it takes the names from /etc/passwd and
+		# /etc/group below --root. Name the building user root.
+		mkdir -p "$ROOT/ids/etc"
+		echo "root:x:$(id -u):$(id -g)::/:" > "$ROOT/ids/etc/passwd"
+		echo "root:x:$(id -g):" > "$ROOT/ids/etc/group"
+		apk --root "$ROOT/ids" mkpkg \
 			--info "name:luci-app-smartdns-lite" \
 			--info "version:$APK_VER" \
 			--info "description:smartdns luci lite" \

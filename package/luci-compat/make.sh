@@ -62,6 +62,8 @@ build()
 	rm $ROOT/root/usr/lib/lua/luci/i18n/smartdns.zh-cn.po
 
 	cp $ROOT/files/etc $ROOT/root/ -af
+	# Only root may change the installed files, whatever the umask of the build.
+	chmod -R go-w "$ROOT/root"
 	INST_SIZE="`du -sb $ROOT/root/ | awk '{print $1}'`"
 	
 	sed -i "s/^Architecture.*/Architecture: all/g" $ROOT/control/control
@@ -73,11 +75,11 @@ build()
 
 	cd $ROOT/control
 	chmod +x *
-	tar zcf ../control.tar.gz ./
+	tar zcf ../control.tar.gz --owner=0 --group=0 ./
 	cd $ROOT
 
-	tar zcf $ROOT/data.tar.gz -C root .
-	tar zcf $OUTPUTDIR/luci-app-smartdns.$VER.$FILEARCH.ipk ./control.tar.gz ./data.tar.gz ./debian-binary
+	tar zcf $ROOT/data.tar.gz -C root --owner=0 --group=0 .
+	tar zcf $OUTPUTDIR/luci-app-smartdns.$VER.$FILEARCH.ipk --owner=0 --group=0 ./control.tar.gz ./data.tar.gz ./debian-binary
 
 	rm -fr $ROOT/
 }

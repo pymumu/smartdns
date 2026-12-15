@@ -88,6 +88,8 @@ build()
 	fi
 
 	chmod +x $ROOT/root/etc/init.d/smartdns
+	# Only root may change the installed files, whatever the umask of the build.
+	chmod -R go-w "$ROOT/root"
 	INST_SIZE="`du -sb $ROOT/root/ | awk '{print $1}'`"
 
 	sed -i "s/^Architecture.*/Architecture: $ARCH/g" $ROOT/control/control
@@ -116,7 +118,12 @@ build()
 		APK_VER="`echo $VER | sed 's/[-]/-r/'`"
 		ARCH="`echo $ARCH | sed 's/all/noarch/g'`"
 		echo "Building apk package for arch: $ARCH to $OUTPUTDIR/smartdns.$VER.$FILEARCH.apk..."
-		apk mkpkg \
+		# mkpkg has no owner option: it takes the names from /etc/passwd and
+		# /etc/group below --root. Name the building user root.
+		mkdir -p "$ROOT/ids/etc"
+		echo "root:x:$(id -u):$(id -g)::/:" > "$ROOT/ids/etc/passwd"
+		echo "root:x:$(id -g):" > "$ROOT/ids/etc/group"
+		apk --root "$ROOT/ids" mkpkg \
 			--info "name:smartdns" \
 			--info "version:$APK_VER" \
 			--info "description:A smartdns Server" \
