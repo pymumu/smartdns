@@ -108,6 +108,8 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_DEFAULT_PENDING_SEND_TIMEOUT_SEC 30
 #define HTTP2_DEFAULT_MAX_CONN_RECV_BODY_BYTES (4 * 1024 * 1024)
 #define HTTP2_MAX_CONSECUTIVE_REFUSED_STREAMS 64
+#define HTTP2_MAX_HEADER_LIST_SIZE 65536
+#define HTTP2_MAX_HEADER_COUNT 256
 
 /* Stream states */
 typedef enum {
@@ -128,6 +130,8 @@ struct http2_stream {
 	/* Headers using hashmap like http_head */
 	struct http_head_fields header_list;
 	DECLARE_HASHTABLE(header_map, 4);
+	int header_count;
+	size_t header_list_bytes;
 
 	uint8_t *body_buffer;
 	int body_buffer_size;
@@ -376,10 +380,36 @@ static int _http2_append_header_block(struct http2_ctx *ctx, const uint8_t *data
 static int _http2_on_header(void *ctx, const char *name, const char *value)
 {
 	struct http2_stream *stream = (struct http2_stream *)ctx;
-	if (!stream) {
+	size_t name_len;
+	size_t value_len;
+	size_t entry_size;
+
+	if (!stream || !name || !value) {
 		return -1;
 	}
-	return _http2_stream_add_header(stream, name, value);
+
+	name_len = strlen(name);
+	value_len = strlen(value);
+	if (name_len > SIZE_MAX - value_len - 32) {
+		errno = E2BIG;
+		return -1;
+	}
+	entry_size = name_len + value_len + 32;
+
+	if (stream->header_count >= HTTP2_MAX_HEADER_COUNT ||
+		stream->header_list_bytes > HTTP2_MAX_HEADER_LIST_SIZE ||
+		entry_size > HTTP2_MAX_HEADER_LIST_SIZE - stream->header_list_bytes) {
+		errno = E2BIG;
+		return -1;
+	}
+
+	if (_http2_stream_add_header(stream, name, value) != 0) {
+		return -1;
+	}
+
+	stream->header_count++;
+	stream->header_list_bytes += entry_size;
+	return 0;
 }
 
 static void _http2_free_headers(struct http2_stream *stream)
@@ -395,6 +425,8 @@ static void _http2_free_headers(struct http2_stream *stream)
 	}
 
 	hash_init(stream->header_map);
+	stream->header_count = 0;
+	stream->header_list_bytes = 0;
 }
 
 static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value)
@@ -710,6 +742,11 @@ static int _http2_send_settings(struct http2_ctx *ctx, int ack)
 			write_uint32(frame + offset + 2, ctx->settings.max_concurrent_streams);
 			offset += 6;
 		}
+
+		/* SETTINGS_MAX_HEADER_LIST_SIZE */
+		write_uint32(frame + offset, (HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE << 16) | 0);
+		write_uint32(frame + offset + 2, HTTP2_MAX_HEADER_LIST_SIZE);
+		offset += 6;
 	}
 
 	_http2_write_frame_header(frame, offset - HTTP2_FRAME_HEADER_SIZE, HTTP2_FRAME_SETTINGS, flags, 0);
@@ -1542,8 +1579,18 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 
 	uint8_t headers_flags = frame_type == HTTP2_FRAME_CONTINUATION ? ctx->continuation_flags : flags;
 	if (ctx->header_block_len > 0) {
+		errno = 0;
 		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len, _http2_on_header,
 								 stream) < 0) {
+			if (errno == E2BIG) {
+				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
+				_http2_clear_continuation(ctx);
+				if (use_tmp_stream) {
+					_http2_free_tmp_stream(&tmp_stream);
+				}
+				ctx->status = HTTP2_ERR_PROTOCOL;
+				return -1;
+			}
 			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_COMPRESSION_ERROR);
 			_http2_clear_continuation(ctx);
 			if (use_tmp_stream) {

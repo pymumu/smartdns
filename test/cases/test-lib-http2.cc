@@ -2803,3 +2803,110 @@ TEST_F(LIBHTTP2, RefusedStreamFloodTriggersGoaway)
 	http2_ctx_close(server_ctx);
 	http2_ctx_close(client_ctx);
 }
+
+TEST_F(LIBHTTP2, HeaderCountLimitRejectsIndexedHeaderFlood)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* 300 1-byte static-table indexed entries (0x82 = :method: GET) > HTTP2_MAX_HEADER_COUNT (256) */
+	std::vector<uint8_t> frame(9 + 300, 0x82);
+	frame[0] = (300 >> 16) & 0xff;
+	frame[1] = (300 >> 8) & 0xff;
+	frame[2] = 300 & 0xff;
+	frame[3] = 0x01; /* HEADERS */
+	frame[4] = 0x05; /* END_STREAM | END_HEADERS */
+	frame[5] = 0;
+	frame[6] = 0;
+	frame[7] = 0;
+	frame[8] = 1;
+	ASSERT_EQ(write(client_sock, frame.data(), frame.size()), (ssize_t)frame.size());
+
+	EXPECT_EQ(http2_ctx_poll(server_ctx, NULL, 0, NULL), HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, HeaderListSizeLimitRejectsOversizedDecodedHeaders)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* Construct a 44KB Huffman-encoded literal header (decodes to ~70KB > 65536) split into 16KB frames */
+	const size_t huff_len = 44000;
+	std::vector<uint8_t> block;
+	block.reserve(16 + huff_len);
+	block.push_back(0x00); /* literal without indexing, new name */
+	block.push_back(0x01);
+	block.push_back('x');
+	block.push_back(0xff);
+	uint32_t rem = (uint32_t)(huff_len - 127);
+	while (rem >= 128) {
+		block.push_back((uint8_t)((rem & 0x7f) | 0x80));
+		rem >>= 7;
+	}
+	block.push_back((uint8_t)rem);
+	block.insert(block.end(), huff_len - 1, 0x00);
+	block.push_back(0x0f); /* valid 5-bit Huffman EOS padding */
+
+	size_t off = 0;
+	bool first = true;
+	while (off < block.size()) {
+		size_t chunk = block.size() - off;
+		if (chunk > 16384) {
+			chunk = 16384;
+		}
+		bool last = (off + chunk == block.size());
+		uint8_t hdr[9] = {0};
+		hdr[0] = (chunk >> 16) & 0xff;
+		hdr[1] = (chunk >> 8) & 0xff;
+		hdr[2] = chunk & 0xff;
+		hdr[3] = first ? 0x01 : 0x09; /* HEADERS then CONTINUATION */
+		hdr[4] = (first ? 0x01 : 0x00) | (last ? 0x04 : 0x00);
+		hdr[8] = 1;
+		ASSERT_EQ(write(client_sock, hdr, 9), 9);
+		ASSERT_EQ(write(client_sock, block.data() + off, chunk), (ssize_t)chunk);
+		off += chunk;
+		first = false;
+	}
+
+	int poll_ret = 0;
+	for (int i = 0; i < 10; i++) {
+		poll_ret = http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		if (poll_ret == HTTP2_ERR_PROTOCOL) {
+			break;
+		}
+		usleep(1000);
+	}
+	EXPECT_EQ(poll_ret, HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
