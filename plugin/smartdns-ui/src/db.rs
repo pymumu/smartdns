@@ -23,7 +23,7 @@ use crate::utils;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 use std::vec;
@@ -411,6 +411,7 @@ impl DB {
     /// release can use `smartdns.db` alone: the log tables of the settings
     /// file stay empty and all log writes go to the log file.
     pub fn open(&self, settings_path: &str, log_path: &str) -> Result<(), Box<dyn Error>> {
+        self.apply_system_backup(settings_path);
         self.split_old_file(settings_path, log_path)?;
         drop(self.open_file(settings_path)?);
 
@@ -593,6 +594,61 @@ impl DB {
         drop(conn);
         fs::File::open(dest)?.sync_all()?;
         sync_dir(dest);
+        Ok(())
+    }
+
+    /// `smartdns.db.system-backup` is the copy of the settings the system
+    /// backup (sysupgrade) took. It replaces the database when it is usable,
+    /// is a leftover when the mark `.local` exists, and is set aside as
+    /// `.unusable` otherwise. A failure never stops the start.
+    fn apply_system_backup(&self, settings_path: &str) {
+        let copy = format!("{settings_path}.system-backup");
+        let mark = format!("{copy}.local");
+        if !Path::new(&copy).exists() {
+            let _ = fs::remove_file(&mark);
+            return;
+        }
+        if Path::new(&mark).exists() {
+            let _ = fs::remove_file(&copy);
+            let _ = fs::remove_file(&mark);
+            return;
+        }
+
+        if let Err(e) = self.restore_system_copy(settings_path, &copy) {
+            let unusable = format!("{copy}.unusable");
+            let _ = fs::rename(&copy, &unusable);
+            sync_dir(settings_path);
+            dns_log!(
+                LogLevel::ERROR,
+                "the system backup cannot be restored ({}), it is kept as {} and the current database stays",
+                e,
+                unusable
+            );
+        }
+    }
+
+    fn restore_system_copy(&self, live: &str, copy: &str) -> Result<(), Box<dyn Error>> {
+        {
+            let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let status: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if status != "ok" {
+                return Err(format!("the copy is damaged: {status}").into());
+            }
+            // only this schema: there is no conversion from another one
+            let version: i32 =
+                conn.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                    row.get(0)
+                })?;
+            if version != self.version {
+                return Err(format!("schema {version}, expected {}", self.version).into());
+            }
+            conn.query_row("SELECT COUNT(*) FROM config", [], |_| Ok(()))?;
+        }
+
+        fs::set_permissions(copy, fs::Permissions::from_mode(0o600))?;
+        remove_sidecars(live)?;
+        fs::rename(copy, live)?;
+        sync_dir(live);
         Ok(())
     }
 

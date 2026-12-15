@@ -566,3 +566,111 @@ fn test_damaged_settings_file_stops_the_start() {
         .open(settings.to_str().unwrap(), log.to_str().unwrap())
         .is_err());
 }
+
+fn backup_of(dir: &Path, value: &str) -> std::path::PathBuf {
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let db = open_db(&source.join("smartdns.db"), &source.join("smartdns-log.db"));
+    db.set_config(PASSWORD, value).unwrap();
+    db.close();
+    source.join("smartdns.db")
+}
+
+#[test]
+fn test_system_backup_replaces_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("smartdns.db");
+    let log = dir.path().join("smartdns-log.db");
+    let db = open_db(&settings, &log);
+    db.set_config(PASSWORD, "current").unwrap();
+    db.insert_domain(&vec![domain_data("a.com")]).unwrap();
+    db.close();
+    // sidecars of the replaced database must not be applied to the new one
+    std::fs::write(dir.path().join("smartdns.db-journal"), b"junk").unwrap();
+    std::fs::write(dir.path().join("smartdns.db-wal"), b"junk").unwrap();
+    std::fs::copy(
+        backup_of(dir.path(), "restored"),
+        dir.path().join("smartdns.db.system-backup"),
+    )
+    .unwrap();
+
+    let db = open_db(&settings, &log);
+    assert_eq!(
+        db.get_config(PASSWORD).unwrap().as_deref(),
+        Some("restored")
+    );
+    assert_eq!(db.get_domain_list_count(None), 1);
+    db.close();
+    assert!(!dir.path().join("smartdns.db.system-backup").exists());
+    assert!(!dir.path().join("smartdns.db-wal").exists());
+    assert!(!dir.path().join("smartdns.db-journal").exists());
+}
+
+#[test]
+fn test_system_backup_with_local_mark_is_a_leftover() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("smartdns.db");
+    let log = dir.path().join("smartdns-log.db");
+    let db = open_db(&settings, &log);
+    db.set_config(PASSWORD, "current").unwrap();
+    db.close();
+    std::fs::copy(
+        backup_of(dir.path(), "restored"),
+        dir.path().join("smartdns.db.system-backup"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("smartdns.db.system-backup.local"), b"").unwrap();
+
+    let db = open_db(&settings, &log);
+    assert_eq!(db.get_config(PASSWORD).unwrap().as_deref(), Some("current"));
+    assert!(!dir.path().join("smartdns.db.system-backup").exists());
+    assert!(!dir.path().join("smartdns.db.system-backup.local").exists());
+    assert!(!dir
+        .path()
+        .join("smartdns.db.system-backup.unusable")
+        .exists());
+}
+
+fn assert_backup_refused(dir: &Path, prepare: impl FnOnce(&Path)) {
+    let settings = dir.join("smartdns.db");
+    let log = dir.join("smartdns-log.db");
+    let db = open_db(&settings, &log);
+    db.set_config(PASSWORD, "current").unwrap();
+    db.close();
+    prepare(&dir.join("smartdns.db.system-backup"));
+
+    let db = open_db(&settings, &log);
+    assert_eq!(db.get_config(PASSWORD).unwrap().as_deref(), Some("current"));
+    db.close();
+    assert!(!dir.join("smartdns.db.system-backup").exists());
+    assert!(dir.join("smartdns.db.system-backup.unusable").exists());
+}
+
+#[test]
+fn test_unusable_system_backup_is_set_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_backup_refused(dir.path(), |copy| {
+        std::fs::write(copy, vec![0x55u8; 9000]).unwrap()
+    });
+
+    // another schema: a backup of the closed release has version 1, a newer release a larger one
+    for version in [1, 10001] {
+        let dir = tempfile::tempdir().unwrap();
+        assert_backup_refused(dir.path(), |copy| {
+            std::fs::copy(backup_of(copy.parent().unwrap(), "restored"), copy).unwrap();
+            Connection::open(copy)
+                .unwrap()
+                .execute("UPDATE schema_version SET version = ?1", [version])
+                .unwrap();
+        });
+    }
+
+    // not a SmartDNS database
+    let dir = tempfile::tempdir().unwrap();
+    assert_backup_refused(dir.path(), |copy| {
+        Connection::open(copy)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (a); INSERT INTO other VALUES (1)")
+            .unwrap();
+    });
+}

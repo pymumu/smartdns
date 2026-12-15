@@ -61,7 +61,7 @@ build()
 	cp $CUSTOM_CONF $ROOT/root/etc/smartdns/
 	cp $DOMAIN_BLOCK_LIST $ROOT/root/etc/smartdns/
 	cp $DOMAIN_FORWARDING_LIST $ROOT/root/etc/smartdns/
-	cp $CURR_DIR/files/etc $ROOT/root/ -af
+	cp $CURR_DIR/files/. $ROOT/root/ -a
 	$SMARTDNS_CP $ROOT/root
 	if [ $? -ne 0 ]; then
 		echo "copy smartdns file failed."
