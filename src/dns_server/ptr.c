@@ -139,49 +139,23 @@ errout:
 	return -1;
 }
 
-/* An ip6.arpa nibble label must be exactly one hex digit. strtol() also
- * accepts signs, "0x" prefixes and values above 15, which would make the
- * following (high << 4) undefined or corrupt the address. */
-static int _dns_server_parser_is_hex_label(const char *label, int len)
+static int _dns_hex_to_int(char c)
 {
-	if (len != 1) {
-		return -1;
+	if (c >= '0' && c <= '9') {
+		return c - '0';
 	}
-
-	unsigned char c = (unsigned char)label[0];
-	if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-		return 0;
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
 	}
-
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
 	return -1;
-}
-
-/* IPv4 reverse labels are decimal octets: no sign, at most 3 digits, <= 255.
- * sscanf("%hhu") would silently accept "-1"/"999" and wrap them modulo 256. */
-static int _dns_server_parser_is_decimal_label(const char *label, int len, int *value)
-{
-	int val = 0;
-
-	if (len <= 0 || len > 3) {
-		return -1;
-	}
-	for (int i = 0; i < len; i++) {
-		if (label[i] < '0' || label[i] > '9') {
-			return -1;
-		}
-		val = val * 10 + (label[i] - '0');
-	}
-	if (val > 255) {
-		return -1;
-	}
-	*value = val;
-	return 0;
 }
 
 static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *addr, int *addr_len, int max_addr_len)
 {
 	int high, low;
-	char *endptr = NULL;
 
 	if (arpa == NULL || addr == NULL || addr_len == NULL || max_addr_len < 4) {
 		return -1;
@@ -209,32 +183,22 @@ static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *ad
 	}
 
 	for (int i = 15; i >= 0; i--) {
-		char *dot = strchr(arpa, '.');
-		/* Validate before strtol(): non-hex labels such as "-1000" would
-		 * otherwise be parsed and shifted with an undefined result. */
-		if (dot == NULL || _dns_server_parser_is_hex_label(arpa, dot - arpa) != 0) {
+		low = _dns_hex_to_int(arpa[0]);
+		if (low < 0 || arpa[1] != '.') {
 			return -1;
 		}
-		low = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || endptr != dot) {
-			return -1;
-		}
+		arpa += 2;
 
-		arpa = endptr + 1;
-		dot = strchr(arpa, '.');
-		if (dot == NULL || _dns_server_parser_is_hex_label(arpa, dot - arpa) != 0) {
+		high = _dns_hex_to_int(arpa[0]);
+		if (high < 0 || arpa[1] != '.') {
 			return -1;
 		}
-		high = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || endptr != dot) {
-			return -1;
-		}
+		arpa += 2;
 
-		arpa = endptr + 1;
-		addr[i] = (high << 4) | low;
+		addr[i] = (unsigned char)((high << 4) | low);
 	}
 
-	if (strstr(arpa, "ip6.arpa") == NULL) {
+	if (strcasecmp(arpa, "ip6.arpa") != 0 && strcasecmp(arpa, "ip6.arpa.") != 0) {
 		return -1;
 	}
 
