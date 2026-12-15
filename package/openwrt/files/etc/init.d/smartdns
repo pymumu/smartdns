@@ -947,15 +947,27 @@ load_service()
 
 	[ "$ui" = "1" ] && {
 		config_get ui_port "$section" "ui_port" "6080"
-		config_get ui_data_dir "$section" "ui_data_dir" "/var/lib/smartdns"
+		config_get ui_data_dir "$section" "ui_data_dir"
+		config_get ui_log_dir "$section" "ui_log_dir"
 		config_get ui_log_max_age "$section" "ui_log_max_age" "30"
 
 		ui_log_max_age_s=$((ui_log_max_age * 86400))
+
+		# The settings (password, UI settings) are small and live on flash. The
+		# query log is written all the time and stays in RAM (/var is tmpfs),
+		# unless the user chose a data directory: the logs stay there then.
+		# A database of the old default in /var/lib/smartdns is split at the
+		# first start: its settings go to flash, its logs stay where they are.
+		[ -z "$ui_data_dir" ] && {
+			ui_data_dir="/etc/smartdns/data"
+			[ -z "$ui_log_dir" ] && ui_log_dir="/var/lib/smartdns"
+		}
 
 		conf_append "plugin" "smartdns_ui.so"
 		conf_append "smartdns-ui.www-root" "/usr/share/smartdns/wwwroot"
 		conf_append "smartdns-ui.ip" "http://[::]:$ui_port"
 		conf_append "data-dir" "$ui_data_dir"
+		[ -n "$ui_log_dir" ] && conf_append "smartdns-ui.log-dir" "$ui_log_dir"
 		conf_append "smartdns-ui.max-query-log-age" "$ui_log_max_age_s"
 	}
 
