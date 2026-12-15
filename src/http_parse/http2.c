@@ -76,6 +76,7 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_RST_STREAM_CLOSED 5
 #define HTTP2_RST_REFUSED_STREAM 7
 #define HTTP2_RST_COMPRESSION_ERROR 9
+#define HTTP2_RST_ENHANCE_YOUR_CALM 11
 
 /* HTTP/2 Frame Flags */
 #define HTTP2_FLAG_END_STREAM 0x01
@@ -106,6 +107,7 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_DEFAULT_MAX_CONN_PENDING_SEND_BYTES (512 * 1024)
 #define HTTP2_DEFAULT_PENDING_SEND_TIMEOUT_SEC 30
 #define HTTP2_DEFAULT_MAX_CONN_RECV_BODY_BYTES (4 * 1024 * 1024)
+#define HTTP2_MAX_CONSECUTIVE_REFUSED_STREAMS 64
 
 /* Stream states */
 typedef enum {
@@ -211,6 +213,7 @@ struct http2_ctx {
 	uint8_t continuation_flags;
 	int continuation_active;
 	int continuation_refuse_stream;
+	int consecutive_refused_streams;
 };
 
 /* Public API implementation */
@@ -1484,10 +1487,20 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 		}
 
 		if (refuse_stream) {
+			if (frame_type == HTTP2_FRAME_HEADERS &&
+				++ctx->consecutive_refused_streams > HTTP2_MAX_CONSECUTIVE_REFUSED_STREAMS) {
+				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
+				_http2_clear_continuation(ctx);
+				ctx->status = HTTP2_ERR_PROTOCOL;
+				return -1;
+			}
 			_http2_init_tmp_stream(ctx, &tmp_stream, stream_id);
 			stream = &tmp_stream;
 			use_tmp_stream = 1;
 		} else {
+			if (frame_type == HTTP2_FRAME_HEADERS) {
+				ctx->consecutive_refused_streams = 0;
+			}
 			stream = _http2_create_stream(ctx, stream_id);
 			if (!stream) {
 				return -1;

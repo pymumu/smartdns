@@ -2685,3 +2685,121 @@ TEST_F(LIBHTTP2, PendingSendStallTimeoutCleansCloseAfterSendStream)
 	http2_ctx_close(server_ctx);
 	http2_ctx_close(client_ctx);
 }
+
+TEST_F(LIBHTTP2, HpackDecodesLarge5BitHuffmanQuickly)
+{
+	struct hpack_context dec;
+	hpack_init_context(&dec);
+
+	/* Literal without indexing, new name ("x"), Huffman-encoded 32KB of 0x00 (5-bit '0' = 00000) */
+	const size_t huff_len = 32768;
+	std::vector<uint8_t> block;
+	block.reserve(16 + huff_len);
+	block.push_back(0x00); /* literal without indexing, new name */
+	block.push_back(0x01); /* name len = 1 */
+	block.push_back('x');
+	/* Value length = 32768 with H=1 (0x80 | 127 = 0xff, then 32768 - 127 = 32641) */
+	block.push_back(0xff);
+	uint32_t rem = (uint32_t)(huff_len - 127);
+	while (rem >= 128) {
+		block.push_back((uint8_t)((rem & 0x7f) | 0x80));
+		rem >>= 7;
+	}
+	block.push_back((uint8_t)rem);
+	block.insert(block.end(), huff_len, 0x00);
+
+	size_t decoded_len = 0;
+	auto on_hdr = [](void *arg, const char *name, const char *value) -> int {
+		if (strcmp(name, "x") == 0) {
+			*static_cast<size_t *>(arg) = strlen(value);
+		}
+		return 0;
+	};
+
+	/* 32768 * 8 = 262144 bits: 52428 '0's + 4 trailing '0' bits -> invalid EOS padding */
+	auto t0 = std::chrono::steady_clock::now();
+	int ret = hpack_decode_headers(&dec, block.data(), (int)block.size(), on_hdr, &decoded_len);
+	auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+	EXPECT_EQ(ret, -1);
+	EXPECT_LT(elapsed_ms, 50);
+
+	/* Set last 4 bits to EOS prefix (0x0f) so it's valid 5-bit Huffman */
+	block.back() = 0x0f;
+	decoded_len = 0;
+	t0 = std::chrono::steady_clock::now();
+	ret = hpack_decode_headers(&dec, block.data(), (int)block.size(), on_hdr, &decoded_len);
+	elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+	EXPECT_GE(ret, 0);
+	EXPECT_EQ(decoded_len, 52428U);
+	EXPECT_LT(elapsed_ms, 50);
+
+	hpack_free_context(&dec);
+}
+
+TEST_F(LIBHTTP2, RefusedStreamFloodTriggersGoaway)
+{
+	struct http2_settings server_settings = {};
+	server_settings.max_concurrent_streams = 1;
+
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &server_settings);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* Open 1 active stream (reaches max_concurrent_streams = 1) */
+	struct http2_stream *s1 = http2_stream_new(client_ctx);
+	ASSERT_NE(s1, nullptr);
+	ASSERT_EQ(http2_stream_set_request(s1, "GET", "/dns-query", NULL, NULL), 0);
+	ASSERT_EQ(http2_stream_write_body(s1, NULL, 0, 1), 0);
+	http2_ctx_poll(client_ctx, NULL, 0, NULL);
+
+	struct http2_stream *accepted = nullptr;
+	for (int i = 0; i < 20 && accepted == nullptr; i++) {
+		http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		accepted = http2_ctx_accept_stream(server_ctx);
+		usleep(1000);
+	}
+	ASSERT_NE(accepted, nullptr);
+
+	/* Send 65 raw HEADERS frames on new odd streams: first 64 refused, 65th triggers GOAWAY */
+	const uint8_t req_hdr[] = {0x82, 0x84, 0x87, 0x01, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'};
+	int poll_ret = 0;
+	for (int i = 0; i < 65; i++) {
+		uint32_t sid = (uint32_t)(3 + i * 2);
+		uint8_t frame[64] = {0};
+		frame[2] = sizeof(req_hdr);
+		frame[3] = 0x01; /* HEADERS */
+		frame[4] = 0x05; /* END_STREAM | END_HEADERS */
+		frame[5] = (sid >> 24) & 0x7f;
+		frame[6] = (sid >> 16) & 0xff;
+		frame[7] = (sid >> 8) & 0xff;
+		frame[8] = sid & 0xff;
+		memcpy(frame + 9, req_hdr, sizeof(req_hdr));
+		ASSERT_EQ(write(client_sock, frame, 9 + sizeof(req_hdr)), (ssize_t)(9 + sizeof(req_hdr)));
+		poll_ret = http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		if (poll_ret == HTTP2_ERR_PROTOCOL) {
+			EXPECT_EQ(i, 64);
+			break;
+		}
+		ASSERT_TRUE(poll_ret >= 0 || poll_ret == HTTP2_ERR_EAGAIN);
+	}
+	EXPECT_EQ(poll_ret, HTTP2_ERR_PROTOCOL);
+
+	http2_stream_close(accepted);
+	http2_stream_close(s1);
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
