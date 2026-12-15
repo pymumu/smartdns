@@ -244,6 +244,10 @@ static int _dns_get_domain_from_packet(unsigned char *packet, int packet_size, u
 					 packet);
 				return -1;
 			}
+			if (memchr(ptr, '\0', copy_len) != NULL) {
+				tlog(TLOG_DEBUG, "domain label contains NUL byte");
+				return -1;
+			}
 			memcpy(output, ptr, copy_len);
 		}
 
