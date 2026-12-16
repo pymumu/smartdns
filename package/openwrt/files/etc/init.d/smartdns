@@ -942,20 +942,7 @@ load_service()
 
 	config_foreach load_server "server"
 
-	config_list_foreach "$section" "conf_files" conf_append_conf_files
-
-	config_list_foreach "$section" "hosts_files" conf_append_hosts_files
-
-	config_foreach load_client_rules "client-rule"
-
-	config_foreach load_domain_rules "domain-rule"
-
-	config_foreach load_domain_rule_list "domain-rule-list"
-
-	config_foreach load_IP_rule_list "ip-rule"
-
-	config_foreach load_IP_rule_list "ip-rule-list"
-
+	# before the user's files, so that their smartdns-ui settings win
 	config_get_bool ui "$section" "ui" '0'
 
 	[ "$ui" = "1" ] && {
@@ -971,6 +958,20 @@ load_service()
 		conf_append "data-dir" "$ui_data_dir"
 		conf_append "smartdns-ui.max-query-log-age" "$ui_log_max_age_s"
 	}
+
+	config_list_foreach "$section" "conf_files" conf_append_conf_files
+
+	config_list_foreach "$section" "hosts_files" conf_append_hosts_files
+
+	config_foreach load_client_rules "client-rule"
+
+	config_foreach load_domain_rules "domain-rule"
+
+	config_foreach load_domain_rule_list "domain-rule-list"
+
+	config_foreach load_IP_rule_list "ip-rule"
+
+	config_foreach load_IP_rule_list "ip-rule-list"
 
 	{
 		echo "conf-file $ADDRESS_CONF"
