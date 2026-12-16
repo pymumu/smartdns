@@ -1,5 +1,8 @@
+#include "client.h"
+#include "server.h"
 #include "include/utils.h"
 #include "gtest/gtest.h"
+#include <stdlib.h>
 #include <dlfcn.h>
 #include <limits.h>
 #include <sys/wait.h>
@@ -100,4 +103,19 @@ TEST(StartupPolicy, PluginExitFailureTerminatesProcess)
 	ASSERT_EQ(waitpid(child, &status, 0), child);
 	ASSERT_TRUE(WIFEXITED(status));
 	EXPECT_EQ(WEXITSTATUS(status), EXIT_FAILURE);
+}
+
+TEST(StartupPolicy, PluginConfiguredTwiceDoesNotStopStartup)
+{
+	char plugin[PATH_MAX];
+	ASSERT_NE(realpath("./target/startup-plugin.so", plugin), nullptr);
+
+	smartdns::Server server;
+	const std::string line = std::string("plugin ") + plugin + "\n";
+	ASSERT_TRUE(server.Start("bind [::]:60053\naddress /example.com/1.2.3.4\n" + line + line));
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("example.com", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
 }

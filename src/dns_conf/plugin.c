@@ -127,8 +127,8 @@ int _config_plugin(void *data, int argc, char *argv[])
 
 	struct dns_conf_plugin *plugin = _config_get_plugin(file);
 	if (plugin != NULL) {
-		tlog(TLOG_ERROR, "plugin '%s' already exists.", file);
-		goto errout;
+		tlog(TLOG_WARN, "plugin '%s' is configured twice, using the first.", file);
+		return 0;
 	}
 
 	plugin = zalloc(1, sizeof(*plugin));
