@@ -28,6 +28,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 
 static bool cert_has_san(const char *path, int type, const char *value)
@@ -553,16 +554,20 @@ log-level error
 )"""));
 	usleep(100000);
 
-	auto connect_tcp = []() -> int {
+	auto connect_tcp = [](const char *source) -> int {
 		int fd = socket(AF_INET, SOCK_STREAM, 0);
 		if (fd < 0) {
 			return -1;
 		}
+		struct sockaddr_in local = {};
+		local.sin_family = AF_INET;
+		inet_pton(AF_INET, source, &local.sin_addr);
 		struct sockaddr_in sa = {};
 		sa.sin_family = AF_INET;
 		sa.sin_port = htons(60053);
 		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
-		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0 ||
+			connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
 			close(fd);
 			return -1;
 		}
@@ -571,20 +576,34 @@ log-level error
 
 	std::vector<int> fds;
 	for (int i = 0; i < 128; i++) {
-		int fd = connect_tcp();
+		int fd = connect_tcp("127.0.0.1");
 		ASSERT_GE(fd, 0);
 		fds.push_back(fd);
 	}
 	usleep(50000);
 
 	/* 129th connection should be rejected immediately by server */
-	int extra_fd = connect_tcp();
+	int extra_fd = connect_tcp("127.0.0.1");
 	ASSERT_GE(extra_fd, 0);
 	struct pollfd pfd = {extra_fd, POLLIN, 0};
 	ASSERT_GT(poll(&pfd, 1, 1000), 0);
 	char buf[16];
 	EXPECT_EQ(recv(extra_fd, buf, sizeof(buf), 0), 0);
 	close(extra_fd);
+
+	/* Another client is not affected by the handshakes the first one holds */
+	signal(SIGPIPE, SIG_IGN);
+	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+	ASSERT_NE(ctx, nullptr);
+	int other_fd = connect_tcp("127.0.0.2");
+	ASSERT_GE(other_fd, 0);
+	SSL *other_ssl = SSL_new(ctx);
+	ASSERT_NE(other_ssl, nullptr);
+	SSL_set_fd(other_ssl, other_fd);
+	EXPECT_EQ(SSL_connect(other_ssl), 1);
+	SSL_shutdown(other_ssl);
+	SSL_free(other_ssl);
+	close(other_fd);
 
 	/* UDP 60053 still responds normally */
 	smartdns::Client client;
@@ -599,9 +618,7 @@ log-level error
 	}
 	usleep(50000);
 
-	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-	ASSERT_NE(ctx, nullptr);
-	int ok_fd = connect_tcp();
+	int ok_fd = connect_tcp("127.0.0.1");
 	ASSERT_GE(ok_fd, 0);
 	SSL *ssl = SSL_new(ctx);
 	ASSERT_NE(ssl, nullptr);

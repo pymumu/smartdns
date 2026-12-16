@@ -293,8 +293,46 @@ errout:
 	return -1;
 }
 
+/* Above the total, only sources that already hold many unfinished handshakes are refused. */
 #define DNS_SERVER_TLS_MAX_HANDSHAKES 128
+#define DNS_SERVER_TLS_MAX_HANDSHAKES_PER_SOURCE 16
 #define DNS_SERVER_TLS_HANDSHAKE_TIMEOUT 10
+
+static int _dns_server_tls_same_source(const struct sockaddr_storage *a, const struct sockaddr_storage *b)
+{
+	if (a->ss_family != b->ss_family) {
+		return 0;
+	}
+
+	if (a->ss_family == AF_INET6) {
+		return memcmp(&((const struct sockaddr_in6 *)a)->sin6_addr, &((const struct sockaddr_in6 *)b)->sin6_addr,
+					  sizeof(struct in6_addr)) == 0;
+	}
+
+	return ((const struct sockaddr_in *)a)->sin_addr.s_addr == ((const struct sockaddr_in *)b)->sin_addr.s_addr;
+}
+
+static int _dns_server_tls_source_handshakes(const struct sockaddr_storage *addr)
+{
+	struct dns_server_conn_head *conn = NULL;
+	int count = 0;
+
+	pthread_mutex_lock(&server.conn_list_lock);
+	list_for_each_entry(conn, &server.conn_list, list)
+	{
+		if (conn->type != DNS_CONN_TYPE_TLS_CLIENT && conn->type != DNS_CONN_TYPE_HTTPS_CLIENT) {
+			continue;
+		}
+
+		struct dns_server_conn_tls_client *tls_client = (struct dns_server_conn_tls_client *)conn;
+		if (tls_client->handshaking && _dns_server_tls_same_source(&tls_client->tcp.addr, addr)) {
+			count++;
+		}
+	}
+	pthread_mutex_unlock(&server.conn_list_lock);
+
+	return count;
+}
 
 int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct epoll_event *event, unsigned long now)
 {
@@ -311,8 +349,9 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 		return -1;
 	}
 
-	if (atomic_read(&server.tls_handshaking_num) >= DNS_SERVER_TLS_MAX_HANDSHAKES) {
-		tlog(TLOG_DEBUG, "too many TLS handshakes in progress (%ld).", (long)atomic_read(&server.tls_handshaking_num));
+	if (atomic_read(&server.tls_handshaking_num) >= DNS_SERVER_TLS_MAX_HANDSHAKES &&
+		_dns_server_tls_source_handshakes(&addr) >= DNS_SERVER_TLS_MAX_HANDSHAKES_PER_SOURCE) {
+		tlog(TLOG_DEBUG, "too many TLS handshakes in progress from one source.");
 		close(fd);
 		return -1;
 	}
