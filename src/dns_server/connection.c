@@ -202,13 +202,11 @@ int _dns_server_update_request_connection_timeout(struct dns_server_conn_head *c
 	}
 
 	switch (conn->type) {
-	case DNS_CONN_TYPE_TCP_CLIENT:
-	case DNS_CONN_TYPE_HTTP_CLIENT: {
+	case DNS_CONN_TYPE_TCP_CLIENT: {
 		struct dns_server_conn_tcp_client *tcpclient = (struct dns_server_conn_tcp_client *)conn;
 		tcpclient->conn_idle_timeout = timeout;
 	} break;
-	case DNS_CONN_TYPE_TLS_CLIENT:
-	case DNS_CONN_TYPE_HTTPS_CLIENT: {
+	case DNS_CONN_TYPE_TLS_CLIENT: {
 		struct dns_server_conn_tls_client *tlsclient = (struct dns_server_conn_tls_client *)conn;
 		tlsclient->tcp.conn_idle_timeout = timeout;
 	} break;

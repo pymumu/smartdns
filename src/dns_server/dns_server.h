@@ -324,6 +324,8 @@ struct dns_request {
 	int has_ecs;
 	struct dns_opt_ecs ecs;
 	int edns0_do;
+	int has_tcp_keepalive;
+	unsigned short tcp_keepalive_timeout;
 
 	struct list_head https_svcb_list;
 

@@ -827,10 +827,16 @@ static int _dns_add_opt_RAW(struct dns_packet *packet, dns_opt_code_t opt_rrtype
 	struct dns_opt *opt = (struct dns_opt *)opt_data;
 	int len = 0;
 
-	opt->code = opt_rrtype;
-	opt->length = sizeof(unsigned short);
+	if (raw_len < 0 || raw_len > (int)(DNS_MAX_OPT_LEN - sizeof(*opt))) {
+		return -1;
+	}
 
-	memcpy(opt->data, raw, raw_len);
+	opt->code = opt_rrtype;
+	opt->length = raw_len;
+
+	if (raw_len > 0) {
+		memcpy(opt->data, raw, raw_len);
+	}
 	len += raw_len;
 	len += sizeof(*opt);
 

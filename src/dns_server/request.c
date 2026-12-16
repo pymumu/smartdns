@@ -1372,20 +1372,35 @@ int _dns_server_parser_request(struct dns_request *request, struct dns_packet *p
 		case DNS_OPT_T_TCP_KEEPALIVE: {
 			unsigned short idle_timeout = 0;
 			int timeout_sec = 0;
-			ret = dns_get_OPT_TCP_KEEPALIVE(rrs, &idle_timeout);
-			if (idle_timeout == 0 || ret != 0) {
+			if (request->conn == NULL ||
+				(request->conn->type != DNS_CONN_TYPE_TCP_CLIENT &&
+				 request->conn->type != DNS_CONN_TYPE_TLS_CLIENT)) {
 				continue;
 			}
 
-			timeout_sec = idle_timeout / 10;
-			if (dns_conf.tcp_idle_time > 0 && timeout_sec > dns_conf.tcp_idle_time) {
-				timeout_sec = dns_conf.tcp_idle_time;
-			} else if (dns_conf.tcp_idle_time <= 0 && timeout_sec > 300) {
-				timeout_sec = 300;
+			ret = dns_get_OPT_TCP_KEEPALIVE(rrs, &idle_timeout);
+			if (ret != 0) {
+				continue;
+			}
+
+			if (idle_timeout == 0) {
+				timeout_sec = dns_conf.tcp_idle_time > 0 ? dns_conf.tcp_idle_time : 300;
+			} else {
+				timeout_sec = idle_timeout / 10;
+				if (timeout_sec <= 0) {
+					timeout_sec = 1;
+				}
+				if (dns_conf.tcp_idle_time > 0 && timeout_sec > dns_conf.tcp_idle_time) {
+					timeout_sec = dns_conf.tcp_idle_time;
+				} else if (dns_conf.tcp_idle_time <= 0 && timeout_sec > 300) {
+					timeout_sec = 300;
+				}
 			}
 
 			tlog(TLOG_DEBUG, "set tcp connection timeout to %d", timeout_sec);
 			_dns_server_update_request_connection_timeout(request->conn, timeout_sec);
+			request->has_tcp_keepalive = 1;
+			request->tcp_keepalive_timeout = (unsigned short)(timeout_sec * 10 > 65535 ? 65535 : timeout_sec * 10);
 		} break;
 		case DNS_OPT_T_ECS:
 			ret = dns_get_OPT_ECS(rrs, &request->ecs);
