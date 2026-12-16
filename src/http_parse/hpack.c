@@ -590,6 +590,11 @@ static int hpack_decode_huffman(const uint8_t *src, size_t src_len, uint8_t *dst
 		}
 	}
 
+	/* A code cut off by the end of the input leaves more than the padding allows. */
+	if (nbits > 7) {
+		return -1;
+	}
+
 	/* Handle any trailing 5..7 bit symbol before EOS padding */
 	while (nbits >= 5) {
 		uint8_t top8 = (uint8_t)((bits << (8 - nbits)) | ((1U << (8 - nbits)) - 1));

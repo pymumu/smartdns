@@ -165,6 +165,7 @@ TEST_F(LIBHTTP2, HpackRejectsInvalidHuffmanPadding)
 	const uint8_t valid_block[] = {0x00, 0x01, 'x', 0x81, 0x1f};
 	const uint8_t zero_padding_block[] = {0x00, 0x01, 'x', 0x81, 0x18};
 	const uint8_t long_padding_block[] = {0x00, 0x01, 'x', 0x82, 0x1f, 0xff};
+	const uint8_t cut_off_code_block[] = {0x00, 0x01, 'x', 0x82, 0xff, 0xff};
 	struct hpack_context hpack;
 	int count = 0;
 
@@ -174,6 +175,8 @@ TEST_F(LIBHTTP2, HpackRejectsInvalidHuffmanPadding)
 	EXPECT_LT(hpack_decode_headers(&hpack, zero_padding_block, sizeof(zero_padding_block), HpackCountHeader, &count),
 			  0);
 	EXPECT_LT(hpack_decode_headers(&hpack, long_padding_block, sizeof(long_padding_block), HpackCountHeader, &count),
+			  0);
+	EXPECT_LT(hpack_decode_headers(&hpack, cut_off_code_block, sizeof(cut_off_code_block), HpackCountHeader, &count),
 			  0);
 	EXPECT_EQ(count, 1);
 	hpack_free_context(&hpack);
