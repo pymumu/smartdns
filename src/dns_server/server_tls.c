@@ -349,9 +349,9 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 		return -1;
 	}
 
-	if (atomic_read(&server.tls_handshaking_num) >= DNS_SERVER_TLS_MAX_HANDSHAKES &&
+	if (atomic_read(&server.tls_handshaking_num) >= DNS_SERVER_TLS_MAX_HANDSHAKES ||
 		_dns_server_tls_source_handshakes(&addr) >= DNS_SERVER_TLS_MAX_HANDSHAKES_PER_SOURCE) {
-		tlog(TLOG_DEBUG, "too many TLS handshakes in progress from one source.");
+		tlog(TLOG_DEBUG, "too many TLS handshakes in progress.");
 		close(fd);
 		return -1;
 	}
