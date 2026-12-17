@@ -3,16 +3,26 @@
 		"description": "Grant access to LuCI app smartdns",
 		"read": {
 			"file": {
-				"/etc/smartdns/*": [ "read" ]
-			},
-			"ubus": {
-				"service": [ "list" ]
+				"/etc/smartdns/custom.conf": [ "read" ],
+				"/etc/smartdns/address.conf": [ "read" ],
+				"/etc/smartdns/blacklist-ip.conf": [ "read" ],
+				"/etc/smartdns/domain-block.list": [ "read" ],
+				"/etc/smartdns/domain-forwarding.list": [ "read" ]
 			},
 			"uci": [ "smartdns" ]
 		},
 		"write": {
 			"file": {
-				"/etc/smartdns/*": [ "write" ],
+				"/etc/smartdns/custom.conf": [ "write" ],
+				"/etc/smartdns/address.conf": [ "write" ],
+				"/etc/smartdns/blacklist-ip.conf": [ "write" ],
+				"/etc/smartdns/domain-block.list": [ "write" ],
+				"/etc/smartdns/domain-forwarding.list": [ "write" ],
+				"/etc/smartdns/conf.d/*": [ "write" ],
+				"/etc/smartdns/domain-set/*": [ "write" ],
+				"/etc/smartdns/download/*": [ "write" ],
+				"/etc/smartdns/ip-set/*": [ "write" ],
+				"/usr/libexec/smartdns-status": [ "exec" ],
 				"/etc/init.d/smartdns restart": [ "exec" ],
 				"/etc/init.d/smartdns updatefiles": [ "exec" ]
 			},

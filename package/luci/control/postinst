@@ -16,6 +16,21 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 [ "${IPKG_NO_SCRIPT}" = "1" ] && exit 0
+
+# Lua files of the former luci-compat package would shadow this page.
+rm -f ${IPKG_INSTROOT}/usr/lib/lua/luci/controller/smartdns.lua \
+	${IPKG_INSTROOT}/usr/lib/lua/luci/model/smartdns.lua \
+	${IPKG_INSTROOT}/usr/lib/lua/luci/model/cbi/smartdns/smartdns.lua \
+	${IPKG_INSTROOT}/usr/lib/lua/luci/model/cbi/smartdns/upstream.lua \
+	${IPKG_INSTROOT}/usr/lib/lua/luci/view/smartdns/smartdns_status.htm
+rmdir ${IPKG_INSTROOT}/usr/lib/lua/luci/model/cbi/smartdns ${IPKG_INSTROOT}/usr/lib/lua/luci/view/smartdns 2>/dev/null
+
+# rpcd reads the ACL files at start and on SIGHUP.
+[ -n "${IPKG_INSTROOT}" ] || {
+	rm -f /tmp/luci-indexcache*
+	rm -rf /tmp/luci-modulecache
+	killall -HUP rpcd 2>/dev/null
+}
 [ -e ${IPKG_INSTROOT}/lib/functions.sh ] || exit 0
 . ${IPKG_INSTROOT}/lib/functions.sh
 default_postinst $0 $@
