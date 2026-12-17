@@ -27,17 +27,22 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 
-static void _fast_ping_release_notify_event(struct fast_ping_notify_event *ping_notify_event)
-{
-	pthread_mutex_lock(&ping.notify_lock);
-	list_del_init(&ping_notify_event->list);
-	pthread_mutex_unlock(&ping.notify_lock);
+#ifdef TEST
+static atomic_t fail_notify_alloc;
 
-	if (ping_notify_event->ping_host) {
-		_fast_ping_host_put(ping_notify_event->ping_host);
-		ping_notify_event->ping_host = NULL;
+void fast_ping_test_set_notify_alloc_failure(int fail)
+{
+	atomic_set(&fail_notify_alloc, fail);
+}
+#endif
+
+static void _fast_ping_release_notify_event(struct fast_ping_notify_event *event)
+{
+	struct ping_host_struct *host = event->ping_host;
+	if (event != &host->end_event) {
+		free(event);
 	}
-	free(ping_notify_event);
+	_fast_ping_host_put(host);
 }
 
 int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_RESULT ping_result, unsigned int seq,
@@ -45,9 +50,18 @@ int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_R
 {
 	struct fast_ping_notify_event *notify_event = NULL;
 
-	notify_event = zalloc(1, sizeof(struct fast_ping_notify_event));
-	if (notify_event == NULL) {
-		goto errout;
+	if (ping_result == PING_RESULT_END) {
+		notify_event = &ping_host->end_event;
+	} else {
+#ifdef TEST
+		if (atomic_read(&fail_notify_alloc)) {
+			return -1;
+		}
+#endif
+		notify_event = zalloc(1, sizeof(*notify_event));
+		if (notify_event == NULL) {
+			return -1;
+		}
 	}
 	INIT_LIST_HEAD(&notify_event->list);
 	notify_event->seq = seq;
@@ -66,11 +80,6 @@ int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_R
 
 	return 0;
 
-errout:
-	if (notify_event) {
-		_fast_ping_release_notify_event(notify_event);
-	}
-	return -1;
 }
 
 static void _fast_ping_process_notify_event(struct fast_ping_notify_event *ping_notify_event)

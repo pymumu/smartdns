@@ -26,6 +26,7 @@
 #include "soa.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -252,87 +253,49 @@ int _dns_cache_try_keep_old_cache(struct dns_request *request)
 	return dns_cache_update_timer(&cache_key, DNS_SERVER_TMOUT_TTL);
 }
 
-static int _dns_server_process_cache_packet(struct dns_request *request, struct dns_cache *dns_cache)
+static int _dns_server_process_cache_packet(struct dns_request *request, struct dns_cache_data *data,
+											const struct dns_cache_info *info, time_t ttl)
 {
-	int ret = -1;
-	struct dns_cache_packet *cache_packet = NULL;
-	if (dns_cache->info.qtype != request->qtype) {
-		goto out;
-	}
-
-	cache_packet = (struct dns_cache_packet *)dns_cache_get_data(dns_cache);
-	if (cache_packet == NULL) {
-		goto out;
-	}
-
-	int do_ipset = (dns_cache_get_ttl(dns_cache) == 0);
-	if (dns_cache_is_visited(dns_cache) == 0) {
-		do_ipset = 1;
-	}
-
 	struct dns_server_post_context context;
 	_dns_server_post_context_init(&context, request);
 
-	if (request->original_domain != NULL && cache_packet->head.size < DNS_IN_PACKSIZE) {
-		context.inpacket = context.inpacket_buff;
-		memcpy(context.inpacket, cache_packet->data, cache_packet->head.size);
-	} else {
-		context.inpacket = cache_packet->data;
+	unsigned char wire[DNS_PACKSIZE];
+	if (data->head.size <= 0 || data->head.size > (ssize_t)sizeof(wire)) {
+		return -1;
 	}
-	context.inpacket_len = cache_packet->head.size;
-	request->ping_time = dns_cache->info.speed;
-
-	if (dns_decode(context.packet, context.packet_maxlen, cache_packet->data, cache_packet->head.size) != 0) {
-		tlog(TLOG_ERROR, "decode cache failed, %d, %d", context.packet_maxlen, context.inpacket_len);
-		goto out;
+	context.inpacket = wire;
+	context.inpacket_maxlen = sizeof(wire);
+	memcpy(context.inpacket, data->data, data->head.size);
+	context.inpacket_len = data->head.size;
+	if (dns_decode(context.packet, context.packet_maxlen, context.inpacket, context.inpacket_len) != 0) {
+		return -1;
 	}
-
-	/* Check if records in cache contain DNSSEC, if not exist, skip cache */
-	if (request->passthrough == 1) {
-		if ((dns_get_OPT_option(context.packet) & DNS_OPT_FLAG_DO) == 0 && request->edns0_do == 1) {
-			goto out;
-		}
+	if (request->edns0_do && !(dns_get_OPT_option(context.packet) & DNS_OPT_FLAG_DO)) {
+		return -1;
 	}
 
+	request->ping_time = info->speed;
 	request->is_cache_reply = 1;
 	request->rcode = context.packet->head.rcode;
 	context.do_cache = 0;
-	context.do_ipset = do_ipset;
+	context.do_ipset = ttl <= 0 || !info->is_visited;
 	context.do_audit = 1;
 	context.do_reply = 1;
 	context.is_cache_reply = 1;
-	context.reply_ttl = _dns_server_get_expired_ttl_reply(request, dns_cache);
-	ret = _dns_server_reply_passthrough(&context);
-out:
-	if (cache_packet) {
-		dns_cache_data_put((struct dns_cache_data *)cache_packet);
-	}
-
-	return ret;
-}
-
-static int _dns_server_process_cache_data(struct dns_request *request, struct dns_cache *dns_cache)
-{
-	int ret = -1;
-
-	request->ping_time = dns_cache->info.speed;
-	ret = _dns_server_process_cache_packet(request, dns_cache);
-	if (ret != 0) {
-		goto out;
-	}
-
-	return 0;
-out:
-	return -1;
+	context.reply_ttl = ttl > 0 ? ttl : request->conf->dns_serve_expired_reply_ttl;
+	return _dns_server_reply_passthrough(&context);
 }
 
 int _dns_server_process_cache(struct dns_request *request)
 {
 	struct dns_cache *dns_cache = NULL;
 	struct dns_cache *dualstack_dns_cache = NULL;
+	struct dns_cache_data *packet = NULL;
+	struct dns_cache_info info;
+	const time_t now = time(NULL);
 	int ret = -1;
 
-	if (_dns_server_has_bind_flag(request, BIND_FLAG_NO_CACHE) == 0) {
+	if (request->no_cache || request->has_ecs || _dns_server_has_bind_flag(request, BIND_FLAG_NO_CACHE) == 0) {
 		goto out;
 	}
 
@@ -347,7 +310,11 @@ int _dns_server_process_cache(struct dns_request *request)
 		goto out;
 	}
 
-	if (request->qtype != dns_cache->info.qtype) {
+	packet = dns_cache_get_snapshot(dns_cache, &info);
+	int serve_expired = request->no_serve_expired || !request->conf->dns_serve_expired ?
+		0 : request->conf->dns_serve_expired_ttl;
+	time_t ttl = packet != NULL ? info.insert_time + info.ttl - now : 0;
+	if (packet == NULL || ttl + serve_expired <= 0) {
 		goto out;
 	}
 
@@ -380,14 +347,22 @@ int _dns_server_process_cache(struct dns_request *request)
 			dualstack_dns_cache = dns_cache_lookup(&cache_key);
 		}
 
-		if (dualstack_dns_cache && (dualstack_dns_cache->info.speed > 0)) {
-			if ((dualstack_dns_cache->info.speed + (request->conf->dns_dualstack_ip_selection_threshold * 10)) <
-					dns_cache->info.speed ||
-				dns_cache->info.speed < 0) {
+		struct dns_cache_info dualstack_info;
+		struct dns_cache_data *dualstack_packet = dualstack_dns_cache != NULL ?
+			dns_cache_get_snapshot(dualstack_dns_cache, &dualstack_info) : NULL;
+		if (dualstack_packet != NULL) {
+			dns_cache_data_put(dualstack_packet);
+			time_t dualstack_ttl = dualstack_info.insert_time + dualstack_info.ttl - now;
+			if (dualstack_info.speed <= 0 || dualstack_ttl + serve_expired <= 0) {
+				goto reply_cache;
+			}
+			if ((dualstack_info.speed + (request->conf->dns_dualstack_ip_selection_threshold * 10)) <
+					info.speed ||
+				info.speed < 0) {
 				tlog(TLOG_DEBUG, "cache result: %s, qtype: %d, force %s preferred, id: %d, time1: %d, time2: %d",
 					 request->domain, request->qtype, request->qtype == DNS_T_AAAA ? "IPv4" : "IPv6", request->id,
-					 dns_cache->info.speed, dualstack_dns_cache->info.speed);
-				request->ip_ttl = _dns_server_get_expired_ttl_reply(request, dualstack_dns_cache);
+					 info.speed, dualstack_info.speed);
+				request->ip_ttl = dualstack_ttl > 0 ? dualstack_ttl : request->conf->dns_serve_expired_reply_ttl;
 				ret = _dns_server_reply_SOA(DNS_RC_NOERROR, request);
 				goto out_update_cache;
 			}
@@ -395,18 +370,13 @@ int _dns_server_process_cache(struct dns_request *request)
 	}
 
 reply_cache:
-	if (dns_cache_get_ttl(dns_cache) <= 0 &&
-		(request->no_serve_expired == 1 || request->conf->dns_serve_expired == 0)) {
-		goto out;
-	}
-
-	ret = _dns_server_process_cache_data(request, dns_cache);
+	ret = _dns_server_process_cache_packet(request, packet, &info, ttl);
 	if (ret != 0) {
 		goto out;
 	}
 
 out_update_cache:
-	if (dns_cache_get_ttl(dns_cache) == 0) {
+	if (ttl <= 0) {
 		struct dns_server_query_option dns_query_options;
 		int prefetch_flags = 0;
 		dns_query_options.server_flags = request->server_flags;
@@ -417,10 +387,6 @@ out_update_cache:
 		}
 
 		dns_query_options.ecs_enable_flag = 0;
-		if (request->has_ecs) {
-			dns_query_options.ecs_enable_flag |= DNS_QUEY_OPTION_ECS_DNS;
-			memcpy(&dns_query_options.ecs_dns, &request->ecs, sizeof(dns_query_options.ecs_dns));
-		}
 
 		if (request->edns0_do) {
 			dns_query_options.ecs_enable_flag |= DNS_QUEY_OPTION_EDNS0_DO;
@@ -433,6 +399,10 @@ out_update_cache:
 	}
 
 out:
+	if (packet != NULL) {
+		dns_cache_data_put(packet);
+	}
+
 	if (dns_cache) {
 		dns_cache_release(dns_cache);
 	}
@@ -445,29 +415,71 @@ out:
 	return ret;
 }
 
+static int cache_persist_enabled;
+
+#define CACHE_CHECKPOINT_TIMEOUT 30
+#define CACHE_CHECKPOINT_KILL_GRACE_MS 1000
+
+static int _dns_server_cache_reap_checkpoint(void)
+{
+	int status = 0;
+	pid_t ret = waitpid(server.cache_save_pid, &status, WNOHANG);
+	if (ret == 0 || (ret < 0 && errno == EINTR)) {
+		return 0;
+	}
+
+	if (ret < 0) {
+		tlog(TLOG_ERROR, "waitpid failed, errno %d, error info '%s'", errno, strerror(errno));
+	} else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		tlog(TLOG_WARN, "save cache failed.");
+	}
+	server.cache_save_pid = 0;
+	return 1;
+}
+
+void _dns_server_cache_wait_checkpoint(void)
+{
+	if (server.cache_save_pid <= 0) {
+		return;
+	}
+
+	time_t remaining = server.cache_save_time + CACHE_CHECKPOINT_TIMEOUT - time(NULL);
+	if (remaining > CACHE_CHECKPOINT_TIMEOUT) {
+		remaining = CACHE_CHECKPOINT_TIMEOUT;
+	}
+	unsigned long start = get_tick_count();
+	while (_dns_server_cache_reap_checkpoint() == 0) {
+		if (remaining <= 0 || get_tick_count() - start >= (unsigned long)remaining * 1000) {
+			kill(server.cache_save_pid, SIGKILL);
+			start = get_tick_count();
+			while (_dns_server_cache_reap_checkpoint() == 0) {
+				if (get_tick_count() - start >= CACHE_CHECKPOINT_KILL_GRACE_MS) {
+					tlog(TLOG_WARN, "cache checkpoint did not exit after SIGKILL");
+					break;
+				}
+				usleep(10000);
+			}
+			return;
+		}
+		usleep(100000);
+	}
+}
+
 void _dns_server_save_cache_to_file(void)
 {
 	time_t now;
 	int check_time = dns_conf.cache_checkpoint_time;
 
-	if (dns_conf.cache_persist == 0 || dns_conf.cachesize <= 0 || dns_conf.cache_checkpoint_time <= 0) {
+	if (!cache_persist_enabled || dns_conf.cachesize <= 0 || dns_conf.cache_checkpoint_time <= 0) {
 		return;
 	}
 
 	time(&now);
-	if (server.cache_save_pid > 0) {
-		int ret = waitpid(server.cache_save_pid, NULL, WNOHANG);
-		if (ret == server.cache_save_pid) {
-			server.cache_save_pid = 0;
-		} else if (ret < 0) {
-			tlog(TLOG_ERROR, "waitpid failed, errno %d, error info '%s'", errno, strerror(errno));
-			server.cache_save_pid = 0;
-		} else {
-			if (now - 30 > server.cache_save_time) {
-				kill(server.cache_save_pid, SIGKILL);
-			}
-			return;
+	if (server.cache_save_pid > 0 && _dns_server_cache_reap_checkpoint() == 0) {
+		if (now - server.cache_save_time >= CACHE_CHECKPOINT_TIMEOUT) {
+			kill(server.cache_save_pid, SIGKILL);
 		}
+		return;
 	}
 
 	if (check_time < 120) {
@@ -480,7 +492,7 @@ void _dns_server_save_cache_to_file(void)
 
 	/* server is busy, skip*/
 	pthread_mutex_lock(&server.request_list_lock);
-	if (list_empty(&server.request_list) != 0) {
+	if (!list_empty(&server.request_list)) {
 		pthread_mutex_unlock(&server.request_list_lock);
 		return;
 	}
@@ -496,8 +508,7 @@ void _dns_server_save_cache_to_file(void)
 		}
 
 		tlog_setlevel(TLOG_OFF);
-		_dns_server_cache_save(1);
-		_exit(0);
+		_exit(_dns_server_cache_save(1) == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
 	} else if (pid < 0) {
 		tlog(TLOG_DEBUG, "fork failed, errno %d, error info '%s'", errno, strerror(errno));
 		return;
@@ -533,15 +544,18 @@ int _dns_server_cache_init(void)
 	}
 
 	const char *dns_cache_file = dns_conf_get_cache_dir();
+	cache_persist_enabled = dns_conf.cache_persist == 1;
 	if (dns_conf.cache_persist == 2) {
-		uint64_t freespace = get_free_space(dns_cache_file);
+		char directory[PATH_MAX];
+		safe_strncpy(directory, dns_cache_file, sizeof(directory));
+		uint64_t freespace = get_free_space(dir_name(directory));
 		if (freespace >= CACHE_AUTO_ENABLE_SIZE) {
 			tlog(TLOG_INFO, "auto enable cache persist.");
-			dns_conf.cache_persist = 1;
+			cache_persist_enabled = 1;
 		}
 	}
 
-	if (dns_conf.cachesize <= 0 || dns_conf.cache_persist == 0) {
+	if (dns_conf.cachesize <= 0 || !cache_persist_enabled) {
 		return 0;
 	}
 
@@ -556,6 +570,10 @@ int _dns_server_cache_init(void)
 int _dns_server_cache_save(int check_lock)
 {
 	const char *dns_cache_file = dns_conf_get_cache_dir();
+
+	if (dns_conf.cache_persist == 2 && !cache_persist_enabled) {
+		return 0;
+	}
 
 	if (dns_conf.cache_persist == 0 || dns_conf.cachesize <= 0) {
 		if (access(dns_cache_file, F_OK) == 0) {

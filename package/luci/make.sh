@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
-CURR_DIR=$(cd $(dirname $0);pwd)
+CURR_DIR=$(cd "$(dirname "$0")" && pwd) || exit
 
 VER="`date +"1.%Y.%m.%d-%H%M"`"
 SMARTDNS_DIR=$CURR_DIR/../../
@@ -32,7 +32,7 @@ showhelp()
 
 build_tool()
 {
-	make -C $ROOT/tool/po2lmo -j 
+	make -C "$ROOT/tool/po2lmo" -j CC=gcc
 	PO2LMO="$ROOT/tool/po2lmo/src/po2lmo"
 
 }
@@ -44,11 +44,11 @@ clean_tool()
 
 build()
 {
+	set -e
 
-	ROOT=/tmp/luci-app-smartdns
-	rm -fr $ROOT
-
-	mkdir -p $ROOT
+	ROOT=$(mktemp -d) || return
+	trap 'rm -rf "$ROOT"' EXIT
+	trap 'exit 1' HUP INT TERM
 	cp $CURR_DIR/* $ROOT/ -af
 	cp $CURR_DIR/../tool $ROOT/ -af
 	cd $ROOT/
@@ -63,6 +63,8 @@ build()
 	rm $ROOT/root/usr/lib/lua/luci/i18n/smartdns.zh-cn.po
 
 	cp $ROOT/files/root/* $ROOT/root/ -avf
+	# Only root may change the installed files, whatever the umask of the build.
+	chmod -R go-w "$ROOT/root"
 	INST_SIZE="`du -sb $ROOT/root/ | awk '{print $1}'`"
 	
 	sed -i "s/^Architecture.*/Architecture: all/g" $ROOT/control/control
@@ -74,17 +76,21 @@ build()
 
 	cd $ROOT/control
 	chmod +x *
-	tar zcf ../control.tar.gz ./
+	tar zcf ../control.tar.gz --owner=0 --group=0 ./
 	cd $ROOT
 
-	tar zcf $ROOT/data.tar.gz -C root .
-	tar zcf $OUTPUTDIR/luci-app-smartdns.$VER.$FILEARCH.ipk ./control.tar.gz ./data.tar.gz ./debian-binary
+	tar zcf $ROOT/data.tar.gz -C root --owner=0 --group=0 .
+	tar zcf "$OUTPUTDIR/luci-app-smartdns.$VER.$FILEARCH.ipk" --owner=0 --group=0 ./control.tar.gz ./data.tar.gz ./debian-binary
 
-	which apk >/dev/null 2>&1
-	if [ $? -eq 0 ]; then
+	if command -v apk >/dev/null 2>&1; then
 		APK_VER="`echo $VER | sed 's/[-]/-r/'`"
 		ARCH="`echo $ARCH | sed 's/all/noarch/g'`"
-		apk mkpkg \
+		# mkpkg has no owner option: it takes the names from /etc/passwd and
+		# /etc/group below --root. Name the building user root.
+		mkdir -p "$ROOT/ids/etc"
+		echo "root:x:$(id -u):$(id -g)::/:" > "$ROOT/ids/etc/passwd"
+		echo "root:x:$(id -g):" > "$ROOT/ids/etc/group"
+		apk --root "$ROOT/ids" mkpkg \
 			--info "name:luci-app-smartdns" \
 			--info "version:$APK_VER" \
 			--info "description:smartdns luci" \
@@ -93,19 +99,14 @@ build()
 			--info "origin: https://github.com/pymumu/smartdns.git" \
 			--info "depends:libc smartdns" \
 			--script "post-install:$ROOT/control/postinst" \
+			--script "post-upgrade:$ROOT/control/postinst" \
 			--script "pre-deinstall:$ROOT/control/prerm" \
 			--files "$ROOT/root/" \
 			--output "$OUTPUTDIR/luci-app-smartdns.$VER.$FILEARCH.apk"
-		if [ $? -ne 0 ]; then
-			echo "build apk package failed."
-			rm -fr $ROOT/
-			return 1
-		fi
 	else
 		echo "== warning: apk tool not found, skip build apk package. =="
 	fi
 
-	rm -fr $ROOT/
 }
 
 main()
@@ -154,10 +155,11 @@ main()
 		OUTPUTDIR=$CURR_DIR;
 	fi
 
+	OUTPUTDIR=$(cd "$OUTPUTDIR" && pwd) || return
 	build
 }
 
-main $@
+main "$@"
 exit $?
 
 

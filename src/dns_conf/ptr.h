@@ -28,6 +28,10 @@ extern "C" {
 
 int _conf_ptr_add(const char *hostname, const char *ip, int is_dynamic);
 
+int _conf_ptr_add_to(struct dns_ptr_table *table, const char *hostname, const char *ip, int is_dynamic);
+
+void _conf_ptr_table_destroy(struct dns_ptr_table *table, int only_dynamic);
+
 void _config_ptr_table_init(void);
 
 void _config_ptr_table_destroy(int only_dynamic);

@@ -1,5 +1,6 @@
 #include "hpack.h"
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,7 +81,7 @@ static const struct hpack_static_entry hpack_static_table[] = {
 
 /* HPACK integer encoding/decoding */
 
-static int hpack_encode_integer(uint64_t value, int prefix_bits, uint8_t *buf, int buf_size)
+int hpack_encode_integer(uint64_t value, int prefix_bits, uint8_t *buf, int buf_size)
 {
 	int max_prefix = (1 << prefix_bits) - 1;
 	int offset = 0;
@@ -472,13 +473,72 @@ static const struct huffman_decode_entry huffman_table[] = {
 
 #define HUFFMAN_TABLE_SIZE (sizeof(huffman_table) / sizeof(huffman_table[0]))
 
-/* Huffman decoder using bit-by-bit decoding */
+struct hpack_huffman_fast {
+	uint8_t symbol;
+	uint8_t nbits;
+};
+
+static pthread_once_t huffman_init_once = PTHREAD_ONCE_INIT;
+static struct hpack_huffman_fast huffman_fast_table[256];
+static uint8_t huffman_sorted_syms[256];
+static uint32_t huffman_len_first_code[31];
+static uint16_t huffman_len_count[31];
+static uint16_t huffman_len_offset[31];
+
+static void _hpack_init_huffman_tables(void)
+{
+	size_t i;
+	uint16_t offset = 0;
+
+	memset(huffman_fast_table, 0, sizeof(huffman_fast_table));
+	memset(huffman_sorted_syms, 0, sizeof(huffman_sorted_syms));
+	memset(huffman_len_first_code, 0xff, sizeof(huffman_len_first_code));
+	memset(huffman_len_count, 0, sizeof(huffman_len_count));
+	memset(huffman_len_offset, 0, sizeof(huffman_len_offset));
+
+	for (i = 0; i < HUFFMAN_TABLE_SIZE; i++) {
+		uint8_t nbits = huffman_table[i].nbits;
+		uint32_t bits = huffman_table[i].bits;
+		huffman_len_count[nbits]++;
+		if (bits < huffman_len_first_code[nbits]) {
+			huffman_len_first_code[nbits] = bits;
+		}
+	}
+
+	for (int len = 5; len <= 30; len++) {
+		huffman_len_offset[len] = offset;
+		offset += huffman_len_count[len];
+	}
+
+	for (i = 0; i < HUFFMAN_TABLE_SIZE; i++) {
+		uint8_t nbits = huffman_table[i].nbits;
+		uint32_t bits = huffman_table[i].bits;
+		uint8_t sym = huffman_table[i].symbol;
+		uint32_t idx = huffman_len_offset[nbits] + (bits - huffman_len_first_code[nbits]);
+		if (idx < HUFFMAN_TABLE_SIZE) {
+			huffman_sorted_syms[idx] = sym;
+		}
+		if (nbits <= 8) {
+			int shift = 8 - nbits;
+			uint32_t start = bits << shift;
+			uint32_t end = start + (1U << shift);
+			for (uint32_t p = start; p < end; p++) {
+				huffman_fast_table[p].symbol = sym;
+				huffman_fast_table[p].nbits = nbits;
+			}
+		}
+	}
+}
+
+/* Huffman decoder using 8-bit fast table + canonical length-indexed lookup */
 static int hpack_decode_huffman(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len)
 {
 	size_t dst_pos = 0;
 	uint64_t bits = 0;
 	int nbits = 0;
 	size_t i;
+
+	pthread_once(&huffman_init_once, _hpack_init_huffman_tables);
 
 	for (i = 0; i < src_len; i++) {
 		if (nbits > 56) {
@@ -489,38 +549,65 @@ static int hpack_decode_huffman(const uint8_t *src, size_t src_len, uint8_t *dst
 		nbits += 8;
 
 		/* Try to decode symbols */
-		while (nbits >= 5) { /* Minimum code length is 5 bits */
-			int found = 0;
-			int len;
-
-			/* Try different code lengths from longest to shortest for current bits */
-			for (len = (nbits > 30 ? 30 : nbits); len >= 5; len--) {
-				uint32_t code = (uint32_t)((bits >> (nbits - len)) & (((uint64_t)1 << len) - 1));
-				size_t j;
-
-				/* Search for matching code in table */
-				for (j = 0; j < HUFFMAN_TABLE_SIZE; j++) {
-					if (huffman_table[j].nbits == (uint8_t)len && huffman_table[j].bits == code) {
-						if (dst_pos >= dst_len) {
-							return -1;
-						}
-						dst[dst_pos++] = huffman_table[j].symbol;
-						nbits -= len;
-						bits &= (((uint64_t)1 << nbits) - 1); /* Clear decoded bits */
-						found = 1;
-						break;
-					}
+		while (nbits >= 8) {
+			uint8_t top8 = (uint8_t)((bits >> (nbits - 8)) & 0xff);
+			struct hpack_huffman_fast fast = huffman_fast_table[top8];
+			if (fast.nbits > 0) {
+				if (dst_pos >= dst_len) {
+					return -1;
 				}
+				dst[dst_pos++] = fast.symbol;
+				nbits -= fast.nbits;
+				bits &= (((uint64_t)1 << nbits) - 1);
+				continue;
+			}
 
-				if (found) {
+			int found = 0;
+			for (int len = 9; len <= nbits && len <= 30; len++) {
+				if (huffman_len_count[len] == 0) {
+					continue;
+				}
+				uint32_t code = (uint32_t)((bits >> (nbits - len)) & (((uint64_t)1 << len) - 1));
+				uint32_t first = huffman_len_first_code[len];
+				if (code >= first && (code - first) < huffman_len_count[len]) {
+					if (dst_pos >= dst_len) {
+						return -1;
+					}
+					dst[dst_pos++] = huffman_sorted_syms[huffman_len_offset[len] + (code - first)];
+					nbits -= len;
+					bits &= (((uint64_t)1 << nbits) - 1);
+					found = 1;
 					break;
 				}
 			}
 
 			if (!found) {
+				if (nbits >= 30) {
+					return -1;
+				}
 				break; /* Need more bits */
 			}
 		}
+	}
+
+	/* A code cut off by the end of the input leaves more than the padding allows. */
+	if (nbits > 7) {
+		return -1;
+	}
+
+	/* Handle any trailing 5..7 bit symbol before EOS padding */
+	while (nbits >= 5) {
+		uint8_t top8 = (uint8_t)((bits << (8 - nbits)) | ((1U << (8 - nbits)) - 1));
+		struct hpack_huffman_fast fast = huffman_fast_table[top8];
+		if (fast.nbits == 0 || fast.nbits > nbits) {
+			break;
+		}
+		if (dst_pos >= dst_len) {
+			return -1;
+		}
+		dst[dst_pos++] = fast.symbol;
+		nbits -= fast.nbits;
+		bits &= (((uint64_t)1 << nbits) - 1);
 	}
 
 	/* RFC 7541 5.2: padding is at most 7 bits and must be the EOS prefix (all 1s) */
@@ -608,18 +695,23 @@ void hpack_init_context(struct hpack_context *hpack)
 	hpack->dynamic_table_size = 0;
 	hpack->max_dynamic_table_size = 65536; /* Default size */
 	hpack->entry_count = 0;
+	hpack->defer_eviction = 0;
 }
 
-void hpack_free_context(struct hpack_context *hpack)
+static void hpack_free_dynamic_entries(struct hpack_dynamic_entry *entry, const struct hpack_dynamic_entry *stop)
 {
-	struct hpack_dynamic_entry *entry = hpack->dynamic_table;
-	while (entry) {
+	while (entry != stop) {
 		struct hpack_dynamic_entry *next = entry->next;
 		free(entry->name);
 		free(entry->value);
 		free(entry);
 		entry = next;
 	}
+}
+
+void hpack_free_context(struct hpack_context *hpack)
+{
+	hpack_free_dynamic_entries(hpack->dynamic_table, NULL);
 	hpack->dynamic_table = NULL;
 	hpack->dynamic_table_size = 0;
 	hpack->entry_count = 0;
@@ -641,26 +733,19 @@ static int hpack_add_dynamic_entry(struct hpack_context *hpack, const char *name
 	}
 
 	/* Evict entries if necessary */
-	while (hpack->dynamic_table_size + entry_size > hpack->max_dynamic_table_size && hpack->dynamic_table) {
-		struct hpack_dynamic_entry *last = hpack->dynamic_table;
-		struct hpack_dynamic_entry *prev = NULL;
-
-		while (last->next) {
-			prev = last;
-			last = last->next;
+	while (hpack->dynamic_table_size + entry_size > hpack->max_dynamic_table_size && hpack->entry_count > 0) {
+		struct hpack_dynamic_entry **tail = &hpack->dynamic_table;
+		for (int i = 1; i < hpack->entry_count; i++) {
+			tail = &(*tail)->next;
 		}
 
-		if (prev) {
-			prev->next = NULL;
-		} else {
-			hpack->dynamic_table = NULL;
-		}
-
+		struct hpack_dynamic_entry *last = *tail;
 		hpack->dynamic_table_size -= last->size;
 		hpack->entry_count--;
-		free(last->name);
-		free(last->value);
-		free(last);
+		if (!hpack->defer_eviction) {
+			*tail = NULL;
+			hpack_free_dynamic_entries(last, NULL);
+		}
 	}
 
 	if (entry_size > hpack->max_dynamic_table_size) {
@@ -685,6 +770,28 @@ static int hpack_add_dynamic_entry(struct hpack_context *hpack, const char *name
 	hpack->entry_count++;
 
 	return 0;
+}
+
+void hpack_finish_encoding(struct hpack_context *hpack, struct hpack_context *encoder, int success)
+{
+	if (!success) {
+		hpack_free_dynamic_entries(encoder->dynamic_table, hpack->dynamic_table);
+		return;
+	}
+	if (encoder->dynamic_table == hpack->dynamic_table && encoder->entry_count == hpack->entry_count) {
+		return;
+	}
+
+	/* The retained prefix has the indexes used on the wire. Drop the evicted suffix. */
+	struct hpack_dynamic_entry **tail = &encoder->dynamic_table;
+	for (int i = 0; i < encoder->entry_count; i++) {
+		tail = &(*tail)->next;
+	}
+	hpack_free_dynamic_entries(*tail, NULL);
+	*tail = NULL;
+	hpack->dynamic_table = encoder->dynamic_table;
+	hpack->dynamic_table_size = encoder->dynamic_table_size;
+	hpack->entry_count = encoder->entry_count;
 }
 
 static int hpack_get_entry(struct hpack_context *hpack, uint64_t index, const char **name, const char **value)
@@ -742,7 +849,7 @@ static int hpack_find_index(struct hpack_context *hpack, const char *name, const
 	/* Search dynamic table */
 	struct hpack_dynamic_entry *entry = hpack->dynamic_table;
 	i = 0;
-	while (entry) {
+	while (i < hpack->entry_count) {
 		if (strcmp(entry->name, name) == 0) {
 			if (*name_only_index == 0) {
 				*name_only_index = HPACK_STATIC_TABLE_SIZE + 1 + i;
@@ -760,6 +867,12 @@ static int hpack_find_index(struct hpack_context *hpack, const char *name, const
 }
 
 /* HPACK encoding */
+
+int hpack_encode_table_size_update(size_t size, uint8_t *buf, int buf_size)
+{
+	buf[0] = 0x20;
+	return hpack_encode_integer(size, 5, buf, buf_size);
+}
 
 int hpack_encode_header(struct hpack_context *hpack, const char *name, const char *value, uint8_t *buf, int buf_size)
 {

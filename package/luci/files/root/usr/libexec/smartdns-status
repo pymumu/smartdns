@@ -1,0 +1,68 @@
+#!/bin/sh
+#
+# Copyright (C) 2018-2025 Ruilin Peng (Nick) <pymumu@gmail.com>.
+#
+# smartdns is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# smartdns is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# Status line for the LuCI page: "<state> <port> <Web UI address>", asks SmartDNS a real question on its port.
+#   disabled   not enabled in /etc/config/smartdns
+#   working    SmartDNS answers
+#   starting   running for less than 60 seconds and not answering yet
+#   unchecked  running and bound to a device, loopback is not served so no answer can be expected
+#   silent     not running or not answering
+
+CONF_FILE="/var/etc/smartdns/smartdns.conf"
+
+get() {
+	uci -q get "smartdns.@smartdns[0].$1"
+}
+
+# The last smartdns-ui.ip wins, the user's own files may set it after the init script.
+ui_address() {
+	awk 'function scan(file,    line, f) {
+			while ((getline line < file) > 0) {
+				gsub(/["\047\r]/, "", line)
+				split(line, f)
+				if (f[1] == "conf-file")
+					scan(f[2])
+				else if (f[1] == "smartdns-ui.ip")
+					address = f[2]
+			}
+		}
+		BEGIN { scan(ARGV[1]); print address }' "$CONF_FILE"
+}
+
+report() {
+	echo "$1 $port $(ui_address)"
+	exit 0
+}
+
+port="$(get port)"
+port="${port:-53}"
+
+[ "$(get enabled)" = "1" ] || report disabled
+
+pid="$(ubus call service list '{"name":"smartdns"}' | jsonfilter -e '@.smartdns.instances.smartdns.pid')"
+[ -n "$pid" ] || report silent
+
+# Any DNS reply counts, SERVFAIL and NXDOMAIN too: only SmartDNS itself answers "local", with no upstream.
+nslookup -type=soa local "127.0.0.1:$port" 2>&1 | grep -q "no servers could be reached" || report working
+
+[ "$(get bind_device)" != "1" ] || report unchecked
+
+# field 22 of /proc/<pid>/stat is the start time in clock ticks (100 per second)
+read -r up _ < /proc/uptime
+set -- $(cat "/proc/$pid/stat")
+[ $((${up%.*} - ${22} / 100)) -ge 60 ] || report starting
+report silent

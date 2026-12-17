@@ -82,6 +82,7 @@ impl SmartdnsPlugin {
         opts.optopt("i", "ip", "http ip", "IP");
         opts.optopt("r", "www-root", "http www root", "PATH");
         opts.optopt("", "data-dir", "http data dir", "PATH");
+        opts.optopt("", "log-dir", "query log database dir", "PATH");
         opts.optopt("", "token-expire", "http token expire time", "TIME");
         if args.len() <= 0 {
             return Ok(());
@@ -134,6 +135,14 @@ impl SmartdnsPlugin {
 
         if let Some(data_dir) = matches.opt_str("data-dir") {
             data_conf.data_path = data_dir;
+        }
+
+        if let Some(log_dir) = Plugin::dns_conf_plugin_config("smartdns-ui.log-dir") {
+            data_conf.log_dir = smartdns_conf_get_conf_fullpath(&log_dir);
+        }
+
+        if let Some(log_dir) = matches.opt_str("log-dir") {
+            data_conf.log_dir = log_dir;
         }
 
         Ok(())

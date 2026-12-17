@@ -20,17 +20,18 @@
 #include "smartdns/lib/stringutil.h"
 #include "smartdns/util.h"
 
+#include <errno.h>
 #include <stdio.h>
 
 struct dns_ptr_table dns_ptr_table;
 
-static struct dns_ptr *_dns_conf_get_ptr(const char *ptr_domain)
+static struct dns_ptr *_dns_conf_get_ptr(struct dns_ptr_table *table, const char *ptr_domain)
 {
 	uint32_t key = 0;
 	struct dns_ptr *ptr = NULL;
 
 	key = hash_string(ptr_domain);
-	hash_for_each_possible(dns_ptr_table.ptr, ptr, node, key)
+	hash_for_each_possible(table->ptr, ptr, node, key)
 	{
 		if (strncmp(ptr->ptr_domain, ptr_domain, DNS_MAX_PTR_LEN) != 0) {
 			continue;
@@ -45,7 +46,7 @@ static struct dns_ptr *_dns_conf_get_ptr(const char *ptr_domain)
 	}
 
 	safe_strncpy(ptr->ptr_domain, ptr_domain, DNS_MAX_PTR_LEN);
-	hash_add(dns_ptr_table.ptr, &ptr->node, key);
+	hash_add(table->ptr, &ptr->node, key);
 	ptr->is_soa = 1;
 
 	return ptr;
@@ -57,7 +58,7 @@ errout:
 	return NULL;
 }
 
-int _conf_ptr_add(const char *hostname, const char *ip, int is_dynamic)
+int _conf_ptr_add_to(struct dns_ptr_table *table, const char *hostname, const char *ip, int is_dynamic)
 {
 	struct dns_ptr *ptr = NULL;
 	struct sockaddr_storage addr;
@@ -104,9 +105,9 @@ int _conf_ptr_add(const char *hostname, const char *ip, int is_dynamic)
 		break;
 	}
 
-	ptr = _dns_conf_get_ptr(ptr_domain);
+	ptr = _dns_conf_get_ptr(table, ptr_domain);
 	if (ptr == NULL) {
-		goto errout;
+		return -ENOMEM;
 	}
 
 	if (ptr->is_soa == 0 &&
@@ -125,18 +126,23 @@ errout:
 	return -1;
 }
 
+int _conf_ptr_add(const char *hostname, const char *ip, int is_dynamic)
+{
+	return _conf_ptr_add_to(&dns_ptr_table, hostname, ip, is_dynamic);
+}
+
 void _config_ptr_table_init(void)
 {
 	hash_init(dns_ptr_table.ptr);
 }
 
-void _config_ptr_table_destroy(int only_dynamic)
+void _conf_ptr_table_destroy(struct dns_ptr_table *table, int only_dynamic)
 {
 	struct dns_ptr *ptr = NULL;
 	struct hlist_node *tmp = NULL;
 	unsigned long i = 0;
 
-	hash_for_each_safe(dns_ptr_table.ptr, i, tmp, ptr, node)
+	hash_for_each_safe(table->ptr, i, tmp, ptr, node)
 	{
 		if (only_dynamic != 0 && ptr->is_dynamic != only_dynamic) {
 			continue;
@@ -145,4 +151,9 @@ void _config_ptr_table_destroy(int only_dynamic)
 		hlist_del_init(&ptr->node);
 		free(ptr);
 	}
+}
+
+void _config_ptr_table_destroy(int only_dynamic)
+{
+	_conf_ptr_table_destroy(&dns_ptr_table, only_dynamic);
 }

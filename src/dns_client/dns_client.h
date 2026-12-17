@@ -79,8 +79,8 @@ struct dns_server_info {
 	atomic_t refcnt;
 	struct list_head list;
 	struct list_head check_list;
+	atomic_t retired;
 	/* server ping handle */
-	struct ping_host_struct *ping_host;
 
 	char host[DNS_HOSTNAME_LEN];
 	char ip[DNS_MAX_HOSTNAME];
@@ -93,8 +93,6 @@ struct dns_server_info {
 
 	/* client socket */
 	int fd;
-	int ttl;
-	int ttl_range;
 	SSL *ssl;
 	int ssl_write_len;
 	int ssl_want_write;
@@ -136,6 +134,7 @@ struct dns_server_info {
 
 	struct dns_server_stats stats;
 	struct list_head conn_stream_list;
+	struct list_head http2_pending_stream_list;
 
 	/* HTTP/2 context - connection level, shared across requests */
 	struct http2_ctx *http2_ctx;
@@ -182,7 +181,8 @@ struct dns_server_pending {
 
 	/* server type */
 	dns_server_type_t type;
-	int retry_cnt;
+	int published;
+	char resolved_ip[DNS_HOSTNAME_LEN];
 
 	int port;
 
@@ -213,7 +213,7 @@ struct dns_client {
 	/* dns server list */
 	pthread_mutex_t server_list_lock;
 	struct list_head dns_server_list;
-	struct dns_server_group *default_group;
+	struct list_head retired_servers;
 
 	SSL_CTX *ssl_ctx;
 	SSL_CTX *ssl_quic_ctx;
@@ -252,6 +252,7 @@ struct dns_conn_stream {
 	int recv_done;
 	SSL *quic_stream;
 	struct http2_stream *http2_stream;
+	int http2_refused;
 	dns_server_type_t type;
 };
 
@@ -259,7 +260,7 @@ struct dns_conn_stream {
 struct dns_query_struct {
 	struct list_head dns_request_list;
 	atomic_t refcnt;
-	struct dns_server_group *server_group;
+	char server_group_name[DNS_GROUP_NAME_LEN];
 
 	struct dns_conf_group *conf;
 

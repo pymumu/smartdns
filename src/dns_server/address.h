@@ -27,10 +27,19 @@ extern "C" {
 
 void _dns_server_select_possible_ipaddress(struct dns_request *request);
 
+void _dns_ip_address_clear(struct dns_request *request);
+
+int _dns_ip_address_copy(struct dns_request *request, const struct dns_ip_address *source);
+
 int _dns_ip_address_check_add(struct dns_request *request, char *cname, unsigned char *addr, dns_type_t addr_type,
 							  int ping_time, struct dns_ip_address **out_addr_map);
 
-struct dns_ip_address *_dns_ip_address_get(struct dns_request *request, unsigned char *addr, dns_type_t addr_type);
+/* Caller holds request->ip_map_lock while accessing the returned entry. */
+int _dns_ip_address_check_add_locked(struct dns_request *request, char *cname, unsigned char *addr,
+									 dns_type_t addr_type, int ping_time, struct dns_ip_address **out_addr_map);
+
+struct dns_ip_address *_dns_ip_address_get_locked(struct dns_request *request, unsigned char *addr,
+												  dns_type_t addr_type);
 
 int _dns_server_process_address(struct dns_request *request);
 

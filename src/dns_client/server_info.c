@@ -19,6 +19,7 @@
 #define _GNU_SOURCE
 
 #include "server_info.h"
+#include "wake_event.h"
 #include "client_socket.h"
 #include "client_tls.h"
 #include "conn_stream.h"
@@ -187,10 +188,13 @@ static void _dns_client_server_info_remove(struct dns_server_info *server_info)
 	}
 
 	pthread_mutex_lock(&client.server_list_lock);
-	if (!list_empty(&server_info->list)) {
-		list_del_init(&server_info->list);
-		_dns_server_dec_server_num(server_info);
+	/* Retirement owns the list reference once the server leaves the active list. */
+	if (atomic_read(&server_info->retired) || list_empty(&server_info->list)) {
+		pthread_mutex_unlock(&client.server_list_lock);
+		return;
 	}
+	list_del_init(&server_info->list);
+	_dns_server_dec_server_num(server_info);
 	pthread_mutex_unlock(&client.server_list_lock);
 
 	_dns_client_server_close(server_info);
@@ -240,7 +244,7 @@ static int _dns_client_server_exist(const char *server_ip, int port, dns_server_
 			continue;
 		}
 
-		if (strncmp(server_info->ip, server_ip, DNS_HOSTNAME_LEN) != 0) {
+		if (strcmp(server_info->ip, server_ip) != 0 && strcmp(server_info->host, server_ip) != 0) {
 			continue;
 		}
 
@@ -250,20 +254,6 @@ static int _dns_client_server_exist(const char *server_ip, int port, dns_server_
 
 	pthread_mutex_unlock(&client.server_list_lock);
 	return -1;
-}
-
-static void _dns_client_server_update_ttl(struct ping_host_struct *ping_host, const char *host, FAST_PING_RESULT result,
-										  struct sockaddr *addr, socklen_t addr_len, int seqno, int ttl,
-										  struct timeval *tv, int error, void *userptr)
-{
-	struct dns_server_info *server_info = userptr;
-	if (result != PING_RESULT_RESPONSE || server_info == NULL) {
-		return;
-	}
-
-	double rtt = tv->tv_sec * 1000.0 + tv->tv_usec / 1000.0;
-	tlog(TLOG_DEBUG, "from %s: seq=%d ttl=%d time=%.3f\n", host, seqno, ttl, rtt);
-	server_info->ttl = ttl;
 }
 
 /* get server control block by ip and port, type */
@@ -293,6 +283,7 @@ struct dns_server_info *_dns_client_get_server(const char *server_ip, int port, 
 			continue;
 		}
 
+		dns_client_server_info_get(server_info);
 		server_info_return = server_info;
 		break;
 	}
@@ -309,7 +300,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	struct dns_server_info *server_info = NULL;
 	struct addrinfo *gai = NULL;
 	int spki_data_len = 0;
-	int ttl = 0;
 	char port_s[8];
 	int sock_type = 0;
 	char skip_check_cert = 0;
@@ -317,17 +307,9 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	char default_is_alive = 0;
 
 	switch (server_type) {
-	case DNS_SERVER_UDP: {
-		struct client_dns_server_flag_udp *flag_udp = &flags->udp;
-		ttl = flag_udp->ttl;
-		if (ttl > 255) {
-			ttl = 255;
-		} else if (ttl < -32) {
-			ttl = -32;
-		}
-
+	case DNS_SERVER_UDP:
 		sock_type = SOCK_DGRAM;
-	} break;
+		break;
 	case DNS_SERVER_HTTP3: {
 		struct client_dns_server_flag_https *flag_https = &flags->https;
 		spki_data_len = flag_https->spi_len;
@@ -399,10 +381,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 		goto errout;
 	}
 
-	if (server_type != DNS_SERVER_UDP) {
-		flags->result_flag &= (~DNSSERVER_FLAG_CHECK_TTL);
-	}
-
 	server_info = zalloc(1, sizeof(*server_info));
 	if (server_info == NULL) {
 		goto errout;
@@ -415,8 +393,6 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	server_info->type = server_type;
 	server_info->fd = -1;
 	server_info->status = DNS_SERVER_STATUS_INIT;
-	server_info->ttl = ttl;
-	server_info->ttl_range = 0;
 	server_info->skip_check_cert = skip_check_cert;
 	server_info->prohibit = 0;
 	server_info->so_mark = flags->set_mark;
@@ -443,6 +419,7 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	memcpy(&server_info->flags, flags, sizeof(server_info->flags));
 	INIT_LIST_HEAD(&server_info->list);
 	INIT_LIST_HEAD(&server_info->conn_stream_list);
+	INIT_LIST_HEAD(&server_info->http2_pending_stream_list);
 
 	if (_dns_client_server_add_ecs(server_info, flags) != 0) {
 		tlog(TLOG_ERROR, "add %s ecs failed.", server_ip);
@@ -475,29 +452,13 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 	}
 	memcpy(&server_info->addr, gai->ai_addr, gai->ai_addrlen);
 
-	/* start ping task */
-	if (server_type == DNS_SERVER_UDP) {
-		if (ttl <= 0 && (server_info->flags.result_flag & DNSSERVER_FLAG_CHECK_TTL)) {
-			server_info->ping_host =
-				fast_ping_start(PING_TYPE_DNS, server_ip, 0, 60000, 1000, _dns_client_server_update_ttl, server_info);
-			if (server_info->ping_host == NULL) {
-				tlog(TLOG_ERROR, "start ping failed.");
-				goto errout;
-			}
-
-			if (ttl < 0) {
-				server_info->ttl_range = -ttl;
-			}
-		}
-	}
-
 	/* add to list */
 	pthread_mutex_lock(&client.server_list_lock);
 	list_add(&server_info->list, &client.dns_server_list);
 	dns_client_server_info_get(server_info);
-	pthread_mutex_unlock(&client.server_list_lock);
-
+	dns_client_server_info_get(server_info);
 	_dns_server_inc_server_num(server_info);
+	pthread_mutex_unlock(&client.server_list_lock);
 	freeaddrinfo(gai);
 	gai = NULL;
 
@@ -506,6 +467,7 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 		if (_dns_client_add_to_group(DNS_SERVER_GROUP_DEFAULT, server_info) != 0) {
 			tlog(TLOG_ERROR, "add server %s to default group failed.", server_ip);
 			_dns_client_server_info_remove(server_info);
+			dns_client_server_info_release(server_info);
 			return -1;
 		}
 	}
@@ -516,14 +478,11 @@ int _dns_client_server_add(const char *server_ip, const char *server_host, int p
 
 	tlog(TLOG_INFO, "add server %s:%d%s, type: %s", server_ip, port, ifname,
 		 _dns_server_get_type_string(server_info->type));
+	dns_client_server_info_release(server_info);
 
 	return 0;
 errout:
 	if (server_info) {
-		if (server_info->ping_host) {
-			fast_ping_stop(server_info->ping_host);
-		}
-
 		pthread_mutex_destroy(&server_info->lock);
 		free(server_info);
 	}
@@ -570,15 +529,6 @@ const char *_dns_server_get_type_string(dns_server_type_t type)
 
 void _dns_client_server_close(struct dns_server_info *server_info)
 {
-	/* stop ping task */
-	if (server_info->ping_host) {
-		if (fast_ping_stop(server_info->ping_host) != 0) {
-			tlog(TLOG_ERROR, "stop ping failed.\n");
-		}
-
-		server_info->ping_host = NULL;
-	}
-
 	_dns_client_close_socket(server_info);
 
 	if (server_info->ssl_session) {
@@ -612,40 +562,43 @@ void _dns_client_server_remove_all(void)
 	}
 }
 
-/* remove single server */
-static int _dns_client_server_remove(const char *server_ip, int port, dns_server_type_t server_type)
+/* Keep servers referenced until the worker has consumed the epoll batch. */
+void _dns_client_retire_servers(void)
 {
-	struct dns_server_info *server_info = NULL;
-	struct dns_server_info *tmp = NULL;
-	LIST_HEAD(free_list);
-
-	/* find server and remove */
+	struct dns_server_info *server, *tmp;
+	LIST_HEAD(retired);
 	pthread_mutex_lock(&client.server_list_lock);
-	list_for_each_entry_safe(server_info, tmp, &client.dns_server_list, list)
+	list_splice_init(&client.retired_servers, &retired);
+	pthread_mutex_unlock(&client.server_list_lock);
+	list_for_each_entry_safe(server, tmp, &retired, list)
 	{
-		if (server_info->port != port || server_info->type != server_type) {
+		list_del_init(&server->list);
+		_dns_client_server_close(server);
+		dns_client_server_info_release(server);
+	}
+}
+
+static int _dns_client_server_remove(const char *ip, int port, dns_server_type_t type)
+{
+	struct dns_server_info *server, *tmp;
+	int removed = 0;
+	pthread_mutex_lock(&client.server_list_lock);
+	list_for_each_entry_safe(server, tmp, &client.dns_server_list, list)
+	{
+		if (server->port != port || server->type != type || (strcmp(server->ip, ip) != 0 && strcmp(server->host, ip) != 0)) {
 			continue;
 		}
-
-		if (strncmp(server_info->ip, server_ip, DNS_HOSTNAME_LEN) != 0) {
-			continue;
-		}
-
-		list_add(&server_info->check_list, &free_list);
-		dns_client_server_info_get(server_info);
-		return 0;
+		atomic_set(&server->retired, 1);
+		_dns_client_remove_server_from_groups(server);
+		_dns_server_dec_server_num(server);
+		list_move_tail(&server->list, &client.retired_servers);
+		removed = 1;
 	}
 	pthread_mutex_unlock(&client.server_list_lock);
-
-	list_for_each_entry_safe(server_info, tmp, &free_list, check_list)
-	{
-		list_del_init(&server_info->check_list);
-		_dns_client_remove_server_from_groups(server_info);
-		_dns_client_server_info_remove(server_info);
-		dns_client_server_info_release(server_info);
+	if (removed) {
+		_dns_client_do_wakeup_event();
 	}
-
-	return -1;
+	return removed ? 0 : -1;
 }
 
 void _dns_client_check_servers(void)
@@ -685,7 +638,12 @@ int dns_client_add_server(const char *server_ip, int port, dns_server_type_t ser
 
 int dns_client_remove_server(const char *server_ip, int port, dns_server_type_t server_type)
 {
-	return _dns_client_server_remove(server_ip, port, server_type);
+	if (server_ip == NULL) {
+		return -1;
+	}
+	int pending = _dns_client_remove_pending_server(server_ip, port, server_type);
+	int ret = _dns_client_server_remove(server_ip, port, server_type);
+	return pending ? 0 : ret;
 }
 
 int dns_server_num(void)

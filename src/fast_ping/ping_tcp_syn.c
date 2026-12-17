@@ -548,7 +548,7 @@ int _fast_ping_sendping_tcp_syn(struct ping_host_struct *ping_host)
 	}
 
 	/* Send SYN packet */
-	gettimeofday(&ping_host->last, NULL);
+	_fast_ping_gettime(&ping_host->last);
 	struct sockaddr_storage dest_addr;
 	memcpy(&dest_addr, &ping_host->addr, ping_host->addr_len);
 

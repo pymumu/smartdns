@@ -101,9 +101,6 @@ _dns_server_process_dns64_callback(struct dns_request *request, struct dns_reque
 {
 	unsigned long bucket = 0;
 	struct dns_ip_address *addr_map = NULL;
-	struct hlist_node *tmp = NULL;
-	uint32_t key = 0;
-	int addr_len = 0;
 
 	if (request->has_ip == 1) {
 		if (memcmp(request->ip_addr, request->conf->dns_dns64.prefix, 12) != 0) {
@@ -145,43 +142,22 @@ _dns_server_process_dns64_callback(struct dns_request *request, struct dns_reque
 		request->has_soa = 0;
 	}
 
-	pthread_mutex_lock(&request->ip_map_lock);
-	hash_for_each_safe(request->ip_map, bucket, tmp, addr_map, node)
-	{
-		hash_del(&addr_map->node);
-		free(addr_map);
-	}
-	pthread_mutex_unlock(&request->ip_map_lock);
+	_dns_ip_address_clear(request);
 
 	pthread_mutex_lock(&child_request->ip_map_lock);
-	hash_for_each_safe(child_request->ip_map, bucket, tmp, addr_map, node)
+	hash_for_each(child_request->ip_map, bucket, addr_map, node)
 	{
-		struct dns_ip_address *new_addr_map = NULL;
-
-		if (addr_map->addr_type == DNS_T_A) {
-			addr_len = DNS_RR_A_LEN;
-		} else {
+		if (addr_map->addr_type != DNS_T_A) {
 			continue;
 		}
-
-		new_addr_map = zalloc(1, sizeof(struct dns_ip_address));
-		if (new_addr_map == NULL) {
-			tlog(TLOG_ERROR, "malloc failed.\n");
+		struct dns_ip_address translated = *addr_map;
+		translated.addr_type = DNS_T_AAAA;
+		memcpy(translated.ip_addr, request->conf->dns_dns64.prefix, 12);
+		memcpy(translated.ip_addr + 12, addr_map->ip_addr, DNS_RR_A_LEN);
+		if (_dns_ip_address_copy(request, &translated) != 0) {
 			pthread_mutex_unlock(&child_request->ip_map_lock);
 			return DNS_CHILD_POST_FAIL;
 		}
-
-		new_addr_map->addr_type = DNS_T_AAAA;
-		addr_len = DNS_RR_AAAA_LEN;
-		memcpy(new_addr_map->ip_addr, request->conf->dns_dns64.prefix, 16);
-		memcpy(new_addr_map->ip_addr + 12, addr_map->ip_addr, 4);
-
-		new_addr_map->ping_time = addr_map->ping_time;
-		key = jhash(new_addr_map->ip_addr, addr_len, 0);
-		key = jhash(&new_addr_map->addr_type, sizeof(new_addr_map->addr_type), key);
-		pthread_mutex_lock(&request->ip_map_lock);
-		hash_add(request->ip_map, &new_addr_map->node, key);
-		pthread_mutex_unlock(&request->ip_map_lock);
 	}
 	pthread_mutex_unlock(&child_request->ip_map_lock);
 
@@ -191,6 +167,13 @@ _dns_server_process_dns64_callback(struct dns_request *request, struct dns_reque
 
 	return DNS_CHILD_POST_SKIP;
 }
+
+#ifdef TEST
+DNS_CHILD_POST_RESULT dns_server_test_dns64_translate(struct dns_request *request, struct dns_request *child)
+{
+	return _dns_server_process_dns64_callback(request, child, 0);
+}
+#endif
 
 int _dns_server_process_dns64(struct dns_request *request)
 {
@@ -213,10 +196,10 @@ int _dns_server_process_dns64(struct dns_request *request)
 
 	request->dualstack_selection = 0;
 	child_request->prefetch_flags |= PREFETCH_FLAGS_NO_DUALSTACK;
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	int ret = _dns_server_do_query(child_request, 0);
 	if (ret != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		tlog(TLOG_ERROR, "do query %s type %d failed.\n", request->domain, request->qtype);
 		goto errout;
 	}

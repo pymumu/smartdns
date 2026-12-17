@@ -392,16 +392,13 @@ int _dns_client_send_packet(struct dns_query_struct *query, void *packet, int le
 			prohibit_time = 5;
 		}
 
-		/* fallback group exists, use fallback group */
-		if (atomic_read(&query->retry_count) == 1) {
-			struct dns_server_group *fallback_server_group = _dns_client_get_group("fallback");
-			if (fallback_server_group != NULL) {
-				query->server_group = fallback_server_group;
-			}
-		}
-
 		pthread_mutex_lock(&client.server_list_lock);
-		list_for_each_entry_safe(group_member, tmp, &query->server_group->head, list)
+		struct dns_server_group *group = _dns_client_get_query_group(query);
+		if (group == NULL) {
+			pthread_mutex_unlock(&client.server_list_lock);
+			break;
+		}
+		list_for_each_entry_safe(group_member, tmp, &group->head, list)
 		{
 			server_info = group_member->server;
 
@@ -495,11 +492,17 @@ int dns_client_query(const char *domain, int qtype, dns_client_callback callback
 	query->qtype = qtype;
 	query->send_tick = 0;
 	query->has_result = 0;
-	query->server_group = _dns_client_get_dnsserver_group(group_name);
-	if (query->server_group == NULL) {
+	pthread_mutex_lock(&client.server_list_lock);
+	struct dns_server_group *group = _dns_client_get_dnsserver_group(group_name);
+	if (group == NULL) {
+		pthread_mutex_unlock(&client.server_list_lock);
 		tlog(TLOG_ERROR, "get dns server group %s failed.", group_name);
 		goto errout;
 	}
+
+	safe_strncpy(query->server_group_name, group_name != NULL ? group_name : group->group_name,
+				 sizeof(query->server_group_name));
+	pthread_mutex_unlock(&client.server_list_lock);
 
 	query->conf = dns_server_get_rule_group(options->conf_group_name);
 	if (query->conf == NULL) {
@@ -538,7 +541,7 @@ int dns_client_query(const char *domain, int qtype, dns_client_callback callback
 	pthread_mutex_unlock(&client.domain_map_lock);
 
 	tlog(TLOG_INFO, "request: %s, qtype: %d, id: %d, group: %s", domain, qtype, query->sid,
-		 query->server_group->group_name);
+		 query->server_group_name);
 	_dns_client_query_release(query);
 
 	return 0;
@@ -614,6 +617,7 @@ static void *_dns_client_work(void *arg)
 	expect_time = now + sleep;
 
 	while (atomic_read(&client.run)) {
+		_dns_client_retire_servers();
 		now = get_tick_count();
 
 		if (now >= expect_time) {
@@ -663,10 +667,13 @@ static void *_dns_client_work(void *arg)
 				continue;
 			}
 
-			_dns_client_process(server_info, event, now);
+			if (!atomic_read(&server_info->retired)) {
+				_dns_client_process(server_info, event, now);
+			}
 		}
 	}
 
+	_dns_client_retire_servers();
 	close(client.epoll_fd);
 	client.epoll_fd = -1;
 
@@ -702,6 +709,7 @@ int dns_client_init(void)
 
 	pthread_mutex_init(&client.server_list_lock, NULL);
 	INIT_LIST_HEAD(&client.dns_server_list);
+	INIT_LIST_HEAD(&client.retired_servers);
 
 	pthread_mutex_init(&client.domain_map_lock, NULL);
 	hash_init(client.domain_map);
@@ -718,7 +726,6 @@ int dns_client_init(void)
 		goto errout;
 	}
 
-	client.default_group = _dns_client_get_group(DNS_SERVER_GROUP_DEFAULT);
 	client.epoll_fd = epollfd;
 	atomic_set(&client.run, 1);
 

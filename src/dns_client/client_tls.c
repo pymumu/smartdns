@@ -1170,8 +1170,14 @@ int _dns_client_process_tls(struct dns_server_info *server_info, struct epoll_ev
 
 	/* Check if HTTPS server negotiated HTTP/2 */
 	if (server_info->type == DNS_SERVER_HTTPS && strncmp(server_info->alpn_selected, "h2", sizeof("h2")) == 0) {
-		/* HTTP/2 processing */
-		if (_dns_client_process_http2(server_info, event, now) != 0) {
+		ret = _dns_client_process_http2(server_info, event, now);
+		if (ret > 0) {
+			pthread_mutex_lock(&client.server_list_lock);
+			_dns_client_close_socket_ext(server_info, 1);
+			ret = atomic_read(&server_info->retired) ? -1 : _dns_client_create_socket(server_info);
+			pthread_mutex_unlock(&client.server_list_lock);
+		}
+		if (ret < 0) {
 			goto errout;
 		}
 		return 0;

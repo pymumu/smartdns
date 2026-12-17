@@ -216,6 +216,7 @@ struct dns_server_conn_tls_client {
 	struct dns_server_conn_tcp_client tcp;
 	SSL *ssl;
 	int ssl_want_write;
+	int handshaking;
 	pthread_mutex_t ssl_lock;
 	void *http2_ctx;
 	char alpn_selected[32];
@@ -230,11 +231,13 @@ struct dns_ip_address {
 	dns_type_t addr_type;
 	char cname[DNS_MAX_CNAME_LEN];
 	unsigned char ip_addr[DNS_RR_AAAA_LEN];
+	int ip_rule_cname_replacement;
 };
 
 struct dns_request_pending_list {
-	pthread_mutex_t request_list_lock;
+	unsigned long created;
 	unsigned short qtype;
+	unsigned char edns0_do;
 	char domain[DNS_MAX_CNAME_LEN];
 	uint32_t server_flags;
 	char dns_group_name[DNS_GROUP_NAME_LEN];
@@ -309,6 +312,7 @@ struct dns_request {
 	unsigned short ss_family;
 	char remote_server_fail;
 	char skip_qtype_soa;
+	char blocked_by_address_rule;
 	union {
 		struct sockaddr_in in;
 		struct sockaddr_in6 in6;
@@ -320,6 +324,8 @@ struct dns_request {
 	int has_ecs;
 	struct dns_opt_ecs ecs;
 	int edns0_do;
+	int has_tcp_keepalive;
+	unsigned short tcp_keepalive_timeout;
 
 	struct list_head https_svcb_list;
 
@@ -367,7 +373,7 @@ struct dns_request {
 	 */
 	int passthrough;
 
-	int request_wait;
+	int request_wait; /* Protected by ip_map_lock. */
 	int prefetch;
 	int prefetch_flags;
 
@@ -401,9 +407,12 @@ struct dns_request {
 	int no_cache;
 	int no_ipalias;
 	int no_ip_rule_cname;
-	char ip_rule_cname[DNS_MAX_CNAME_LEN];
-	unsigned char ip_rule_cname_originals[MAX_IP_NUM][DNS_RR_AAAA_LEN];
+	struct {
+		const char *target;
+		unsigned char ip[DNS_RR_AAAA_LEN];
+	} ip_rule_cname_originals[MAX_IP_NUM];
 	int ip_rule_cname_original_count;
+	atomic_t ip_rule_cname_wait;
 
 	int has_cname_loop;
 
@@ -429,6 +438,7 @@ struct dns_server {
 	pthread_mutex_t request_list_lock;
 	struct list_head request_list;
 	atomic_t request_num;
+	atomic_t tls_handshaking_num;
 
 	DECLARE_HASHTABLE(request_pending, 12);
 	pthread_mutex_t request_pending_lock;

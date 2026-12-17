@@ -38,6 +38,8 @@ int _dns_client_add_to_group_pending(const char *group_name, const char *server_
 									 dns_server_type_t server_type, const struct client_dns_server_flags *flags,
 									 int is_pending);
 
+int _dns_client_remove_pending_server(const char *host, int port, dns_server_type_t type);
+
 void _dns_client_remove_all_pending_servers(void);
 
 void _dns_client_add_pending_servers(void);

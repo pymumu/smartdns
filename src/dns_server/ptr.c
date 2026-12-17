@@ -17,6 +17,7 @@
  */
 
 #include "ptr.h"
+#include "../dns_conf/host_file.h"
 #include "context.h"
 #include "dns_server.h"
 #include "local_addr.h"
@@ -139,10 +140,23 @@ errout:
 	return -1;
 }
 
+static int _dns_hex_to_int(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
 static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *addr, int *addr_len, int max_addr_len)
 {
 	int high, low;
-	char *endptr = NULL;
 
 	if (arpa == NULL || addr == NULL || addr_len == NULL || max_addr_len < 4) {
 		return -1;
@@ -159,22 +173,22 @@ static int _dns_server_parser_addr_from_apra(const char *arpa, unsigned char *ad
 	}
 
 	for (int i = 15; i >= 0; i--) {
-		low = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || *endptr != '.' || *endptr == '\0') {
+		low = _dns_hex_to_int(arpa[0]);
+		if (low < 0 || arpa[1] != '.') {
 			return -1;
 		}
+		arpa += 2;
 
-		arpa = endptr + 1;
-		high = strtol(arpa, &endptr, 16);
-		if (endptr == NULL || *endptr != '.' || *endptr == '\0') {
+		high = _dns_hex_to_int(arpa[0]);
+		if (high < 0 || arpa[1] != '.') {
 			return -1;
 		}
+		arpa += 2;
 
-		arpa = endptr + 1;
-		addr[i] = (high << 4) | low;
+		addr[i] = (unsigned char)((high << 4) | low);
 	}
 
-	if (strstr(arpa, "ip6.arpa") == NULL) {
+	if (strcasecmp(arpa, "ip6.arpa") != 0 && strcasecmp(arpa, "ip6.arpa.") != 0) {
 		return -1;
 	}
 
@@ -199,28 +213,20 @@ int _dns_server_process_ptr_query(struct dns_request *request)
 
 int _dns_server_process_ptrs(struct dns_request *request)
 {
-	uint32_t key = 0;
+	uint32_t key = hash_string(request->domain);
 	struct dns_ptr *ptr = NULL;
-	struct dns_ptr *ptr_tmp = NULL;
-	key = hash_string(request->domain);
-	hash_for_each_possible(dns_ptr_table.ptr, ptr_tmp, node, key)
+
+	pthread_rwlock_rdlock(&dns_hosts_lock);
+	hash_for_each_possible(dns_ptr_table.ptr, ptr, node, key)
 	{
-		if (strncmp(ptr_tmp->ptr_domain, request->domain, DNS_MAX_PTR_LEN) != 0) {
-			continue;
+		if (strncmp(ptr->ptr_domain, request->domain, DNS_MAX_PTR_LEN) == 0) {
+			request->has_ptr = 1;
+			safe_strncpy(request->ptr_hostname, ptr->hostname, DNS_MAX_CNAME_LEN);
+			pthread_rwlock_unlock(&dns_hosts_lock);
+			return 0;
 		}
-
-		ptr = ptr_tmp;
-		break;
 	}
-
-	if (ptr == NULL) {
-		goto errout;
-	}
-
-	request->has_ptr = 1;
-	safe_strncpy(request->ptr_hostname, ptr->hostname, DNS_MAX_CNAME_LEN);
-	return 0;
-errout:
+	pthread_rwlock_unlock(&dns_hosts_lock);
 	return -1;
 }
 

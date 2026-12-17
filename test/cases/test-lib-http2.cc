@@ -165,6 +165,7 @@ TEST_F(LIBHTTP2, HpackRejectsInvalidHuffmanPadding)
 	const uint8_t valid_block[] = {0x00, 0x01, 'x', 0x81, 0x1f};
 	const uint8_t zero_padding_block[] = {0x00, 0x01, 'x', 0x81, 0x18};
 	const uint8_t long_padding_block[] = {0x00, 0x01, 'x', 0x82, 0x1f, 0xff};
+	const uint8_t cut_off_code_block[] = {0x00, 0x01, 'x', 0x82, 0xff, 0xff};
 	struct hpack_context hpack;
 	int count = 0;
 
@@ -174,6 +175,8 @@ TEST_F(LIBHTTP2, HpackRejectsInvalidHuffmanPadding)
 	EXPECT_LT(hpack_decode_headers(&hpack, zero_padding_block, sizeof(zero_padding_block), HpackCountHeader, &count),
 			  0);
 	EXPECT_LT(hpack_decode_headers(&hpack, long_padding_block, sizeof(long_padding_block), HpackCountHeader, &count),
+			  0);
+	EXPECT_LT(hpack_decode_headers(&hpack, cut_off_code_block, sizeof(cut_off_code_block), HpackCountHeader, &count),
 			  0);
 	EXPECT_EQ(count, 1);
 	hpack_free_context(&hpack);
@@ -573,7 +576,7 @@ TEST_F(LIBHTTP2, DisconnectStopsAllBioCalls)
 	http2_ctx_close(ctx);
 }
 
-TEST_F(LIBHTTP2, ServerRejectsEnablePushSetting)
+TEST_F(LIBHTTP2, EnablePushSettingIsValidatedBySenderRole)
 {
 	struct http2_ctx *ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
 	ASSERT_NE(ctx, nullptr);
@@ -586,8 +589,112 @@ TEST_F(LIBHTTP2, ServerRejectsEnablePushSetting)
 	};
 	WriteClientFrame(0x04, 0, 0, settings_enable_push, sizeof(settings_enable_push));
 
-	EXPECT_EQ(http2_ctx_handshake(ctx), HTTP2_ERR_PROTOCOL);
+	EXPECT_EQ(http2_ctx_handshake(ctx), 1);
+	http2_ctx_close(ctx);
 
+	uint8_t buf[256];
+	ASSERT_GT(read(client_sock, buf, sizeof(buf)), 0);
+	ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	ASSERT_NE(ctx, nullptr);
+	const uint8_t settings_disable_push[] = {0, 2, 0, 0, 0, 0};
+	WriteServerFrame(0x04, 0, 0, settings_disable_push, sizeof(settings_disable_push));
+	EXPECT_EQ(http2_ctx_handshake(ctx), 1);
+	WriteServerFrame(0x04, 0, 0, settings_enable_push, sizeof(settings_enable_push));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_PROTOCOL);
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, HeaderTableSizeChangesPrefixNextHeaderBlock)
+{
+	auto *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	StartClientWithServerSettings(ctx);
+
+	const uint8_t shrink[] = {0, 1, 0, 0, 0, 0};
+	const uint8_t grow[] = {0, 1, 0, 0, 0x10, 0};
+	WriteServerFrame(0x04, 0, 0, shrink, sizeof(shrink));
+	WriteServerFrame(0x04, 0, 0, grow, sizeof(grow));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_EAGAIN);
+	uint8_t buf[256];
+	ASSERT_GT(read(server_sock, buf, sizeof(buf)), 0);
+
+	struct hpack_context decoder;
+	hpack_init_context(&decoder);
+	const uint8_t updates[] = {0x20, 0x3f, 0xe1, 0x1f}; /* 0, then 4096 */
+	for (int i = 0; i < 2; i++) {
+		auto *stream = http2_stream_new(ctx);
+		ASSERT_NE(stream, nullptr);
+		ASSERT_EQ(http2_stream_set_request(stream, "GET", "/", "http", NULL), 0);
+		ssize_t len = read(server_sock, buf, sizeof(buf));
+		ASSERT_GT(len, 9);
+		ASSERT_EQ(buf[3], 0x01);
+		if (i == 0) {
+			ASSERT_GT(len, 9 + (ssize_t)sizeof(updates));
+			EXPECT_EQ(memcmp(buf + 9, updates, sizeof(updates)), 0);
+		} else {
+			EXPECT_EQ(buf[9], 0x82); /* :method: GET */
+		}
+		int count = 0;
+		EXPECT_EQ(hpack_decode_headers(&decoder, buf + 9, len - 9, HpackCountHeader, &count), 0);
+		EXPECT_EQ(count, 4);
+		http2_stream_close(stream);
+		ASSERT_EQ(read(server_sock, buf, sizeof(buf)), 13); /* RST_STREAM */
+	}
+	hpack_free_context(&decoder);
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, RejectedHeadersLeaveEncoderTableUnchanged)
+{
+	auto *ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(ctx, nullptr);
+	const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+	ASSERT_EQ(write(client_sock, preface, sizeof(preface) - 1), (ssize_t)sizeof(preface) - 1);
+	const uint8_t settings[] = {0, 1, 0, 0, 0, 64, 0, 6, 0, 0, 0, 64};
+	WriteClientFrame(0x04, 0, 0, settings, sizeof(settings));
+	ASSERT_EQ(http2_ctx_handshake(ctx), 1);
+	uint8_t buf[256];
+	ASSERT_GT(read(client_sock, buf, sizeof(buf)), 0);
+
+	const uint8_t request[] = {0x82, 0x84, 0x86};
+	WriteClientFrame(0x01, 0x05, 1, request, sizeof(request));
+	auto *first = http2_ctx_accept_stream(ctx);
+	ASSERT_NE(first, nullptr);
+	const struct http2_header_pair headers[] = {{"x-kept", "value"}, {"x-new", "new-value"}};
+	ASSERT_EQ(http2_stream_set_response(first, 200, headers, 1), 0);
+	ssize_t len = read(client_sock, buf, sizeof(buf));
+	ASSERT_GT(len, 9);
+	struct hpack_context decoder;
+	hpack_init_context(&decoder);
+	int count = 0;
+	ASSERT_EQ(hpack_decode_headers(&decoder, buf + 9, len - 9, HpackCountHeader, &count), 0);
+	EXPECT_EQ(count, 2);
+
+	WriteClientFrame(0x01, 0x05, 3, request, sizeof(request));
+	auto *second = http2_ctx_accept_stream(ctx);
+	ASSERT_NE(second, nullptr);
+	const std::string large(100, 'x');
+	const struct http2_header_pair rejected[] = {headers[1], {"x-large", large.c_str()}};
+	EXPECT_LT(http2_stream_set_response(second, 200, rejected, 2), 0);
+	EXPECT_EQ(read(client_sock, buf, sizeof(buf)), -1);
+	EXPECT_EQ(errno, EAGAIN);
+
+	WriteClientFrame(0x01, 0x05, 5, request, sizeof(request));
+	auto *third = http2_ctx_accept_stream(ctx);
+	ASSERT_NE(third, nullptr);
+	ASSERT_EQ(http2_stream_set_response(third, 200, headers, 2), 0);
+	len = read(client_sock, buf, sizeof(buf));
+	ASSERT_GT(len, 11);
+	ASSERT_EQ(buf[3], 0x01);
+	EXPECT_EQ(buf[10], 0xbe); /* The rejected block did not evict x-kept. */
+	count = 0;
+	EXPECT_EQ(hpack_decode_headers(&decoder, buf + 9, len - 9, HpackCountHeader, &count), 0);
+	EXPECT_EQ(count, 3);
+	ASSERT_NE(decoder.dynamic_table, nullptr);
+	EXPECT_STREQ(decoder.dynamic_table->name, "x-new");
+	hpack_free_context(&decoder);
+	http2_stream_close(first);
+	http2_stream_close(second);
+	http2_stream_close(third);
 	http2_ctx_close(ctx);
 }
 
@@ -1214,6 +1321,89 @@ TEST_F(LIBHTTP2, PollReturnsResponseBeforeGoawayEof)
 	http2_ctx_close(ctx);
 }
 
+TEST_F(LIBHTTP2, GoawayKeepsStreamsThroughLastStreamId)
+{
+	auto *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	StartClientWithServerSettings(ctx);
+	auto *first = http2_stream_new(ctx);
+	auto *second = http2_stream_new(ctx);
+	auto *third = http2_stream_new(ctx);
+	for (auto *stream : {first, second, third}) {
+		ASSERT_NE(stream, nullptr);
+		ASSERT_EQ(http2_stream_set_request(stream, "POST", "/dns-query", NULL, NULL), 0);
+	}
+
+	uint8_t buf[32];
+	const uint8_t goaway[] = {0x80, 0, 0, 3, 0, 0, 0, 0};
+	WriteServerFrame(0x07, 0, 0, goaway, sizeof(goaway));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_EAGAIN);
+	EXPECT_FALSE(http2_ctx_is_closed(ctx));
+	EXPECT_EQ(http2_stream_new(ctx), nullptr);
+	EXPECT_EQ(errno, ECONNRESET);
+	EXPECT_EQ(http2_stream_read_body(third, buf, sizeof(buf)), -1);
+	EXPECT_EQ(errno, ECONNRESET);
+	EXPECT_FALSE(http2_stream_is_end(second));
+
+	const uint8_t final_goaway[] = {0, 0, 0, 1, 0, 0, 0, 0};
+	WriteServerFrame(0x07, 0, 0, final_goaway, sizeof(final_goaway));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_EAGAIN);
+	EXPECT_EQ(http2_stream_read_body(second, buf, sizeof(buf)), -1);
+	EXPECT_EQ(errno, ECONNRESET);
+
+	const uint8_t body[] = {'d', 'n', 's'};
+	EXPECT_EQ(http2_stream_write_body(first, body, sizeof(body), 1), (int)sizeof(body));
+	const uint8_t headers[] = {0x88}; /* :status: 200 */
+	WriteServerFrame(0x01, 0x04, 1, headers, sizeof(headers));
+	WriteServerFrame(0x00, 0x01, 1, body, sizeof(body));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_EAGAIN);
+	ASSERT_EQ(http2_stream_read_body(first, buf, sizeof(buf)), (int)sizeof(body));
+	EXPECT_EQ(memcmp(buf, body, sizeof(body)), 0);
+
+	for (auto *stream : {first, second, third}) {
+		http2_stream_close(stream);
+	}
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, PaddedDataStripsPaddingAndCreditsEntireFrame)
+{
+	auto *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	StartClientWithServerSettings(ctx);
+	auto *stream = http2_stream_new(ctx);
+	ASSERT_NE(stream, nullptr);
+	uint8_t buf[256];
+	ASSERT_GT(read(server_sock, buf, sizeof(buf)), 0);
+
+	const uint8_t headers[] = {0x88, 0x0f, 0x0d, 0x01, '3'}; /* 200, content-length: 3 */
+	const uint8_t body[] = {2, 'd', 'n', 0, 0};
+	const uint8_t tail[] = {'s'};
+	const uint8_t padding[] = {2, 0, 0};
+	WriteServerFrame(0x01, 0x04, 1, headers, sizeof(headers));
+	WriteServerFrame(0x00, 0x08, 1, body, sizeof(body));
+	WriteServerFrame(0x00, 0, 1, tail, sizeof(tail));
+	WriteServerFrame(0x00, 0x09, 1, padding, sizeof(padding));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_EAGAIN);
+	ASSERT_EQ(http2_stream_read_body(stream, buf, sizeof(buf)), 3);
+	EXPECT_EQ(memcmp(buf, "dns", 3), 0);
+	EXPECT_EQ(http2_stream_read_body(stream, buf, sizeof(buf)), 0);
+	ASSERT_EQ(read(server_sock, buf, sizeof(buf)), 65);
+	const uint8_t increments[] = {5, 5, 1, 1, 3};
+	for (size_t i = 0; i < sizeof(increments); i++) {
+		EXPECT_EQ(buf[13 * i + 3], 0x08);
+		EXPECT_EQ(buf[13 * i + 8], i % 2);
+		EXPECT_EQ(buf[13 * i + 12], increments[i]);
+	}
+	http2_stream_close(stream);
+	stream = http2_stream_new(ctx);
+	ASSERT_NE(stream, nullptr);
+	const uint8_t invalid_padding[] = {2, 0};
+	WriteServerFrame(0x01, 0x04, 3, headers, sizeof(headers));
+	WriteServerFrame(0x00, 0x08, 3, invalid_padding, sizeof(invalid_padding));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_PROTOCOL);
+	http2_stream_close(stream);
+	http2_ctx_close(ctx);
+}
+
 TEST_F(LIBHTTP2, RequestHostHeaderOverridesAuthority)
 {
 	struct http2_ctx *client_ctx = http2_ctx_client_new("1.1.1.1", bio_read, bio_write, &client_sock, NULL);
@@ -1411,6 +1601,49 @@ TEST_F(LIBHTTP2, WindowUpdateZeroIncrementFailsProtocol)
 	http2_ctx_close(ctx);
 }
 
+TEST_F(LIBHTTP2, InvalidStreamWindowUpdatesResetOnlyAffectedStreams)
+{
+	auto *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	StartClientWithServerSettings(ctx);
+	auto *zero = http2_stream_new(ctx);
+	auto *overflow = http2_stream_new(ctx);
+	auto *sibling = http2_stream_new(ctx);
+	for (auto *stream : {zero, overflow, sibling}) {
+		ASSERT_NE(stream, nullptr);
+		ASSERT_EQ(http2_stream_set_request(stream, "GET", "/", NULL, NULL), 0);
+	}
+	uint8_t buf[256];
+	ASSERT_GT(read(server_sock, buf, sizeof(buf)), 0);
+
+	const uint8_t zero_increment[] = {0, 0, 0, 0};
+	const uint8_t max_increment[] = {0x7f, 0xff, 0xff, 0xff};
+	WriteServerFrame(0x08, 0, 1, zero_increment, sizeof(zero_increment));
+	WriteServerFrame(0x08, 0, 3, max_increment, sizeof(max_increment));
+	const uint8_t headers[] = {0x88}; /* :status: 200 */
+	const uint8_t body[] = {'x'};
+	WriteServerFrame(0x01, 0x04, 5, headers, sizeof(headers));
+	WriteServerFrame(0x00, 0x01, 5, body, sizeof(body));
+	EXPECT_EQ(http2_ctx_poll(ctx, NULL, 0, NULL), HTTP2_ERR_EAGAIN);
+	for (auto *stream : {zero, overflow}) {
+		EXPECT_EQ(http2_stream_read_body(stream, buf, sizeof(buf)), -1);
+		EXPECT_EQ(errno, EPROTO);
+	}
+	ASSERT_EQ(http2_stream_read_body(sibling, buf, sizeof(buf)), 1);
+	EXPECT_EQ(buf[0], 'x');
+	ASSERT_EQ(read(server_sock, buf, sizeof(buf)), 39);
+	EXPECT_EQ(buf[3], 0x03);
+	EXPECT_EQ(buf[8], 1);
+	EXPECT_EQ(buf[12], 1); /* PROTOCOL_ERROR */
+	EXPECT_EQ(buf[16], 0x03);
+	EXPECT_EQ(buf[21], 3);
+	EXPECT_EQ(buf[25], 3); /* FLOW_CONTROL_ERROR */
+
+	for (auto *stream : {zero, overflow, sibling}) {
+		http2_stream_close(stream);
+	}
+	http2_ctx_close(ctx);
+}
+
 TEST_F(LIBHTTP2, RstStreamOnConnectionStreamFailsProtocol)
 {
 	struct http2_ctx *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
@@ -1494,6 +1727,75 @@ TEST_F(LIBHTTP2, DataAfterLocallyClosedStreamDoesNotFailConnection)
 	EXPECT_EQ(http2_stream_get_status(next_stream), 200);
 
 	http2_stream_close(next_stream);
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, OversizedBodyReturnsConnectionCreditAndReleasesSlot)
+{
+	struct http2_settings settings = {};
+	settings.max_concurrent_streams = 1;
+	settings.recv_body_limit = 4;
+	auto *ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &settings);
+	ASSERT_NE(ctx, nullptr);
+
+	const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+	ASSERT_EQ(write(client_sock, preface, sizeof(preface) - 1), sizeof(preface) - 1);
+	WriteClientFrame(0x04, 0, 0, nullptr, 0);
+	ASSERT_EQ(http2_ctx_handshake(ctx), 1);
+	uint8_t output[128];
+	ASSERT_GT(read(client_sock, output, sizeof(output)), 0); // Drain SETTINGS and ACK.
+
+	const uint8_t headers[] = {0x83, 0x84, 0x86}; // POST / over HTTP.
+	const uint8_t body[] = {1, 2, 3, 4};
+	WriteClientFrame(0x01, 0x04, 1, headers, sizeof(headers));
+	WriteClientFrame(0x00, 0, 1, body, 1);
+	ASSERT_EQ(http2_ctx_poll(ctx, nullptr, 0, nullptr), HTTP2_ERR_EAGAIN);
+	ASSERT_EQ(read(client_sock, output, sizeof(output)), 26); // Two WINDOW_UPDATEs.
+
+	WriteClientFrame(0x00, 0, 1, body, sizeof(body));
+	WriteClientFrame(0x00, 0x01, 1, body, 2); // DATA already in flight when reset.
+	WriteClientFrame(0x01, 0x05, 3, headers, sizeof(headers));
+	auto *stream = http2_ctx_accept_stream(ctx);
+	ASSERT_EQ(http2_stream_get_id(stream), 3);
+	const uint8_t expected[] = {
+		0, 0, 4, 0x03, 0, 0, 0, 0, 1, 0, 0, 0, 11, // RST_STREAM, ENHANCE_YOUR_CALM
+		0, 0, 4, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 4,  // Connection WINDOW_UPDATE
+		0, 0, 4, 0x03, 0, 0, 0, 0, 1, 0, 0, 0, 5,  // RST_STREAM, STREAM_CLOSED
+		0, 0, 4, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 2,  // Connection WINDOW_UPDATE
+	};
+	ASSERT_EQ(read(client_sock, output, sizeof(output)), sizeof(expected));
+	EXPECT_EQ(memcmp(output, expected, sizeof(expected)), 0);
+
+	http2_stream_close(stream);
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, ContentLengthResetReleasesSlotForNextRequest)
+{
+	struct http2_settings settings = {};
+	settings.max_concurrent_streams = 1;
+	auto *ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &settings);
+	ASSERT_NE(ctx, nullptr);
+
+	const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+	ASSERT_EQ(write(client_sock, preface, sizeof(preface) - 1), sizeof(preface) - 1);
+	WriteClientFrame(0x04, 0, 0, nullptr, 0);
+	ASSERT_EQ(http2_ctx_handshake(ctx), 1);
+
+	const uint8_t headers[] = {
+		0x83, 0x84, 0x86,     // POST / over HTTP
+		0x0f, 0x0d, 0x01, '4' // content-length: 4
+	};
+	const uint8_t body[] = {1, 2};
+	WriteClientFrame(0x01, 0x05, 1, headers, sizeof(headers)); // Missing body.
+	WriteClientFrame(0x01, 0x04, 3, headers, sizeof(headers));
+	WriteClientFrame(0x00, 0, 3, body, 1);
+	WriteClientFrame(0x00, 0x01, 3, body, sizeof(body)); // Short body.
+	WriteClientFrame(0x01, 0x05, 5, headers, 3);
+
+	auto *stream = http2_ctx_accept_stream(ctx);
+	ASSERT_EQ(http2_stream_get_id(stream), 5);
+	http2_stream_close(stream);
 	http2_ctx_close(ctx);
 }
 
@@ -2122,8 +2424,10 @@ TEST_F(LIBHTTP2, ServerLoopTerminationOnDisconnect)
 		ASSERT_NE(stream, nullptr);
 
 		struct http2_header_pair headers[] = {{"content-type", "text/plain"}, {NULL, NULL}};
-		http2_stream_set_request(stream, "POST", "/test", NULL, headers);
-		http2_stream_write_body(stream, (const uint8_t *)"test", 4, 1);
+		ASSERT_EQ(http2_stream_set_request(stream, "POST", "/test", NULL, headers), 0);
+		ASSERT_EQ(http2_stream_write_body(stream, (const uint8_t *)"test", 4, 1), 4);
+		http2_ctx_disconnect(ctx);
+		ASSERT_EQ(shutdown(client_sock, SHUT_WR), 0);
 		http2_stream_close(stream);
 		http2_ctx_close(ctx);
 	});
@@ -2462,4 +2766,650 @@ TEST_F(LIBHTTP2, StressTest)
 
 	server_thread.join();
 	client_thread.join();
+}
+
+TEST_F(LIBHTTP2, AbortedResponsesAreReadErrors)
+{
+	struct http2_ctx *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, nullptr);
+	ASSERT_NE(ctx, nullptr);
+	StartClientWithServerSettings(ctx);
+	struct http2_stream *reset = http2_stream_new(ctx);
+	struct http2_stream *truncated = http2_stream_new(ctx);
+	struct http2_stream *complete = http2_stream_new(ctx);
+	ASSERT_NE(reset, nullptr);
+	ASSERT_NE(truncated, nullptr);
+	ASSERT_NE(complete, nullptr);
+
+	const uint8_t headers[] = {0x88}; // :status 200
+	const uint8_t body[] = {1, 2};
+	for (int id : {1, 3, 5}) {
+		WriteServerFrame(0x01, 0x04, id, headers, sizeof(headers));
+		WriteServerFrame(0x00, id == 5 ? 0x01 : 0, id, body, sizeof(body));
+	}
+	EXPECT_EQ(http2_ctx_poll(ctx, nullptr, 0, nullptr), HTTP2_ERR_EAGAIN);
+	uint8_t buf[2];
+	ASSERT_EQ(http2_stream_read_body(reset, buf, 1), 1);
+	ASSERT_EQ(http2_stream_read_body(truncated, buf, 1), 1);
+	const uint8_t rst[] = {0, 0, 0, 8};
+	WriteServerFrame(0x03, 0, 1, rst, sizeof(rst));
+	ASSERT_EQ(shutdown(server_sock, SHUT_WR), 0);
+	EXPECT_EQ(http2_ctx_poll(ctx, nullptr, 0, nullptr), HTTP2_ERR_EOF);
+
+	EXPECT_EQ(http2_stream_read_body(reset, buf, sizeof(buf)), -1);
+	EXPECT_EQ(errno, ECONNRESET);
+	EXPECT_EQ(http2_stream_read_body(truncated, buf, sizeof(buf)), -1);
+	EXPECT_EQ(errno, EPIPE);
+	EXPECT_EQ(http2_stream_read_body(complete, buf, sizeof(buf)), 2);
+	EXPECT_EQ(memcmp(buf, body, sizeof(body)), 0);
+	EXPECT_EQ(http2_stream_read_body(complete, buf, sizeof(buf)), 0);
+	http2_stream_close(reset);
+	http2_stream_close(truncated);
+	http2_stream_close(complete);
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, TrailersPreserveFinalHeadersAfterInformationalResponse)
+{
+	struct http2_ctx *ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, nullptr);
+	ASSERT_NE(ctx, nullptr);
+	StartClientWithServerSettings(ctx);
+	struct http2_stream *stream = http2_stream_new(ctx);
+	ASSERT_NE(stream, nullptr);
+
+	const uint8_t info[] = {0x08, 0x03, '1', '0', '3'};
+	WriteServerFrame(0x01, 0x04, 1, info, sizeof(info));
+	EXPECT_EQ(http2_ctx_poll(ctx, nullptr, 0, nullptr), HTTP2_ERR_EAGAIN);
+	EXPECT_EQ(http2_stream_get_status(stream), -1);
+
+	const uint8_t final_headers[] = {0x8d, 0x0f, 0x0d, 0x01, '2', 0x0f, 0x0b, 0x02, 'b', 'r'}; // 404, length 2, br.
+	const uint8_t body[] = {1, 2};
+	const uint8_t trailers[] = {0x00, 0x01, 'x', 0x01, 'v'};
+	WriteServerFrame(0x01, 0x04, 1, final_headers, sizeof(final_headers));
+	WriteServerFrame(0x00, 0, 1, body, 1);
+	EXPECT_EQ(http2_ctx_poll(ctx, nullptr, 0, nullptr), HTTP2_ERR_EAGAIN);
+	WriteServerFrame(0x00, 0, 1, body + 1, 1);
+	WriteServerFrame(0x01, 0x01, 1, trailers, 2);
+	WriteServerFrame(0x09, 0x04, 1, trailers + 2, sizeof(trailers) - 2);
+	EXPECT_EQ(http2_ctx_poll(ctx, nullptr, 0, nullptr), HTTP2_ERR_EAGAIN);
+
+	EXPECT_EQ(http2_stream_get_status(stream), 404);
+	EXPECT_STREQ(http2_stream_get_header(stream, "content-length"), "2");
+	EXPECT_STREQ(http2_stream_get_header(stream, "content-encoding"), "br");
+	EXPECT_EQ(http2_stream_get_header(stream, "x"), nullptr);
+	uint8_t buf[2];
+	EXPECT_EQ(http2_stream_read_body(stream, buf, sizeof(buf)), 2);
+	EXPECT_EQ(memcmp(buf, body, sizeof(body)), 0);
+	EXPECT_EQ(http2_stream_read_body(stream, buf, sizeof(buf)), 0);
+	http2_stream_close(stream);
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, PendingWriteRetriesKeepTheOriginalRange)
+{
+	struct WriteState {
+		std::vector<uint8_t> retry;
+		std::vector<uint8_t> actual;
+		int waits = 4;
+		bool partial = true;
+	} state;
+	auto write = [](void *private_data, const uint8_t *data, int len) -> int {
+		auto &state = *static_cast<WriteState *>(private_data);
+		if (!state.retry.empty()) {
+			EXPECT_EQ(std::vector<uint8_t>(data, data + len), state.retry);
+		}
+		if (state.waits-- > 0) {
+			state.retry.assign(data, data + len);
+			errno = EAGAIN;
+			return -1;
+		}
+		int written = state.partial ? len / 2 : len;
+		state.partial = false;
+		state.actual.insert(state.actual.end(), data, data + written);
+		state.retry.clear();
+		return written;
+	};
+	auto read = [](void *, uint8_t *, int) -> int {
+		errno = EAGAIN;
+		return -1;
+	};
+	struct http2_ctx *ctx = http2_ctx_client_new("test-client", read, write, &state, nullptr);
+	ASSERT_NE(ctx, nullptr);
+	struct http2_stream *stream = http2_stream_new(ctx);
+	ASSERT_NE(stream, nullptr);
+	ASSERT_EQ(http2_stream_set_request(stream, "GET", "/", nullptr, nullptr), 0);
+	for (int i = 0; i < 8 && http2_ctx_want_write(ctx); i++) {
+		http2_ctx_poll(ctx, nullptr, 0, nullptr);
+	}
+	EXPECT_FALSE(http2_ctx_want_write(ctx));
+	WriteState baseline;
+	baseline.waits = 0;
+	baseline.partial = false;
+	struct http2_ctx *baseline_ctx = http2_ctx_client_new("test-client", read, write, &baseline, nullptr);
+	ASSERT_NE(baseline_ctx, nullptr);
+	struct http2_stream *baseline_stream = http2_stream_new(baseline_ctx);
+	ASSERT_NE(baseline_stream, nullptr);
+	ASSERT_EQ(http2_stream_set_request(baseline_stream, "GET", "/", nullptr, nullptr), 0);
+	EXPECT_EQ(state.actual, baseline.actual);
+
+	http2_stream_close(baseline_stream);
+	http2_ctx_close(baseline_ctx);
+	http2_stream_close(stream);
+	http2_ctx_close(ctx);
+}
+
+TEST_F(LIBHTTP2, PendingSendPerStreamLimitRejectsZeroWindowOverflow)
+{
+	struct http2_settings server_settings = {};
+	server_settings.max_pending_send_bytes = 1024;
+	server_settings.max_conn_pending_send_bytes = 8192;
+
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &server_settings);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* Client advertises INITIAL_WINDOW_SIZE = 0 */
+	const uint8_t settings_frame[15] = {0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00};
+	ASSERT_EQ(write(client_sock, settings_frame, sizeof(settings_frame)), (ssize_t)sizeof(settings_frame));
+	http2_ctx_poll(server_ctx, NULL, 0, NULL);
+
+	struct http2_stream *client_stream = http2_stream_new(client_ctx);
+	ASSERT_NE(client_stream, nullptr);
+	ASSERT_EQ(http2_stream_set_request(client_stream, "GET", "/dns-query", NULL, NULL), 0);
+	ASSERT_EQ(http2_stream_write_body(client_stream, NULL, 0, 1), 0);
+	http2_ctx_poll(client_ctx, NULL, 0, NULL);
+
+	struct http2_stream *stream = nullptr;
+	for (int i = 0; i < 20 && stream == nullptr; i++) {
+		http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		stream = http2_ctx_accept_stream(server_ctx);
+		usleep(1000);
+	}
+	ASSERT_NE(stream, nullptr);
+	ASSERT_EQ(http2_stream_set_response(stream, 200, NULL, 0), 0);
+
+	std::vector<uint8_t> chunk1(512, 0x41);
+	std::vector<uint8_t> chunk2(1024, 0x42);
+	EXPECT_EQ(http2_stream_write_body(stream, chunk1.data(), chunk1.size(), 0), 512);
+	errno = 0;
+	EXPECT_EQ(http2_stream_write_body(stream, chunk2.data(), chunk2.size(), 1), -1);
+	EXPECT_EQ(errno, ENOBUFS);
+
+	http2_stream_close(stream);
+	http2_stream_close(client_stream);
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, PendingSendConnectionLimitRejectsAcrossStreams)
+{
+	struct http2_settings server_settings = {};
+	server_settings.max_pending_send_bytes = 2048;
+	server_settings.max_conn_pending_send_bytes = 3072;
+
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &server_settings);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	const uint8_t settings_frame[15] = {0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00};
+	ASSERT_EQ(write(client_sock, settings_frame, sizeof(settings_frame)), (ssize_t)sizeof(settings_frame));
+	http2_ctx_poll(server_ctx, NULL, 0, NULL);
+
+	std::vector<struct http2_stream *> client_streams;
+	auto open_stream = [&]() -> struct http2_stream * {
+		struct http2_stream *cs = http2_stream_new(client_ctx);
+		if (!cs) {
+			return nullptr;
+		}
+		client_streams.push_back(cs);
+		if (http2_stream_set_request(cs, "GET", "/dns-query", NULL, NULL) != 0 ||
+			http2_stream_write_body(cs, NULL, 0, 1) != 0) {
+			return nullptr;
+		}
+		http2_ctx_poll(client_ctx, NULL, 0, NULL);
+		for (int i = 0; i < 20; i++) {
+			http2_ctx_poll(server_ctx, NULL, 0, NULL);
+			struct http2_stream *s = http2_ctx_accept_stream(server_ctx);
+			if (s != nullptr) {
+				return s;
+			}
+			usleep(1000);
+		}
+		return nullptr;
+	};
+
+	struct http2_stream *s1 = open_stream();
+	struct http2_stream *s3 = open_stream();
+	struct http2_stream *s5 = open_stream();
+	ASSERT_NE(s1, nullptr);
+	ASSERT_NE(s3, nullptr);
+	ASSERT_NE(s5, nullptr);
+
+	std::vector<uint8_t> body1500(1500, 0x55);
+	std::vector<uint8_t> body500(500, 0x66);
+	ASSERT_EQ(http2_stream_set_response(s1, 200, NULL, 0), 0);
+	ASSERT_EQ(http2_stream_set_response(s3, 200, NULL, 0), 0);
+	ASSERT_EQ(http2_stream_set_response(s5, 200, NULL, 0), 0);
+
+	EXPECT_EQ(http2_stream_write_body(s1, body1500.data(), body1500.size(), 1), 1500);
+	EXPECT_EQ(http2_stream_write_body(s3, body1500.data(), body1500.size(), 1), 1500);
+	errno = 0;
+	EXPECT_EQ(http2_stream_write_body(s5, body500.data(), body500.size(), 1), -1);
+	EXPECT_EQ(errno, ENOBUFS);
+
+	http2_stream_close(s1);
+	http2_stream_close(s3);
+	http2_stream_close(s5);
+	for (auto cs : client_streams) {
+		http2_stream_close(cs);
+	}
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, PendingSendStallTimeoutCleansCloseAfterSendStream)
+{
+	struct http2_settings server_settings = {};
+	server_settings.pending_send_timeout_sec = 1;
+
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &server_settings);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	const uint8_t settings_frame[15] = {0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00};
+	ASSERT_EQ(write(client_sock, settings_frame, sizeof(settings_frame)), (ssize_t)sizeof(settings_frame));
+	http2_ctx_poll(server_ctx, NULL, 0, NULL);
+
+	struct http2_stream *client_stream = http2_stream_new(client_ctx);
+	ASSERT_NE(client_stream, nullptr);
+	ASSERT_EQ(http2_stream_set_request(client_stream, "GET", "/dns-query", NULL, NULL), 0);
+	ASSERT_EQ(http2_stream_write_body(client_stream, NULL, 0, 1), 0);
+	http2_ctx_poll(client_ctx, NULL, 0, NULL);
+
+	struct http2_stream *stream = nullptr;
+	for (int i = 0; i < 20 && stream == nullptr; i++) {
+		http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		stream = http2_ctx_accept_stream(server_ctx);
+		usleep(1000);
+	}
+	ASSERT_NE(stream, nullptr);
+	ASSERT_EQ(http2_stream_set_response(stream, 200, NULL, 0), 0);
+
+	const uint8_t payload[64] = {0x11};
+	ASSERT_EQ(http2_stream_write_body(stream, payload, sizeof(payload), 1), (int)sizeof(payload));
+	/* Stream stays queued in close_after_send because client window is 0 */
+	http2_stream_close(stream);
+
+	/* Drain any already-queued SETTINGS/HEADERS frames from server */
+	uint8_t drain[512];
+	struct pollfd pfd = {client_sock, POLLIN, 0};
+	while (poll(&pfd, 1, 10) > 0) {
+		if (read(client_sock, drain, sizeof(drain)) <= 0) {
+			break;
+		}
+	}
+
+	/* Wait past 1s stall timeout, then send a SETTINGS ACK and poll server */
+	usleep(1100 * 1000);
+	uint8_t settings_ack[9] = {0, 0, 0, 0x04, 0x01, 0, 0, 0, 0};
+	ASSERT_EQ(write(client_sock, settings_ack, sizeof(settings_ack)), 9);
+	http2_ctx_poll(server_ctx, NULL, 0, NULL);
+
+	/* Server should have sent RST_STREAM (type 0x03) for stream 1 */
+	bool saw_rst_stream = false;
+	for (int attempt = 0; attempt < 10 && !saw_rst_stream; attempt++) {
+		if (poll(&pfd, 1, 20) <= 0) {
+			break;
+		}
+		ssize_t n = read(client_sock, drain, sizeof(drain));
+		if (n <= 0) {
+			break;
+		}
+		for (ssize_t off = 0; off + 9 <= n;) {
+			int flen = (drain[off] << 16) | (drain[off + 1] << 8) | drain[off + 2];
+			uint8_t ftype = drain[off + 3];
+			uint32_t sid = ((uint32_t)(drain[off + 5] & 0x7f) << 24) | ((uint32_t)drain[off + 6] << 16) |
+						   ((uint32_t)drain[off + 7] << 8) | (uint32_t)drain[off + 8];
+			if (ftype == 0x03 && sid == 1) {
+				saw_rst_stream = true;
+				break;
+			}
+			off += 9 + flen;
+		}
+	}
+	EXPECT_TRUE(saw_rst_stream);
+
+	http2_stream_close(client_stream);
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, HpackDecodesLarge5BitHuffmanQuickly)
+{
+	struct hpack_context dec;
+	hpack_init_context(&dec);
+
+	/* Literal without indexing, new name ("x"), Huffman-encoded 32KB of 0x00 (5-bit '0' = 00000) */
+	const size_t huff_len = 32768;
+	std::vector<uint8_t> block;
+	block.reserve(16 + huff_len);
+	block.push_back(0x00); /* literal without indexing, new name */
+	block.push_back(0x01); /* name len = 1 */
+	block.push_back('x');
+	/* Value length = 32768 with H=1 (0x80 | 127 = 0xff, then 32768 - 127 = 32641) */
+	block.push_back(0xff);
+	uint32_t rem = (uint32_t)(huff_len - 127);
+	while (rem >= 128) {
+		block.push_back((uint8_t)((rem & 0x7f) | 0x80));
+		rem >>= 7;
+	}
+	block.push_back((uint8_t)rem);
+	block.insert(block.end(), huff_len, 0x00);
+
+	size_t decoded_len = 0;
+	auto on_hdr = [](void *arg, const char *name, const char *value) -> int {
+		if (strcmp(name, "x") == 0) {
+			*static_cast<size_t *>(arg) = strlen(value);
+		}
+		return 0;
+	};
+
+	/* 32768 * 8 = 262144 bits: 52428 '0's + 4 trailing '0' bits -> invalid EOS padding */
+	auto t0 = std::chrono::steady_clock::now();
+	int ret = hpack_decode_headers(&dec, block.data(), (int)block.size(), on_hdr, &decoded_len);
+	auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+	EXPECT_EQ(ret, -1);
+	EXPECT_LT(elapsed_ms, 50);
+
+	/* Set last 4 bits to EOS prefix (0x0f) so it's valid 5-bit Huffman */
+	block.back() = 0x0f;
+	decoded_len = 0;
+	t0 = std::chrono::steady_clock::now();
+	ret = hpack_decode_headers(&dec, block.data(), (int)block.size(), on_hdr, &decoded_len);
+	elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+	EXPECT_GE(ret, 0);
+	EXPECT_EQ(decoded_len, 52428U);
+	EXPECT_LT(elapsed_ms, 50);
+
+	hpack_free_context(&dec);
+}
+
+TEST_F(LIBHTTP2, RefusedStreamFloodTriggersGoaway)
+{
+	struct http2_settings server_settings = {};
+	server_settings.max_concurrent_streams = 1;
+
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, &server_settings);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* Open 1 active stream (reaches max_concurrent_streams = 1) */
+	struct http2_stream *s1 = http2_stream_new(client_ctx);
+	ASSERT_NE(s1, nullptr);
+	ASSERT_EQ(http2_stream_set_request(s1, "GET", "/dns-query", NULL, NULL), 0);
+	ASSERT_EQ(http2_stream_write_body(s1, NULL, 0, 1), 0);
+	http2_ctx_poll(client_ctx, NULL, 0, NULL);
+
+	struct http2_stream *accepted = nullptr;
+	for (int i = 0; i < 20 && accepted == nullptr; i++) {
+		http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		accepted = http2_ctx_accept_stream(server_ctx);
+		usleep(1000);
+	}
+	ASSERT_NE(accepted, nullptr);
+
+	/* Send 65 raw HEADERS frames on new odd streams: first 64 refused, 65th triggers GOAWAY */
+	const uint8_t req_hdr[] = {0x82, 0x84, 0x87, 0x01, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'};
+	int poll_ret = 0;
+	for (int i = 0; i < 65; i++) {
+		uint32_t sid = (uint32_t)(3 + i * 2);
+		uint8_t frame[64] = {0};
+		frame[2] = sizeof(req_hdr);
+		frame[3] = 0x01; /* HEADERS */
+		frame[4] = 0x05; /* END_STREAM | END_HEADERS */
+		frame[5] = (sid >> 24) & 0x7f;
+		frame[6] = (sid >> 16) & 0xff;
+		frame[7] = (sid >> 8) & 0xff;
+		frame[8] = sid & 0xff;
+		memcpy(frame + 9, req_hdr, sizeof(req_hdr));
+		ASSERT_EQ(write(client_sock, frame, 9 + sizeof(req_hdr)), (ssize_t)(9 + sizeof(req_hdr)));
+		poll_ret = http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		if (poll_ret == HTTP2_ERR_PROTOCOL) {
+			EXPECT_EQ(i, 64);
+			break;
+		}
+		ASSERT_TRUE(poll_ret >= 0 || poll_ret == HTTP2_ERR_EAGAIN);
+	}
+	EXPECT_EQ(poll_ret, HTTP2_ERR_PROTOCOL);
+
+	http2_stream_close(accepted);
+	http2_stream_close(s1);
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, HeaderCountLimitRejectsIndexedHeaderFlood)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* 300 1-byte static-table indexed entries (0x82 = :method: GET) > HTTP2_MAX_HEADER_COUNT (256) */
+	std::vector<uint8_t> frame(9 + 300, 0x82);
+	frame[0] = (300 >> 16) & 0xff;
+	frame[1] = (300 >> 8) & 0xff;
+	frame[2] = 300 & 0xff;
+	frame[3] = 0x01; /* HEADERS */
+	frame[4] = 0x05; /* END_STREAM | END_HEADERS */
+	frame[5] = 0;
+	frame[6] = 0;
+	frame[7] = 0;
+	frame[8] = 1;
+	ASSERT_EQ(write(client_sock, frame.data(), frame.size()), (ssize_t)frame.size());
+
+	EXPECT_EQ(http2_ctx_poll(server_ctx, NULL, 0, NULL), HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, HeaderListSizeLimitRejectsOversizedDecodedHeaders)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* Construct a 44KB Huffman-encoded literal header (decodes to ~70KB > 65536) split into 16KB frames */
+	const size_t huff_len = 44000;
+	std::vector<uint8_t> block;
+	block.reserve(16 + huff_len);
+	block.push_back(0x00); /* literal without indexing, new name */
+	block.push_back(0x01);
+	block.push_back('x');
+	block.push_back(0xff);
+	uint32_t rem = (uint32_t)(huff_len - 127);
+	while (rem >= 128) {
+		block.push_back((uint8_t)((rem & 0x7f) | 0x80));
+		rem >>= 7;
+	}
+	block.push_back((uint8_t)rem);
+	block.insert(block.end(), huff_len - 1, 0x00);
+	block.push_back(0x0f); /* valid 5-bit Huffman EOS padding */
+
+	size_t off = 0;
+	bool first = true;
+	while (off < block.size()) {
+		size_t chunk = block.size() - off;
+		if (chunk > 16384) {
+			chunk = 16384;
+		}
+		bool last = (off + chunk == block.size());
+		uint8_t hdr[9] = {0};
+		hdr[0] = (chunk >> 16) & 0xff;
+		hdr[1] = (chunk >> 8) & 0xff;
+		hdr[2] = chunk & 0xff;
+		hdr[3] = first ? 0x01 : 0x09; /* HEADERS then CONTINUATION */
+		hdr[4] = (first ? 0x01 : 0x00) | (last ? 0x04 : 0x00);
+		hdr[8] = 1;
+		ASSERT_EQ(write(client_sock, hdr, 9), 9);
+		ASSERT_EQ(write(client_sock, block.data() + off, chunk), (ssize_t)chunk);
+		off += chunk;
+		first = false;
+	}
+
+	int poll_ret = 0;
+	for (int i = 0; i < 10; i++) {
+		poll_ret = http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		if (poll_ret == HTTP2_ERR_PROTOCOL) {
+			break;
+		}
+		usleep(1000);
+	}
+	EXPECT_EQ(poll_ret, HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, SettingsFloodTriggersGoaway)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* Handshake consumed 1 SETTINGS frame; 32nd additional SETTINGS within 1s exceeds HTTP2_MAX_SETTINGS_PER_SEC (32) */
+	const uint8_t settings_frame[15] = {0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xff};
+	int poll_ret = 0;
+	for (int i = 0; i < 40; i++) {
+		ASSERT_EQ(write(client_sock, settings_frame, sizeof(settings_frame)), (ssize_t)sizeof(settings_frame));
+		poll_ret = http2_ctx_poll(server_ctx, NULL, 0, NULL);
+		if (poll_ret == HTTP2_ERR_PROTOCOL) {
+			break;
+		}
+		ASSERT_TRUE(poll_ret >= 0 || poll_ret == HTTP2_ERR_EAGAIN);
+	}
+	EXPECT_EQ(poll_ret, HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
+}
+
+TEST_F(LIBHTTP2, OversizedSettingsFrameTriggersGoaway)
+{
+	struct http2_ctx *client_ctx = http2_ctx_client_new("test-client", bio_read, bio_write, &client_sock, NULL);
+	struct http2_ctx *server_ctx = http2_ctx_server_new("test-server", bio_read, bio_write, &server_sock, NULL);
+	ASSERT_NE(client_ctx, nullptr);
+	ASSERT_NE(server_ctx, nullptr);
+
+	for (int i = 0; i < 20; i++) {
+		int cr = http2_ctx_handshake(client_ctx);
+		int sr = http2_ctx_handshake(server_ctx);
+		if (cr == 1 && sr == 1) {
+			break;
+		}
+		usleep(1000);
+	}
+	ASSERT_EQ(http2_ctx_handshake(client_ctx), 1);
+	ASSERT_EQ(http2_ctx_handshake(server_ctx), 1);
+
+	/* 33 entries * 6 bytes = 198 bytes > HTTP2_MAX_SETTINGS_ENTRIES * 6 */
+	const int payload_len = 33 * 6;
+	std::vector<uint8_t> frame(9 + payload_len, 0);
+	frame[1] = (payload_len >> 8) & 0xff;
+	frame[2] = payload_len & 0xff;
+	frame[3] = 0x04; /* SETTINGS */
+	for (int i = 0; i < 33; i++) {
+		frame[9 + i * 6 + 1] = 0x04; /* INITIAL_WINDOW_SIZE */
+	}
+	ASSERT_EQ(write(client_sock, frame.data(), frame.size()), (ssize_t)frame.size());
+
+	EXPECT_EQ(http2_ctx_poll(server_ctx, NULL, 0, NULL), HTTP2_ERR_PROTOCOL);
+
+	http2_ctx_close(server_ctx);
+	http2_ctx_close(client_ctx);
 }

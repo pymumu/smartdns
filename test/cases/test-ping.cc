@@ -23,6 +23,109 @@
 #include "smartdns/tlog.h"
 #include "gtest/gtest.h"
 
+#include "fast_ping/ping_host.h"
+#include "fast_ping/notify_event.h"
+#include "smartdns/dns_client.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <fcntl.h>
+#include <future>
+#include <iterator>
+#include <sys/epoll.h>
+
+using namespace std::chrono_literals;
+
+static std::mutex ping_batch_mutex;
+static std::condition_variable ping_batch_cv;
+static std::atomic<bool> pause_ping_batch{false};
+static bool ping_batch_ready;
+static thread_local int wake_registration_fd = -1;
+static thread_local bool check_wake_registration;
+static thread_local bool wake_registration_before_threads;
+static thread_local int fail_ping_thread;
+static thread_local int wall_clock_offset_seconds;
+static thread_local bool reject_ping_registration;
+static thread_local bool drop_ping_registration;
+
+extern "C" int __real_epoll_wait(int, struct epoll_event *, int, int);
+extern "C" int __wrap_epoll_wait(int fd, struct epoll_event *events, int max_events, int timeout)
+{
+	int count = __real_epoll_wait(fd, events, max_events, timeout);
+	if (pause_ping_batch && fd == ping.epoll_fd) {
+		for (int i = 0; i < count; i++) {
+			if (events[i].data.ptr != nullptr) {
+				std::unique_lock<std::mutex> lock(ping_batch_mutex);
+				ping_batch_ready = true;
+				ping_batch_cv.notify_all();
+				ping_batch_cv.wait(lock, [] { return !pause_ping_batch; });
+				break;
+			}
+		}
+	}
+	return count;
+}
+
+extern "C" int __real_epoll_ctl(int, int, int, struct epoll_event *);
+extern "C" int __wrap_epoll_ctl(int epoll_fd, int op, int fd, struct epoll_event *event)
+{
+	if (op == EPOLL_CTL_ADD && epoll_fd == ping.epoll_fd) {
+		if (check_wake_registration && event->data.ptr == nullptr) {
+			wake_registration_fd = fd;
+			wake_registration_before_threads = !ping.tid && !ping.notify_tid;
+			/* On the old ordering, leave the workers a wake fd so the test can clean up. */
+			if (fail_ping_thread == 0 && wake_registration_before_threads) {
+				errno = EINVAL;
+				return -1;
+			}
+		}
+		if (drop_ping_registration && event->data.ptr != nullptr) {
+			return 0;
+		}
+		if (reject_ping_registration && event->data.ptr != nullptr) {
+			EXPECT_EQ(fd, STDIN_FILENO);
+			errno = EIO;
+			return -1;
+		}
+	}
+	return __real_epoll_ctl(epoll_fd, op, fd, event);
+}
+
+extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+extern "C" int __wrap_pthread_create(pthread_t *tid, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
+{
+	if (check_wake_registration && wake_registration_fd >= 0 && --fail_ping_thread == 0) {
+		return EAGAIN;
+	}
+	return __real_pthread_create(tid, attr, start, arg);
+}
+
+extern "C" int __real_gettimeofday(struct timeval *, void *);
+extern "C" int __wrap_gettimeofday(struct timeval *tv, void *tz)
+{
+	int ret = __real_gettimeofday(tv, tz);
+	if (ret == 0 && tv != nullptr) {
+		tv->tv_sec += wall_clock_offset_seconds;
+	}
+	return ret;
+}
+
+struct PingMeasurement {
+	FAST_PING_RESULT result;
+	int seq;
+	long elapsed_us;
+};
+
+static void CapturePing(struct ping_host_struct *, const char *, FAST_PING_RESULT result, struct sockaddr *, socklen_t,
+						int seq, int, struct timeval *tv, int, void *data)
+{
+	if (result == PING_RESULT_RESPONSE || result == PING_RESULT_TIMEOUT) {
+		auto *measurement = static_cast<std::promise<PingMeasurement> *>(data);
+		measurement->set_value({result, seq, tv->tv_sec * 1000000L + tv->tv_usec});
+	}
+}
+
 class Ping : public ::testing::Test
 {
   protected:
@@ -176,4 +279,171 @@ TEST_F(Ping, fake_icmp)
 	usleep(100000);
 	fast_ping_stop(ping_host);
 	EXPECT_GE(count, 5);
+}
+
+TEST_F(Ping, StopKeepsSocketAndReferenceUntilEpollBatchFinishes)
+{
+	ping_batch_ready = false;
+	pause_ping_batch = true;
+	auto *host = fast_ping_start(
+		PING_TYPE_TCP, "127.0.0.1:1", 1, 1, 500,
+		[](struct ping_host_struct *, const char *, FAST_PING_RESULT, struct sockaddr *, socklen_t, int, int,
+		   struct timeval *, int, void *) {},
+		nullptr);
+	{
+		std::unique_lock<std::mutex> lock(ping_batch_mutex);
+		EXPECT_NE(host, nullptr);
+		if (host != nullptr && ping_batch_cv.wait_for(lock, 2s, [] { return ping_batch_ready; })) {
+			int fd = host->fd;
+			_fast_ping_host_get(host);
+			fast_ping_stop(host);
+			EXPECT_EQ(atomic_read(&host->ref), 2);
+			EXPECT_GE(fcntl(fd, F_GETFD), 0);
+		} else {
+			ADD_FAILURE() << "No TCP event reached the worker";
+			fast_ping_stop(host);
+			host = nullptr;
+		}
+		pause_ping_batch = false;
+	}
+	ping_batch_cv.notify_all();
+	fast_ping_exit();
+	if (host != nullptr) {
+		EXPECT_EQ(host->fd, -1);
+		EXPECT_EQ(atomic_read(&host->ref), 1);
+		_fast_ping_host_put(host);
+	}
+}
+
+TEST_F(Ping, ClosesDescriptorZeroOnSubmissionFailureAndRetirement)
+{
+	ASSERT_EQ(fast_ping_fake_ip_add(PING_TYPE_ICMP, "192.0.2.1", 60, 1000), 0);
+	fast_ping_result ignore_result = [](struct ping_host_struct *, const char *, FAST_PING_RESULT, struct sockaddr *,
+										socklen_t, int, int, struct timeval *, int, void *) {};
+
+	int saved_stdin = dup(STDIN_FILENO);
+	close(STDIN_FILENO);
+	reject_ping_registration = true;
+	auto *tcp = fast_ping_start(PING_TYPE_TCP, "127.0.0.1:1", 1, 0, 200, ignore_result, nullptr);
+	reject_ping_registration = false;
+	EXPECT_EQ(tcp, nullptr);
+	fast_ping_stop(tcp);
+	EXPECT_EQ(fcntl(STDIN_FILENO, F_GETFD), -1);
+	EXPECT_EQ(errno, EBADF);
+	close(STDIN_FILENO);
+
+	auto *fake = fast_ping_start(PING_TYPE_ICMP, "192.0.2.1", 1, 0, 1000, ignore_result, nullptr);
+	EXPECT_NE(fake, nullptr);
+	if (fake != nullptr) {
+		EXPECT_EQ(fake->fake_time_fd, STDIN_FILENO);
+	}
+	fast_ping_stop(fake);
+	fast_ping_exit();
+	EXPECT_EQ(fcntl(STDIN_FILENO, F_GETFD), -1);
+	EXPECT_EQ(errno, EBADF);
+	close(STDIN_FILENO);
+	if (saved_stdin >= 0) {
+		EXPECT_EQ(dup2(saved_stdin, STDIN_FILENO), STDIN_FILENO);
+		close(saved_stdin);
+	}
+}
+
+TEST(FastPingInit, WakeupRegistrationPrecedesThreadsAndClosesOnFailure)
+{
+	for (int fail_at : {0, 1, 2}) {
+		SCOPED_TRACE(fail_at);
+		wake_registration_fd = -1;
+		fail_ping_thread = fail_at;
+		check_wake_registration = true;
+		int ret = fast_ping_init();
+		check_wake_registration = false;
+
+		EXPECT_EQ(ret, -1);
+		EXPECT_TRUE(wake_registration_before_threads);
+		if (ret == 0) {
+			fast_ping_exit();
+		}
+		ASSERT_GE(wake_registration_fd, 0);
+		EXPECT_EQ(fcntl(wake_registration_fd, F_GETFD), -1);
+		EXPECT_EQ(errno, EBADF);
+		ASSERT_EQ(fast_ping_init(), 0);
+		fast_ping_exit();
+	}
+}
+
+TEST_F(Ping, WallClockJumpsDoNotChangeRttOrTimeout)
+{
+	ASSERT_EQ(fast_ping_fake_ip_add(PING_TYPE_ICMP, "192.0.2.1", 60, 5), 0);
+	std::promise<PingMeasurement> measurements[4];
+	int attempt = 0;
+	for (int offset : {-86400, 86400}) {
+		for (bool timeout : {false, true}) {
+			SCOPED_TRACE(offset);
+			SCOPED_TRACE(timeout);
+			auto &measurement = measurements[attempt++];
+			auto result = measurement.get_future();
+			wall_clock_offset_seconds = offset;
+			drop_ping_registration = timeout;
+			auto *host =
+				fast_ping_start(timeout ? PING_TYPE_TCP : PING_TYPE_ICMP, timeout ? "127.0.0.1:1" : "192.0.2.1", 1, 0,
+								200, CapturePing, &measurement);
+			wall_clock_offset_seconds = 0;
+			drop_ping_registration = false;
+			EXPECT_NE(host, nullptr);
+			auto status = result.wait_for(1s);
+			fast_ping_stop(host);
+			EXPECT_EQ(status, std::future_status::ready);
+			if (status == std::future_status::ready) {
+				auto sample = result.get();
+				EXPECT_EQ(sample.result, timeout ? PING_RESULT_TIMEOUT : PING_RESULT_RESPONSE);
+				EXPECT_GE(sample.elapsed_us, timeout ? 200000 : 0);
+				EXPECT_LT(sample.elapsed_us, 1000000);
+			}
+		}
+	}
+	fast_ping_exit();
+}
+
+TEST_F(Ping, LegacyUpstreamTtlFlagDoesNotStartPeriodicProbe)
+{
+	ASSERT_EQ(fast_ping_fake_ip_add(PING_TYPE_DNS, "127.0.0.1", 60, 1000), 0);
+	ASSERT_EQ(dns_client_init(), 0);
+	struct client_dns_server_flags flags = {};
+	flags.result_flag = 1U << 3; /* Legacy UDP TTL flag used by compiled callers. */
+	EXPECT_EQ(dns_client_add_server("127.0.0.1", 61392, DNS_SERVER_UDP, &flags), 0);
+	pthread_mutex_lock(&ping.map_lock);
+	bool idle = __hash_empty(ping.addrmap, std::size(ping.addrmap));
+	pthread_mutex_unlock(&ping.map_lock);
+	EXPECT_TRUE(idle);
+	dns_client_exit();
+}
+
+TEST_F(Ping, EndIsDeliveredWhenResultAllocationFails)
+{
+	using namespace std::chrono_literals;
+	struct Completion {
+		std::promise<void> end;
+		int results = 0;
+	};
+	Completion completed;
+	ASSERT_EQ(fast_ping_fake_ip_add(PING_TYPE_ICMP, "192.0.2.1", 60, 5), 0);
+	fast_ping_test_set_notify_alloc_failure(1);
+	auto *host = fast_ping_start(
+		PING_TYPE_ICMP, "192.0.2.1", 1, 1, 200,
+		[](struct ping_host_struct *host, const char *, FAST_PING_RESULT result, struct sockaddr *, socklen_t, int, int,
+		   struct timeval *, int, void *data) {
+			auto *completed = static_cast<Completion *>(data);
+			if (result == PING_RESULT_END) {
+				fast_ping_stop(host);
+				completed->end.set_value();
+			} else {
+				completed->results++;
+			}
+		},
+		&completed);
+	EXPECT_NE(host, nullptr);
+	EXPECT_EQ(completed.end.get_future().wait_for(2s), std::future_status::ready);
+	fast_ping_exit();
+	EXPECT_EQ(completed.results, 0);
+	fast_ping_test_set_notify_alloc_failure(0);
 }

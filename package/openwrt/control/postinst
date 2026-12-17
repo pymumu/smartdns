@@ -20,6 +20,11 @@ chmod +x /etc/init.d/smartdns
 mkdir -p /var/etc/smartdns/
 
 [ "${IPKG_NO_SCRIPT}" = "1" ] && exit 0
+# apk runs only this script on an upgrade; restart so the new version runs
+if [ "$APK_SCRIPT" = "post-upgrade" ]; then
+	/etc/init.d/smartdns enabled && /etc/init.d/smartdns restart
+	exit 0
+fi
 . ${IPKG_INSTROOT}/lib/functions.sh
 default_postinst $0 $@
 ret=$?

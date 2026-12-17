@@ -855,9 +855,13 @@ impl HttpServer {
                     ))?
                     .unwrap();
 
-                    let mut config = rustls::ServerConfig::builder()
-                        .with_no_client_auth()
-                        .with_single_cert(cert_chain, key_der)?;
+                    #[allow(deprecated)]
+                    let mut config = rustls::ServerConfig::builder_with_provider(
+                        Arc::new(rustls::crypto::ring::default_provider()),
+                    )
+                    .with_safe_default_protocol_versions()?
+                    .with_no_client_auth()
+                    .with_single_cert(cert_chain, key_der)?;
 
                     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
                     acceptor = Some(TlsAcceptor::from(Arc::new(config)));

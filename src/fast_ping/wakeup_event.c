@@ -46,6 +46,7 @@ int _fast_ping_init_wakeup_event(void)
 	event.data.ptr = NULL;
 	if (epoll_ctl(ping.epoll_fd, EPOLL_CTL_ADD, fdevent, &event) != 0) {
 		tlog(TLOG_ERROR, "set eventfd failed, %s\n", strerror(errno));
+		close(fdevent);
 		goto errout;
 	}
 

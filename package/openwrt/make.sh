@@ -61,7 +61,7 @@ build()
 	cp $CUSTOM_CONF $ROOT/root/etc/smartdns/
 	cp $DOMAIN_BLOCK_LIST $ROOT/root/etc/smartdns/
 	cp $DOMAIN_FORWARDING_LIST $ROOT/root/etc/smartdns/
-	cp $CURR_DIR/files/etc $ROOT/root/ -af
+	cp $CURR_DIR/files/. $ROOT/root/ -a
 	$SMARTDNS_CP $ROOT/root
 	if [ $? -ne 0 ]; then
 		echo "copy smartdns file failed."
@@ -88,6 +88,8 @@ build()
 	fi
 
 	chmod +x $ROOT/root/etc/init.d/smartdns
+	# Only root may change the installed files, whatever the umask of the build.
+	chmod -R go-w "$ROOT/root"
 	INST_SIZE="`du -sb $ROOT/root/ | awk '{print $1}'`"
 
 	sed -i "s/^Architecture.*/Architecture: $ARCH/g" $ROOT/control/control
@@ -116,7 +118,12 @@ build()
 		APK_VER="`echo $VER | sed 's/[-]/-r/'`"
 		ARCH="`echo $ARCH | sed 's/all/noarch/g'`"
 		echo "Building apk package for arch: $ARCH to $OUTPUTDIR/smartdns.$VER.$FILEARCH.apk..."
-		apk mkpkg \
+		# mkpkg has no owner option: it takes the names from /etc/passwd and
+		# /etc/group below --root. Name the building user root.
+		mkdir -p "$ROOT/ids/etc"
+		echo "root:x:$(id -u):$(id -g)::/:" > "$ROOT/ids/etc/passwd"
+		echo "root:x:$(id -g):" > "$ROOT/ids/etc/group"
+		apk --root "$ROOT/ids" mkpkg \
 			--info "name:smartdns" \
 			--info "version:$APK_VER" \
 			--info "description:A smartdns Server" \
@@ -125,6 +132,7 @@ build()
 			--info "origin: https://github.com/pymumu/smartdns.git" \
 			--info "depends:libc libpthread" \
 			--script "post-install:$ROOT/control/postinst" \
+			--script "post-upgrade:$ROOT/control/postinst" \
 			--script "pre-deinstall:$ROOT/control/prerm" \
 			--files "$ROOT/root/" \
 			--output "$OUTPUTDIR/smartdns.$VER.$FILEARCH.apk"

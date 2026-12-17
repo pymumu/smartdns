@@ -26,9 +26,11 @@
 #include "smartdns/util.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #define DNS_CACHE_MAX_HITNUM 6000
@@ -165,6 +167,25 @@ static void _dns_cache_remove(struct dns_cache *dns_cache)
 		dns_cache_release(dns_cache);
 	}
 	dns_cache_release(dns_cache);
+}
+
+/* Release extra cache, removing the oldest records first. */
+static void _dns_cache_evict_locked(void)
+{
+	int loop_count = 0;
+	do {
+		if (atomic_read(&dns_cache_head.num) <= dns_cache_head.size &&
+			(dns_cache_head.max_mem_size <= 0 ||
+			 atomic_read(&dns_cache_head.mem_size) <= dns_cache_head.max_mem_size)) {
+			break;
+		}
+
+		struct dns_cache *del_cache = _dns_cache_first();
+		if (del_cache == NULL) {
+			break;
+		}
+		_dns_cache_remove(del_cache);
+	} while (loop_count++ < 32);
 }
 
 uint32_t dns_cache_get_query_flag(struct dns_cache *dns_cache)
@@ -339,8 +360,6 @@ static int _dns_cache_replace(struct dns_cache_key *cache_key, int rcode, int tt
 	}
 
 	dns_cache->info.rcode = rcode;
-	dns_cache->info.qtype = cache_key->qtype;
-	dns_cache->info.query_flag = cache_key->query_flag;
 	dns_cache->info.ttl = ttl;
 	dns_cache->info.speed = speed;
 	dns_cache->info.timeout = timeout;
@@ -361,14 +380,14 @@ static int _dns_cache_replace(struct dns_cache_key *cache_key, int rcode, int tt
 		dns_cache->timer.expires = timeout;
 		dns_timer_add(&dns_cache->timer);
 	}
+	if (old_cache_data) {
+		dns_cache_data_put(old_cache_data);
+		_dns_cache_evict_locked();
+	}
 	ret = 0;
 
 unlock:
 	pthread_mutex_unlock(&dns_cache_head.lock);
-
-	if (old_cache_data) {
-		dns_cache_data_put(old_cache_data);
-	}
 
 out:
 	dns_cache_release(dns_cache);
@@ -422,7 +441,6 @@ static int _dns_cache_insert(struct dns_cache_info *info, struct dns_cache_data 
 {
 	uint32_t key = 0;
 	struct dns_cache *dns_cache = NULL;
-	int loop_count = 0;
 
 	if (cache_data == NULL || info == NULL) {
 		goto errout;
@@ -455,29 +473,7 @@ static int _dns_cache_insert(struct dns_cache_info *info, struct dns_cache_data 
 	pthread_mutex_lock(&dns_cache_head.lock);
 	atomic_inc(&dns_cache_head.num);
 
-	/* Release extra cache, remove oldest cache record */
-	do {
-		int need_remove = 0;
-
-		if (dns_cache_head.max_mem_size > 0 && atomic_read(&dns_cache_head.mem_size) > dns_cache_head.max_mem_size) {
-			need_remove = 1;
-		}
-
-		if (atomic_read(&dns_cache_head.num) > dns_cache_head.size) {
-			need_remove = 1;
-		}
-
-		if (need_remove == 0) {
-			break;
-		}
-
-		struct dns_cache *del_cache = _dns_cache_first();
-		if (del_cache == NULL) {
-			break;
-		}
-
-		_dns_cache_remove(del_cache);
-	} while (loop_count++ < 32);
+	_dns_cache_evict_locked();
 
 	hash_table_add(dns_cache_head.cache_hash, &dns_cache->node, key);
 	list_add_tail(&dns_cache->list, head);
@@ -583,15 +579,19 @@ int dns_cache_get_ttl(struct dns_cache *dns_cache)
 
 struct dns_cache_data *dns_cache_get_data(struct dns_cache *dns_cache)
 {
-	struct dns_cache_data *cache_data;
-	pthread_mutex_lock(&dns_cache_head.lock);
-	if (dns_cache->cache_data == NULL) {
-		pthread_mutex_unlock(&dns_cache_head.lock);
-		return NULL;
-	}
+	return dns_cache_get_snapshot(dns_cache, NULL);
+}
 
-	dns_cache_data_get(dns_cache->cache_data);
-	cache_data = dns_cache->cache_data;
+struct dns_cache_data *dns_cache_get_snapshot(struct dns_cache *dns_cache, struct dns_cache_info *info)
+{
+	pthread_mutex_lock(&dns_cache_head.lock);
+	struct dns_cache_data *cache_data = dns_cache->cache_data;
+	if (cache_data != NULL) {
+		dns_cache_data_get(cache_data);
+		if (info != NULL) {
+			*info = dns_cache->info;
+		}
+	}
 	pthread_mutex_unlock(&dns_cache_head.lock);
 	return cache_data;
 }
@@ -703,6 +703,14 @@ static int _dns_cache_read_to_cache(struct dns_cache_record *cache_record, struc
 
 	struct dns_conf_group *rule_group = dns_server_get_rule_group(info->dns_group_name);
 
+	int serve_expired = rule_group->dns_serve_expired ? rule_group->dns_serve_expired_ttl : 0;
+	if (info->insert_time > now) {
+		info->insert_time = now;
+	}
+	if (now - info->insert_time >= (time_t)info->ttl + serve_expired) {
+		return 0;
+	}
+
 	if (rule_group->dns_prefetch) {
 		if (rule_group->dns_serve_expired) {
 			expired_time = rule_group->dns_serve_expired_prefetch_time;
@@ -792,7 +800,8 @@ static int _dns_cache_read_record(int fd, off_t filesize, uint32_t cache_number,
 
 		memcpy(&cache_data->head, &data_head, sizeof(data_head));
 		atomic_set(&cache_data->head.ref, 1);
-		ret = read(fd, cache_data->data, data_head.size);
+		atomic_add(data_size, &dns_cache_head.mem_size);
+			ret = read(fd, cache_data->data, data_head.size);
 		if (ret != data_head.size) {
 			tlog(TLOG_ERROR, "read cache data failed, %s", strerror(errno));
 			goto errout;
@@ -802,7 +811,6 @@ static int _dns_cache_read_record(int fd, off_t filesize, uint32_t cache_number,
 		cache_record.info.is_visited = 0;
 		cache_record.info.domain[DNS_MAX_CNAME_LEN - 1] = '\0';
 		cache_record.info.dns_group_name[DNS_GROUP_NAME_LEN - 1] = '\0';
-		atomic_add(data_size, &dns_cache_head.mem_size);
 		ret = callback(&cache_record, cache_data);
 		dns_cache_data_put(cache_data);
 		cache_data = NULL;
@@ -934,7 +942,9 @@ static int _dns_cache_write_records(int fd, uint32_t *cache_number)
 int dns_cache_save(const char *file, int check_lock)
 {
 	int fd = -1;
+	int in_place = 0;
 	uint32_t cache_number = 0;
+	char temp_file[PATH_MAX];
 	tlog(TLOG_DEBUG, "write cache file %s", file);
 
 	/* check lock */
@@ -945,9 +955,31 @@ int dns_cache_save(const char *file, int check_lock)
 		pthread_mutex_unlock(&dns_cache_head.lock);
 	}
 
-	fd = open(file, O_TRUNC | O_CREAT | O_WRONLY, 0640);
+	const char *slash = strrchr(file, '/');
+	int dir_len = slash != NULL ? slash - file + 1 : 0;
+	if (snprintf(temp_file, sizeof(temp_file), "%.*s.smartdns-cache.XXXXXX", dir_len, file) >= (int)sizeof(temp_file)) {
+		return -1;
+	}
+
+	struct stat existing;
+	mode_t mode = 0640;
+	if (stat(file, &existing) == 0) {
+		mode = existing.st_mode & 07777;
+	} else if (errno != ENOENT) {
+		return -1;
+	}
+
+	fd = mkstemp(temp_file);
+	if (fd < 0 && (errno == EACCES || errno == EPERM)) {
+		/* A pre-existing cache can be writable even when its directory is not. */
+		in_place = 1;
+		fd = open(file, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+	}
 	if (fd < 0) {
-		tlog(TLOG_ERROR, "create file %s failed, %s", file, strerror(errno));
+		tlog(TLOG_ERROR, "open cache file %s failed, %s", file, strerror(errno));
+		return -1;
+	}
+	if (in_place && (fstat(fd, &existing) != 0 || !S_ISREG(existing.st_mode) || ftruncate(fd, 0) != 0)) {
 		goto errout;
 	}
 
@@ -978,13 +1010,24 @@ int dns_cache_save(const char *file, int check_lock)
 		goto errout;
 	}
 
-	tlog(TLOG_DEBUG, "wrote total %d records.", cache_number);
+	if ((!in_place && fchmod(fd, mode) != 0) || fsync(fd) != 0) {
+		goto errout;
+	}
 
-	close(fd);
+	int close_ret = close(fd);
+	fd = -1;
+	if (close_ret != 0 || (!in_place && rename(temp_file, file) != 0)) {
+		goto errout;
+	}
+
+	tlog(TLOG_DEBUG, "wrote total %d records.", cache_number);
 	return 0;
 errout:
-	if (fd > 0) {
+	if (fd >= 0) {
 		close(fd);
+	}
+	if (!in_place) {
+		unlink(temp_file);
 	}
 
 	return -1;

@@ -17,12 +17,16 @@
  */
 
 #include "client.h"
-#include "smartdns/dns.h"
-#include "smartdns/dns_client.h"
 #include "include/utils.h"
 #include "server.h"
+#include "smartdns/dns.h"
+#include "smartdns/dns_client.h"
 #include "gtest/gtest.h"
+#include <fcntl.h>
 #include <fstream>
+
+#include "dns_server/dns_server.h"
+#include "dns_server/local_addr.h"
 
 class LocalDomain : public ::testing::Test
 {
@@ -199,4 +203,29 @@ local-domain lan
 	ASSERT_EQ(client.GetAnswerNum(), 1);
 	EXPECT_EQ(client.GetStatus(), "NOERROR");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "rock-5b.");
+}
+
+TEST(LocalDomain, NetlinkDescriptorZeroIsClosed)
+{
+	ASSERT_EXIT(
+		{
+			server.local_addr_cache.fd_netlink = -1;
+			server.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+			dns_conf.local_ptr_enable = 1;
+			close(STDIN_FILENO);
+			if (_dns_server_local_addr_cache_init() != 0 || server.local_addr_cache.fd_netlink != STDIN_FILENO) {
+				_exit(1);
+			}
+			_dns_server_local_addr_cache_destroy();
+			if (fcntl(STDIN_FILENO, F_GETFD) != -1 || errno != EBADF) {
+				_exit(2);
+			}
+			close(server.epoll_fd);
+			server.epoll_fd = -1;
+			if (_dns_server_local_addr_cache_init() != -1 || fcntl(STDIN_FILENO, F_GETFD) != -1 || errno != EBADF) {
+				_exit(3);
+			}
+			_exit(0);
+		},
+		::testing::ExitedWithCode(0), "");
 }

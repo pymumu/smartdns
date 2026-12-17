@@ -21,6 +21,7 @@
 #include "notify_event.h"
 #include "ping_fake.h"
 #include "smartdns/util.h"
+#include "wakeup_event.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -37,7 +38,7 @@ void _fast_ping_host_get(struct ping_host_struct *ping_host)
 
 void _fast_ping_close_host_sock(struct ping_host_struct *ping_host)
 {
-	if (ping_host->fake_time_fd > 0) {
+	if (ping_host->fake_time_fd >= 0) {
 		struct epoll_event *event = NULL;
 		event = (struct epoll_event *)1;
 		epoll_ctl(ping.epoll_fd, EPOLL_CTL_DEL, ping_host->fake_time_fd, event);
@@ -77,13 +78,6 @@ void _fast_ping_host_put(struct ping_host_struct *ping_host)
 	hash_del(&ping_host->addr_node);
 	pthread_mutex_unlock(&ping.map_lock);
 
-	if (atomic_inc_return(&ping_host->notified) == 1) {
-		struct timeval tv;
-		tv.tv_sec = 0;
-		tv.tv_usec = 0;
-
-		_fast_ping_send_notify_event(ping_host, PING_RESULT_END, ping_host->seq, ping_host->ttl, &tv);
-	}
 
 	tlog(TLOG_DEBUG, "ping %s end, id %d", ping_host->host, ping_host->sid);
 	ping_host->type = FAST_PING_END;
@@ -92,16 +86,17 @@ void _fast_ping_host_put(struct ping_host_struct *ping_host)
 
 void _fast_ping_host_remove(struct ping_host_struct *ping_host)
 {
-	_fast_ping_close_host_sock(ping_host);
-
 	pthread_mutex_lock(&ping.map_lock);
 	if (!hash_hashed(&ping_host->addr_node)) {
 		pthread_mutex_unlock(&ping.map_lock);
 		return;
 	}
 	hash_del(&ping_host->addr_node);
-
-	pthread_mutex_unlock(&ping.map_lock);
+	/* Keep the map reference until the worker finishes the epoll batch. */
+	if (list_empty(&ping.retired_hosts)) {
+		_fast_ping_wakeup_thread();
+	}
+	list_add_tail(&ping_host->retired_list, &ping.retired_hosts);
 
 	if (atomic_inc_return(&ping_host->notified) == 1) {
 		struct timeval tv;
@@ -111,7 +106,25 @@ void _fast_ping_host_remove(struct ping_host_struct *ping_host)
 		_fast_ping_send_notify_event(ping_host, PING_RESULT_END, ping_host->seq, ping_host->ttl, &tv);
 	}
 
-	_fast_ping_host_put(ping_host);
+	pthread_mutex_unlock(&ping.map_lock);
+}
+
+void _fast_ping_retire_hosts(void)
+{
+	struct ping_host_struct *host = NULL;
+	struct ping_host_struct *tmp = NULL;
+	LIST_HEAD(retired);
+
+	pthread_mutex_lock(&ping.map_lock);
+	list_splice_init(&ping.retired_hosts, &retired);
+	pthread_mutex_unlock(&ping.map_lock);
+
+	list_for_each_entry_safe(host, tmp, &retired, retired_list)
+	{
+		list_del_init(&host->retired_list);
+		_fast_ping_close_host_sock(host);
+		_fast_ping_host_put(host);
+	}
 }
 
 void _fast_ping_remove_all(void)

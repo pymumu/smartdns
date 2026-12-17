@@ -20,7 +20,6 @@
 #include "include/utils.h"
 #include "server.h"
 #include "smartdns/dns.h"
-#include "smartdns/http_parse.h"
 #include "smartdns/util.h"
 #include "gtest/gtest.h"
 #include <fstream>
@@ -29,8 +28,11 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cstring>
+#include <thread>
 #include <vector>
 #include <string>
+
+#include "http_parse/http_parse.h"
 
 class HTTP : public ::testing::Test
 {
@@ -523,4 +525,188 @@ log-level debug
 		ASSERT_TRUE(client.Query(query, &response));
 		EXPECT_TRUE(DnsResponseHasAnswer(response));
 	}
+}
+
+TEST_F(HTTP, Http3LongLiteralHeaderRoundTrips)
+{
+	auto *out = http_head_init(1024, HTTP_VERSION_3_0);
+	ASSERT_NE(out, nullptr);
+	http_head_set_head_type(out, HTTP_HEAD_RESPONSE);
+	http_head_set_httpcode(out, 200, "OK");
+	std::string value(160, 'a');
+	http_head_add_fields(out, "x-long-header", value.c_str());
+	unsigned char wire[1024];
+	int length = http_head_serialize(out, wire, sizeof(wire));
+	http_head_destroy(out);
+	ASSERT_GT(length, 0);
+
+	auto *in = http_head_init(1024, HTTP_VERSION_3_0);
+	ASSERT_NE(in, nullptr);
+	EXPECT_EQ(http_head_parse(in, wire, length), length);
+	EXPECT_STREQ(http_head_get_fields_value(in, "x-long-header"), value.c_str());
+	http_head_destroy(in);
+}
+
+TEST_F(HTTP, Http3RejectsInvalidMessageFramesAtHeader)
+{
+	const unsigned char control[] = {0x04, 0x40, 0x64};
+	const unsigned char early_data[] = {0x00, 0x40, 0x64};
+	const unsigned char oversized_headers[] = {0x01, 0x41, 0x00};
+	for (const auto *frame : {control, early_data, oversized_headers}) {
+		auto *in = http_head_init(128, HTTP_VERSION_3_0);
+		ASSERT_NE(in, nullptr);
+		EXPECT_EQ(http_head_parse(in, frame, 3), frame == oversized_headers ? -3 : -2);
+		http_head_destroy(in);
+	}
+}
+
+TEST_F(HTTP, Http3EarlyHintsPrecedeFinalResponse)
+{
+	uint8_t wire[1024];
+	auto *out = http_head_init(512, HTTP_VERSION_3_0);
+	ASSERT_NE(out, nullptr);
+	Defer
+	{
+		http_head_destroy(out);
+	};
+	http_head_set_head_type(out, HTTP_HEAD_RESPONSE);
+	http_head_set_httpcode(out, 103, "Early Hints");
+	ASSERT_EQ(http_head_add_fields(out, "link", "</dns>; rel=preload"), 0);
+	int hints = http_head_serialize(out, wire, sizeof(wire));
+	ASSERT_GT(hints, 0);
+
+	auto *final = http_head_init(512, HTTP_VERSION_3_0);
+	ASSERT_NE(final, nullptr);
+	Defer
+	{
+		http_head_destroy(final);
+	};
+	http_head_set_head_type(final, HTTP_HEAD_RESPONSE);
+	http_head_set_httpcode(final, 200, "OK");
+	ASSERT_EQ(http_head_add_fields(final, "content-length", "3"), 0);
+	ASSERT_EQ(http_head_set_data(final, "dns", 3), 0);
+	int length = http_head_serialize(final, wire + hints, sizeof(wire) - hints);
+	ASSERT_GT(length, 0);
+
+	auto *in = http_head_init(512, HTTP_VERSION_3_0);
+	ASSERT_NE(in, nullptr);
+	Defer
+	{
+		http_head_destroy(in);
+	};
+	ASSERT_EQ(http_head_parse(in, wire, hints + length), hints + length);
+	EXPECT_EQ(http_head_get_httpcode(in), 200);
+	EXPECT_EQ(http_head_get_fields_value(in, "link"), nullptr);
+	ASSERT_EQ(http_head_get_data_len(in), 3);
+	EXPECT_EQ(memcmp(http_head_get_data(in), "dns", 3), 0);
+}
+
+TEST_F(HTTP, Http1BodylessRequestLeavesTheNextRequestBuffered)
+{
+	const std::string first = "GET /dns-query?dns=AA HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	const std::string both = first + "GET /dns-query?dns=BB HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	auto *head = http_head_init(1024, HTTP_VERSION_1_1);
+	ASSERT_NE(head, nullptr);
+	head->framed_request = 1;
+	EXPECT_EQ(http_head_parse(head, reinterpret_cast<const unsigned char *>(both.data()), both.size()), (int)first.size());
+	EXPECT_STREQ(http_head_get_params_value(head, "dns"), "AA");
+	http_head_destroy(head);
+}
+
+TEST(HTTP_DNS, LargeDnsReplyDoesNotOverflowStack)
+{
+	int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	ASSERT_GE(udp_fd, 0);
+	int reuse = 1;
+	setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+	struct sockaddr_in udp_addr = {};
+	udp_addr.sin_family = AF_INET;
+	udp_addr.sin_port = htons(61053);
+	inet_pton(AF_INET, "127.0.0.1", &udp_addr.sin_addr);
+	ASSERT_EQ(bind(udp_fd, (struct sockaddr *)&udp_addr, sizeof(udp_addr)), 0);
+
+	std::thread upstream_thread([udp_fd]() {
+		unsigned char req[512];
+		struct sockaddr_in peer = {};
+		socklen_t peer_len = sizeof(peer);
+		ssize_t n = recvfrom(udp_fd, req, sizeof(req), 0, (struct sockaddr *)&peer, &peer_len);
+		if (n < 12) {
+			return;
+		}
+
+		/* Build a valid 4096-byte wire DNS response with 16 TXT RRs */
+		std::vector<uint8_t> resp(DNS_IN_PACKSIZE, 0);
+		memcpy(resp.data(), req, 2); /* txid */
+		resp[2] = 0x81;
+		resp[3] = 0x80; /* QR=1, RD=1, RA=1, NOERROR */
+		resp[5] = 1;    /* qdcount = 1 */
+		resp[7] = 16;   /* ancount = 16 */
+
+		/* Copy question section */
+		size_t q_end = 12;
+		while (q_end < (size_t)n && req[q_end] != 0) {
+			q_end += 1 + req[q_end];
+		}
+		q_end += 5; /* NUL + qtype(2) + qclass(2) */
+		memcpy(resp.data() + 12, req + 12, q_end - 12);
+
+		size_t pos = q_end;
+		size_t remain = DNS_IN_PACKSIZE - pos;
+		for (int i = 0; i < 16; i++) {
+			size_t rr_total = (i < 15) ? (remain / (16 - i)) : remain;
+			size_t rdlen = rr_total - 12;
+			size_t txt_len = rdlen - 1;
+			resp[pos++] = 0xc0;
+			resp[pos++] = 0x0c; /* compressed name */
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x10; /* TXT */
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x01; /* IN */
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x00;
+			resp[pos++] = 0x00;
+			resp[pos++] = 60; /* TTL = 60 */
+			resp[pos++] = (rdlen >> 8) & 0xff;
+			resp[pos++] = rdlen & 0xff;
+			resp[pos++] = (uint8_t)txt_len;
+			memset(resp.data() + pos, 'a', txt_len);
+			pos += txt_len;
+			remain -= rr_total;
+		}
+
+		sendto(udp_fd, resp.data(), pos, 0, (struct sockaddr *)&peer, peer_len);
+	});
+
+	smartdns::Server server;
+	server.Start(R"""(bind-http [::]:60084
+server 127.0.0.1:61053
+speed-check-mode none
+log-level error
+)""");
+
+	HTTP1DoHClient client;
+	usleep(200000);
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60084));
+
+	unsigned char qbuf[DNS_PACKSIZE];
+	struct dns_packet *q = (struct dns_packet *)qbuf;
+	struct dns_head head = {};
+	head.id = 0x5678;
+	head.qr = DNS_QR_QUERY;
+	head.opcode = DNS_OP_QUERY;
+	head.rd = 1;
+	ASSERT_EQ(dns_packet_init(q, sizeof(qbuf), &head), 0);
+	ASSERT_EQ(dns_add_domain(q, "large-txt.com", DNS_T_TXT, DNS_C_IN), 0);
+	unsigned char wire[DNS_PACKSIZE];
+	int qlen = dns_encode(wire, sizeof(wire), q);
+	ASSERT_GT(qlen, 0);
+
+	std::vector<uint8_t> query(wire, wire + qlen);
+	std::vector<uint8_t> response;
+	ASSERT_TRUE(client.Query(query, &response));
+	EXPECT_EQ(response.size(), (size_t)DNS_IN_PACKSIZE);
+	EXPECT_TRUE(DnsResponseHasAnswer(response));
+
+	upstream_thread.join();
+	close(udp_fd);
 }

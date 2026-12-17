@@ -293,6 +293,47 @@ errout:
 	return -1;
 }
 
+/* Above the total, only sources that already hold many unfinished handshakes are refused. */
+#define DNS_SERVER_TLS_MAX_HANDSHAKES 128
+#define DNS_SERVER_TLS_MAX_HANDSHAKES_PER_SOURCE 16
+#define DNS_SERVER_TLS_HANDSHAKE_TIMEOUT 10
+
+static int _dns_server_tls_same_source(const struct sockaddr_storage *a, const struct sockaddr_storage *b)
+{
+	if (a->ss_family != b->ss_family) {
+		return 0;
+	}
+
+	if (a->ss_family == AF_INET6) {
+		return memcmp(&((const struct sockaddr_in6 *)a)->sin6_addr, &((const struct sockaddr_in6 *)b)->sin6_addr,
+					  sizeof(struct in6_addr)) == 0;
+	}
+
+	return ((const struct sockaddr_in *)a)->sin_addr.s_addr == ((const struct sockaddr_in *)b)->sin_addr.s_addr;
+}
+
+static int _dns_server_tls_source_handshakes(const struct sockaddr_storage *addr)
+{
+	struct dns_server_conn_head *conn = NULL;
+	int count = 0;
+
+	pthread_mutex_lock(&server.conn_list_lock);
+	list_for_each_entry(conn, &server.conn_list, list)
+	{
+		if (conn->type != DNS_CONN_TYPE_TLS_CLIENT && conn->type != DNS_CONN_TYPE_HTTPS_CLIENT) {
+			continue;
+		}
+
+		struct dns_server_conn_tls_client *tls_client = (struct dns_server_conn_tls_client *)conn;
+		if (tls_client->handshaking && _dns_server_tls_same_source(&tls_client->tcp.addr, addr)) {
+			count++;
+		}
+	}
+	pthread_mutex_unlock(&server.conn_list_lock);
+
+	return count;
+}
+
 int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct epoll_event *event, unsigned long now)
 {
 	struct sockaddr_storage addr;
@@ -305,6 +346,13 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 	fd = accept4(tls_server->head.fd, (struct sockaddr *)&addr, &addr_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (fd < 0) {
 		tlog(TLOG_ERROR, "accept failed, %s", strerror(errno));
+		return -1;
+	}
+
+	if (atomic_read(&server.tls_handshaking_num) >= DNS_SERVER_TLS_MAX_HANDSHAKES &&
+		_dns_server_tls_source_handshakes(&addr) >= DNS_SERVER_TLS_MAX_HANDSHAKES_PER_SOURCE) {
+		tlog(TLOG_DEBUG, "too many TLS handshakes in progress from one source.");
+		close(fd);
 		return -1;
 	}
 
@@ -326,7 +374,10 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 	tls_client->tcp.head.server_flags = tls_server->head.server_flags;
 	tls_client->tcp.head.dns_group = tls_server->head.dns_group;
 	tls_client->tcp.head.ipset_nftset_rule = tls_server->head.ipset_nftset_rule;
-	tls_client->tcp.conn_idle_timeout = dns_conf.tcp_idle_time;
+	tls_client->tcp.conn_idle_timeout =
+		(dns_conf.tcp_idle_time > 0 && dns_conf.tcp_idle_time < DNS_SERVER_TLS_HANDSHAKE_TIMEOUT)
+			? dns_conf.tcp_idle_time
+			: DNS_SERVER_TLS_HANDSHAKE_TIMEOUT;
 
 	atomic_set(&tls_client->tcp.head.refcnt, 0);
 	memcpy(&tls_client->tcp.addr, &addr, addr_len);
@@ -334,7 +385,7 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 	tls_client->tcp.localaddr_len = sizeof(struct sockaddr_storage);
 	if (_dns_server_epoll_ctl(&tls_client->tcp.head, EPOLL_CTL_ADD, EPOLLIN) != 0) {
 		tlog(TLOG_ERROR, "epoll ctl failed.");
-		return -1;
+		goto errout;
 	}
 
 	if (getsocket_inet(tls_client->tcp.head.fd, (struct sockaddr *)&tls_client->tcp.localaddr,
@@ -354,8 +405,11 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 		goto errout;
 	}
 
+	SSL_set_mode(ssl, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_ENABLE_PARTIAL_WRITE);
 	tls_client->ssl = ssl;
 	tls_client->tcp.status = DNS_SERVER_CLIENT_STATUS_CONNECTING;
+	tls_client->handshaking = 1;
+	atomic_inc(&server.tls_handshaking_num);
 	pthread_mutex_init(&tls_client->ssl_lock, NULL);
 	_dns_server_client_touch(&tls_client->tcp.head);
 
@@ -369,7 +423,7 @@ int _dns_server_tls_accept(struct dns_server_conn_tls_server *tls_server, struct
 
 	return 0;
 errout:
-	if (fd > 0) {
+	if (fd >= 0) {
 		close(fd);
 	}
 
@@ -413,6 +467,11 @@ int _dns_server_process_tls(struct dns_server_conn_tls_client *tls_client, struc
 		}
 
 		tls_client->tcp.status = DNS_SERVER_CLIENT_STATUS_CONNECTED;
+		if (tls_client->handshaking) {
+			tls_client->handshaking = 0;
+			atomic_dec(&server.tls_handshaking_num);
+		}
+		tls_client->tcp.conn_idle_timeout = dns_conf.tcp_idle_time;
 
 		/* Get negotiated ALPN */
 		const unsigned char *alpn_data = NULL;
@@ -506,8 +565,9 @@ int _dns_server_socket_tls(struct dns_bind_ip *bind_ip, DNS_CONN_TYPE conn_type)
 		goto errout;
 	}
 
-	SSL_CTX_set_session_cache_mode(ssl_ctx,
-								   SSL_SESS_CACHE_BOTH | SSL_SESS_CACHE_NO_INTERNAL | SSL_SESS_CACHE_NO_AUTO_CLEAR);
+	static const unsigned char tls_session_id_ctx[] = "smartdns-tls";
+	SSL_CTX_set_session_cache_mode(ssl_ctx, SSL_SESS_CACHE_SERVER);
+	SSL_CTX_set_session_id_context(ssl_ctx, tls_session_id_ctx, sizeof(tls_session_id_ctx) - 1);
 	SSL_CTX_set_default_passwd_cb(ssl_ctx, _dns_server_socket_tls_ssl_pass_callback);
 	SSL_CTX_set_default_passwd_cb_userdata(ssl_ctx, bind_ip);
 

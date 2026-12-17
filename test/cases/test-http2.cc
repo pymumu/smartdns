@@ -26,6 +26,12 @@
 #include <unistd.h>
 #include <vector>
 
+#include <algorithm>
+
+#ifdef WITH_ZLIB
+#include <zlib.h>
+#endif
+
 namespace
 {
 
@@ -104,7 +110,7 @@ class LimitedHTTP2DoHUpstream
   public:
 	~LimitedHTTP2DoHUpstream() { Stop(); }
 
-	bool Start(int port, int max_concurrent_streams, const char *response_ip)
+	bool Start(int port, int max_concurrent_streams, const char *response_ip, bool refuse_first = false)
 	{
 		if (!EnsureHTTP2TestCert()) {
 			last_error_ = "generate HTTP/2 test cert failed";
@@ -113,6 +119,7 @@ class LimitedHTTP2DoHUpstream
 
 		response_ip_ = response_ip;
 		max_concurrent_streams_ = max_concurrent_streams;
+		refuse_first_ = refuse_first;
 
 		ssl_ctx_ = SSL_CTX_new(TLS_server_method());
 		if (ssl_ctx_ == nullptr) {
@@ -180,6 +187,10 @@ class LimitedHTTP2DoHUpstream
 	}
 
 	int RequestCount() const { return request_count_.load(); }
+	int RefusedCount() const
+	{
+		return refused_count_.load();
+	}
 	const std::string &LastError() const { return last_error_; }
 
   private:
@@ -355,6 +366,7 @@ class LimitedHTTP2DoHUpstream
 
 		std::set<struct http2_stream *> streams;
 		std::map<struct http2_stream *, std::vector<uint8_t>> bodies;
+		bool refuse_next = refuse_first_;
 		while (run_) {
 			struct pollfd pfd = {fd, POLLIN | POLLOUT, 0};
 			poll(&pfd, 1, 10);
@@ -370,6 +382,20 @@ class LimitedHTTP2DoHUpstream
 				if (items[i].stream == nullptr && items[i].readable) {
 					struct http2_stream *stream = nullptr;
 					while ((stream = http2_ctx_accept_stream(ctx)) != nullptr) {
+						if (refuse_next) {
+							refuse_next = false;
+							uint32_t id = http2_stream_get_id(stream);
+							uint8_t reset[] = {0, 0, 4, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, HTTP2_RST_REFUSED_STREAM};
+							for (int j = 8; j >= 5; j--) {
+								reset[j] = id & 0xff;
+								id >>= 8;
+							}
+							if (BioWrite(&conn, reset, sizeof(reset)) == sizeof(reset)) {
+								refused_count_++;
+							}
+							http2_stream_close(stream);
+							continue;
+						}
 						streams.insert(stream);
 						bodies[stream] = std::vector<uint8_t>();
 					}
@@ -427,6 +453,8 @@ class LimitedHTTP2DoHUpstream
 	std::vector<std::thread> client_threads_;
 	std::atomic<bool> run_{false};
 	std::atomic<int> request_count_{0};
+	std::atomic<int> refused_count_{0};
+	bool refuse_first_ = false;
 	int max_concurrent_streams_ = 1;
 	std::string response_ip_ = "1.2.3.4";
 	std::string last_error_;
@@ -467,7 +495,7 @@ class HTTP2DoHClient
 		}
 	}
 
-	bool Connect(const char *host, int port)
+	bool Connect(const char *host, int port, bool wait_for_settings = true)
 	{
 		fd_ = socket(AF_INET, SOCK_STREAM, 0);
 		if (fd_ < 0) {
@@ -544,6 +572,10 @@ class HTTP2DoHClient
 			return false;
 		}
 
+		if (!wait_for_settings) {
+			return true;
+		}
+
 		for (int i = 0; i < 200; i++) {
 			int ret = http2_ctx_handshake(ctx_);
 			if (ret == 1) {
@@ -610,7 +642,8 @@ class HTTP2DoHClient
 		return ok;
 	}
 
-	bool StartQuery(const std::vector<uint8_t> &request, PendingResponse *pending)
+	bool StartQuery(const std::vector<uint8_t> &request, PendingResponse *pending, bool send_body = true,
+					const char *content_encoding = nullptr)
 	{
 		if (ctx_ == nullptr || pending == nullptr) {
 			last_error_ = "start query without connected ctx";
@@ -631,13 +664,14 @@ class HTTP2DoHClient
 
 		char content_length[32];
 		snprintf(content_length, sizeof(content_length), "%zu", request.size());
-		struct http2_header_pair headers[4] = {{"content-type", "application/dns-message"},
-											   {"accept", "application/dns-message"},
-											   {"content-length", content_length},
-											   {NULL, NULL}};
+		struct http2_header_pair headers[] = {{"content-type", "application/dns-message"},
+											  {"accept", "application/dns-message"},
+											  {"content-length", content_length},
+											  {content_encoding ? "content-encoding" : NULL, content_encoding},
+											  {NULL, NULL}};
 
 		if (http2_stream_set_request(stream, "POST", "/dns-query", NULL, headers) != 0 ||
-			http2_stream_write_body(stream, request.data(), request.size(), 1) < 0) {
+			(send_body && http2_stream_write_body(stream, request.data(), request.size(), 1) < 0)) {
 			last_error_ = "write request failed";
 			http2_stream_close(stream);
 			return false;
@@ -645,6 +679,22 @@ class HTTP2DoHClient
 
 		pending->stream = stream;
 		return true;
+	}
+
+	bool StartQueryWhenReady(const std::vector<uint8_t> &request, std::vector<PendingResponse> &pending, size_t index)
+	{
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (std::count_if(pending.begin(), pending.end(), [](const auto &item) { return item.stream != nullptr; }) >=
+			   64) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				last_error_ = "timed out waiting for an available stream";
+				return false;
+			}
+			if (!PumpPending(&pending, 1)) {
+				return false;
+			}
+		}
+		return StartQuery(request, &pending[index]);
 	}
 
 	bool PumpPending(std::vector<PendingResponse> *pending_responses, int poll_timeout_ms)
@@ -1163,7 +1213,7 @@ HTTP2DoHStressStats RunDownstreamDohManyConnectionsManyStreams(int client_count,
 				stats.first_failure = domain + ": build DNS query failed";
 				return stats;
 			}
-			if (!client->StartQuery(query, &pending_by_client[client_index][stream_index])) {
+			if (!client->StartQueryWhenReady(query, pending_by_client[client_index], stream_index)) {
 				HTTP2DoHStressStats stats;
 				stats.total = total_queries;
 				stats.first_failure = domain + ": start query failed: " + client->LastError();
@@ -1484,6 +1534,114 @@ log-level error
 	EXPECT_FALSE(response.empty());
 }
 
+TEST(HTTP2, DownstreamDohServerBoundsReceivedAndDecompressedBody)
+{
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
+address /example.com/1.2.3.4
+speed-check-mode none
+log-level error
+)"""));
+
+	HTTP2DoHClient client;
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60053)) << client.LastError();
+	auto query = BuildDnsQuery("example.com", 0x1234);
+	ASSERT_FALSE(query.empty());
+	query.resize(DNS_IN_PACKSIZE);
+	auto oversized = query;
+	oversized.push_back(0);
+
+	std::vector<HTTP2DoHClient::PendingResponse> pending(2);
+	Defer
+	{
+		client.ClosePending(&pending);
+	};
+	const char *encodings[] = {
+		nullptr,
+#ifdef WITH_ZLIB
+		"deflate",
+#endif
+	};
+	for (const char *encoding : encodings) {
+		SCOPED_TRACE(encoding ? encoding : "identity");
+		auto accepted = query;
+		auto rejected = oversized;
+#ifdef WITH_ZLIB
+		if (encoding) {
+			for (auto *body : {&accepted, &rejected}) {
+				uLongf size = compressBound(body->size());
+				std::vector<uint8_t> compressed(size);
+				ASSERT_EQ(compress2(compressed.data(), &size, body->data(), body->size(), Z_DEFAULT_COMPRESSION), Z_OK);
+				ASSERT_LT(size, DNS_IN_PACKSIZE);
+				compressed.resize(size);
+				body->swap(compressed);
+			}
+		}
+#endif
+		ASSERT_TRUE(client.StartQuery(rejected, &pending[0], true, encoding)) << client.LastError();
+		ASSERT_TRUE(client.StartQuery(accepted, &pending[1], true, encoding)) << client.LastError();
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		while (std::chrono::steady_clock::now() < deadline && (!pending[0].done || !pending[1].done)) {
+			ASSERT_TRUE(client.PumpPending(&pending, 10)) << client.LastError();
+		}
+		ASSERT_TRUE(pending[0].done);
+		EXPECT_LE(pending[0].status, 0);
+		EXPECT_TRUE(pending[0].response.empty());
+		ASSERT_TRUE(pending[1].ok) << pending[1].error;
+		std::string error;
+		EXPECT_TRUE(DnsResponseIsValidForQuery(pending[1].response, 0x1234, "example.com", "1.2.3.4", &error)) << error;
+	}
+}
+
+TEST(HTTP2, DownstreamDohServerRefusesStreamsOverCap)
+{
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
+address /example.com/1.2.3.4
+speed-check-mode none
+log-level error
+)"""));
+
+	HTTP2DoHClient client;
+	// Open streams before reading SETTINGS to exercise the server-side limit.
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60053, false)) << client.LastError();
+	const auto query = BuildDnsQuery("example.com", 0x1234);
+	ASSERT_FALSE(query.empty());
+	constexpr size_t stream_cap = 100;
+	std::vector<HTTP2DoHClient::PendingResponse> pending(stream_cap + 1);
+	Defer
+	{
+		client.ClosePending(&pending);
+	};
+	for (size_t i = 0; i < stream_cap; i++) {
+		ASSERT_TRUE(client.StartQuery(query, &pending[i], false)) << client.LastError();
+	}
+	ASSERT_TRUE(client.StartQuery(query, &pending.back())) << client.LastError();
+
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	while (std::chrono::steady_clock::now() < deadline && !pending.back().done) {
+		ASSERT_TRUE(client.PumpPending(&pending, 10)) << client.LastError();
+	}
+	ASSERT_TRUE(pending.back().done);
+	EXPECT_LE(pending.back().status, 0);
+	EXPECT_TRUE(pending.back().response.empty());
+
+	for (size_t i = 0; i < stream_cap; i++) {
+		ASSERT_NE(pending[i].stream, nullptr) << i;
+		ASSERT_EQ(http2_stream_write_body(pending[i].stream, query.data(), query.size(), 1), (int)query.size()) << i;
+	}
+	deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	while (std::chrono::steady_clock::now() < deadline &&
+		   !std::all_of(pending.begin(), pending.end(), [](const auto &item) { return item.done; })) {
+		ASSERT_TRUE(client.PumpPending(&pending, 10)) << client.LastError();
+	}
+	for (size_t i = 0; i < stream_cap; i++) {
+		ASSERT_TRUE(pending[i].ok) << i << ": " << pending[i].error;
+		std::string error;
+		EXPECT_TRUE(DnsResponseIsValidForQuery(pending[i].response, 0x1234, "example.com", "1.2.3.4", &error)) << error;
+	}
+}
+
 TEST(HTTP2, DownstreamDohServerManyConnectionsManyConcurrentStreams)
 {
 	Defer
@@ -1516,7 +1674,7 @@ log-level error
 			std::string domain = BuildConcurrentDomain(client_index, stream_index);
 			std::vector<uint8_t> query = BuildDnsQuery(domain.c_str(), id);
 			ASSERT_FALSE(query.empty());
-			ASSERT_TRUE(client->StartQuery(query, &pending_by_client[client_index][stream_index]))
+			ASSERT_TRUE(client->StartQueryWhenReady(query, pending_by_client[client_index], stream_index))
 				<< client->LastError();
 		}
 
@@ -1700,7 +1858,7 @@ log-level error
 		std::string domain = BuildRandomComDomain(stream_index);
 		std::vector<uint8_t> query = BuildDnsQuery(domain.c_str(), id);
 		ASSERT_FALSE(query.empty());
-		ASSERT_TRUE(client.StartQuery(query, &pending[stream_index])) << client.LastError();
+		ASSERT_TRUE(client.StartQueryWhenReady(query, pending, stream_index)) << client.LastError();
 	}
 
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1777,7 +1935,7 @@ log-level error
 									std::string((stream_index % 17) + 1, 'x') + ".com";
 			std::vector<uint8_t> query = BuildDnsQuery(domains[stream_index].c_str(), query_ids[stream_index]);
 			ASSERT_FALSE(query.empty());
-			ASSERT_TRUE(client.StartQuery(query, &pending[stream_index])) << client.LastError();
+			ASSERT_TRUE(client.StartQueryWhenReady(query, pending, stream_index)) << client.LastError();
 			if ((stream_index + 1) % 32 == 0) {
 				ASSERT_TRUE(client.PumpPending(&pending, 0)) << client.LastError();
 			}
@@ -1854,6 +2012,32 @@ log-level error
 	EXPECT_EQ(stats.total, query_count);
 	EXPECT_EQ(stats.success, query_count) << stats.first_failure;
 	EXPECT_EQ(stats.failure, 0) << stats.first_failure;
+}
+
+TEST(HTTP2, UpstreamRefusedStreamRetriesOnSameConnection)
+{
+	LimitedHTTP2DoHUpstream upstream;
+	std::atomic<int> udp_requests{0};
+	smartdns::MockServer udp;
+	smartdns::Server server;
+
+	ASSERT_TRUE(upstream.Start(63054, 1, "1.2.3.4", true)) << upstream.LastError();
+	ASSERT_TRUE(udp.Start("udp://127.0.0.1:63055", [&](smartdns::ServerRequestContext *) {
+		udp_requests++;
+		return smartdns::SERVER_REQUEST_NO_RESPONSE;
+	}));
+	ASSERT_TRUE(server.Start(R"""(bind [::]:63053
+server https://127.0.0.1:63054/dns-query -no-check-certificate -alpn h2
+server 127.0.0.1:63055
+speed-check-mode none
+log-level error
+)"""));
+
+	std::string error;
+	ASSERT_TRUE(UdpQueryHasA("retry-refused.example.com", 63053, 0x8100, "1.2.3.4", &error)) << error;
+	EXPECT_EQ(upstream.RefusedCount(), 1);
+	EXPECT_EQ(upstream.RequestCount(), 1);
+	EXPECT_EQ(udp_requests.load(), 1);
 }
 
 TEST(HTTP2, Http2UpstreamMaxConcurrentStreamsDoesNotBlockCompletedResponses)
@@ -1957,7 +2141,7 @@ log-level error
 				std::string domain = BuildConcurrentDomain(client_index, stream_index);
 				std::vector<uint8_t> query = BuildDnsQuery(domain.c_str(), id);
 				ASSERT_FALSE(query.empty());
-				ASSERT_TRUE(clients[client_index]->StartQuery(query, &pending_by_client[client_index][i]))
+				ASSERT_TRUE(clients[client_index]->StartQueryWhenReady(query, pending_by_client[client_index], i))
 					<< clients[client_index]->LastError();
 				if ((i + 1) % 16 == 0) {
 					ASSERT_TRUE(clients[client_index]->PumpPending(&pending_by_client[client_index], 0))

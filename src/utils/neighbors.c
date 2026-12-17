@@ -27,7 +27,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static int netlink_neighbor_fd;
+static int netlink_neighbor_fd = -1;
 static pthread_mutex_t netlink_neighbor_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int netlink_parse_neighbor(const struct nlmsghdr *nlh, const uint8_t **out_net_addr, int *out_net_addr_len,
@@ -271,7 +271,7 @@ int netlink_get_neighbors(int family, const uint8_t *target_ip, int target_ip_le
 	(void)target_ip_len;
 
 	pthread_mutex_lock(&netlink_neighbor_lock);
-	if (netlink_neighbor_fd <= 0) {
+	if (netlink_neighbor_fd < 0) {
 		netlink_neighbor_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
 		if (netlink_neighbor_fd < 0) {
 			errno = EINVAL;

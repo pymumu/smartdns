@@ -20,10 +20,70 @@
 #include "client.h"
 #include "server.h"
 #include "gtest/gtest.h"
+#include <future>
 #include <string>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <thread>
 #include <vector>
+
+#include "dns_server/connection.h"
+
+extern thread_local void (*observe_mutex_lock)(pthread_mutex_t *);
+static thread_local std::promise<void> *shutdown_lock_reached;
+
+TEST(Shutdown, HoldsConnectionListLockBeforeRemovingListeners)
+{
+	ASSERT_EXIT(
+		{
+			int poll_fd = epoll_create1(EPOLL_CLOEXEC);
+			int listener_fd = eventfd(0, EFD_CLOEXEC);
+			if (poll_fd < 0 || listener_fd < 0) {
+				_exit(2);
+			}
+			struct epoll_event event = {};
+			event.events = EPOLLOUT;
+			if (epoll_ctl(poll_fd, EPOLL_CTL_ADD, listener_fd, &event) != 0) {
+				_exit(2);
+			}
+			struct dns_server_conn_head listener = {};
+			_dns_server_conn_head_init(&listener, listener_fd, DNS_CONN_TYPE_UDP_SERVER);
+			atomic_set(&listener.refcnt, 2);
+
+			pthread_mutexattr_t attr;
+			pthread_mutexattr_init(&attr);
+			pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+			memset(&::server.conn_list_lock, 0, sizeof(::server.conn_list_lock));
+			pthread_mutex_init(&::server.conn_list_lock, &attr);
+			pthread_mutexattr_destroy(&attr);
+			::server.epoll_fd = poll_fd;
+			INIT_LIST_HEAD(&::server.conn_list);
+			list_add(&listener.list, &::server.conn_list);
+			pthread_mutex_lock(&::server.conn_list_lock);
+
+			std::promise<void> reached;
+			auto before_lock = reached.get_future();
+			std::thread shutdown([&] {
+				shutdown_lock_reached = &reached;
+				observe_mutex_lock = [](pthread_mutex_t *mutex) {
+					if (mutex == &::server.conn_list_lock && shutdown_lock_reached != nullptr) {
+						shutdown_lock_reached->set_value();
+						shutdown_lock_reached = nullptr;
+					}
+				};
+				_dns_server_close_socket_server();
+			});
+			if (before_lock.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+				_exit(2);
+			}
+			int ready = epoll_wait(poll_fd, &event, 1, 0);
+			pthread_mutex_unlock(&::server.conn_list_lock);
+			shutdown.join();
+			_exit(ready == 1 && list_empty(&::server.conn_list) ? 0 : 1);
+		},
+		::testing::ExitedWithCode(0), "");
+}
 
 /*
  * Exit with upstream queries still pending (dns_client_exit completes them into the server/cache)

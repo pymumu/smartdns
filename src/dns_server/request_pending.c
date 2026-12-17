@@ -28,7 +28,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 	struct dns_request_pending_list *pending_list_tmp = NULL;
 	uint32_t key = 0;
 	int ret = -1;
-	if (request->qtype != DNS_T_A && request->qtype != DNS_T_AAAA) {
+	if (request->has_ecs || (request->qtype != DNS_T_A && request->qtype != DNS_T_AAAA)) {
 		return ret;
 	}
 
@@ -36,6 +36,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 	key = hash_string_initval(request->dns_group_name, key);
 	key = jhash(&(request->qtype), sizeof(request->qtype), key);
 	key = jhash(&(request->server_flags), sizeof(request->server_flags), key);
+	key = jhash(&request->edns0_do, sizeof(request->edns0_do), key);
 	pthread_mutex_lock(&server.request_pending_lock);
 	hash_for_each_possible(server.request_pending, pending_list_tmp, node, key)
 	{
@@ -43,7 +44,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 			continue;
 		}
 
-		if (request->server_flags != pending_list_tmp->server_flags) {
+		if (request->server_flags != pending_list_tmp->server_flags || request->edns0_do != pending_list_tmp->edns0_do) {
 			continue;
 		}
 
@@ -65,10 +66,11 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 			ret = -1;
 			goto out;
 		}
-		pthread_mutex_init(&pending_list->request_list_lock, NULL);
+		pending_list->created = get_tick_count();
 		INIT_LIST_HEAD(&pending_list->request_list);
 		INIT_HLIST_NODE(&pending_list->node);
 		pending_list->qtype = request->qtype;
+		pending_list->edns0_do = request->edns0_do;
 		pending_list->server_flags = request->server_flags;
 		safe_strncpy(pending_list->domain, request->domain, DNS_MAX_CNAME_LEN);
 		safe_strncpy(pending_list->dns_group_name, request->dns_group_name, DNS_GROUP_NAME_LEN);
@@ -87,26 +89,82 @@ out:
 	return ret;
 }
 
-int _dns_server_reply_all_pending_list(struct dns_request *request, struct dns_server_post_context *context)
+/* The caller holds request_pending_lock and takes ownership of the detached list. */
+static struct dns_request_pending_list *_dns_server_detach_pending(struct dns_request *owner)
 {
-	struct dns_request_pending_list *pending_list = NULL;
-	struct dns_request *req = NULL;
-	struct dns_request *tmp = NULL;
-	int ret = 0;
+	struct dns_request_pending_list *pending = owner->request_pending_list;
+	if (pending != NULL) {
+		owner->request_pending_list = NULL;
+		hlist_del_init(&pending->node);
+		list_del_init(&owner->pending_list);
+	}
+	return pending;
+}
+
+static void _dns_server_fail_pending(struct dns_request_pending_list *pending)
+{
+	struct dns_request *request, *tmp;
+	list_for_each_entry_safe(request, tmp, &pending->request_list, pending_list)
+	{
+		struct dns_server_post_context context;
+		list_del_init(&request->pending_list);
+		request->rcode = DNS_RC_SERVFAIL;
+		_dns_server_post_context_init(&context, request);
+		context.do_cache = 0;
+		context.do_reply = !request->prefetch;
+		_dns_request_post(&context);
+		_dns_server_request_release_complete(request, 0);
+	}
+	free(pending);
+}
+
+void _dns_server_abort_pending(struct dns_request *owner)
+{
+	pthread_mutex_lock(&server.request_pending_lock);
+	struct dns_request_pending_list *pending = _dns_server_detach_pending(owner);
+	pthread_mutex_unlock(&server.request_pending_lock);
+	if (pending != NULL) {
+		_dns_server_fail_pending(pending);
+	}
+}
+
+void _dns_server_expire_pending(unsigned long now)
+{
+	struct dns_request_pending_list *pending;
+	struct hlist_node *tmp;
+	unsigned long bucket;
+	struct hlist_head expired = {0};
 
 	pthread_mutex_lock(&server.request_pending_lock);
-	if (request->request_pending_list == NULL) {
-		pthread_mutex_unlock(&server.request_pending_lock);
+	hash_for_each_safe(server.request_pending, bucket, tmp, pending, node)
+	{
+		if (now < pending->created || now - pending->created < 60 * 1000 || list_is_singular(&pending->request_list)) {
+			continue;
+		}
+		struct dns_request *owner = list_first_entry(&pending->request_list, struct dns_request, pending_list);
+		_dns_server_detach_pending(owner);
+		hlist_add_head(&pending->node, &expired);
+	}
+	pthread_mutex_unlock(&server.request_pending_lock);
+
+	hlist_for_each_entry_safe(pending, tmp, &expired, node)
+	{
+		tlog(TLOG_WARN, "pending owner timeout %s q%d g%s", pending->domain, pending->qtype, pending->dns_group_name);
+		_dns_server_fail_pending(pending);
+	}
+}
+
+int _dns_server_reply_all_pending_list(struct dns_request *request, struct dns_server_post_context *context)
+{
+	struct dns_request *req, *tmp;
+
+	pthread_mutex_lock(&server.request_pending_lock);
+	struct dns_request_pending_list *pending_list = _dns_server_detach_pending(request);
+	pthread_mutex_unlock(&server.request_pending_lock);
+	if (pending_list == NULL) {
 		return 0;
 	}
 
-	pending_list = request->request_pending_list;
-	request->request_pending_list = NULL;
-	hlist_del_init(&pending_list->node);
-	pthread_mutex_unlock(&server.request_pending_lock);
-
-	pthread_mutex_lock(&pending_list->request_list_lock);
-	list_del_init(&request->pending_list);
 	list_for_each_entry_safe(req, tmp, &(pending_list->request_list), pending_list)
 	{
 		struct dns_server_post_context context_pending;
@@ -124,7 +182,7 @@ int _dns_server_reply_all_pending_list(struct dns_request *request, struct dns_s
 		context_pending.is_cache_reply = context->is_cache_reply;
 		context_pending.do_cache = 0;
 		context_pending.do_audit = context->do_audit;
-		context_pending.do_reply = context->do_reply;
+		context_pending.do_reply = !req->prefetch;
 		context_pending.do_force_soa = context->do_force_soa;
 		context_pending.do_ipset = 0;
 		context_pending.reply_ttl = request->ip_ttl;
@@ -132,13 +190,10 @@ int _dns_server_reply_all_pending_list(struct dns_request *request, struct dns_s
 
 		_dns_server_reply_passthrough(&context_pending);
 
-		req->request_pending_list = NULL;
 		list_del_init(&req->pending_list);
 		_dns_server_request_release_complete(req, 0);
 	}
-	pthread_mutex_unlock(&pending_list->request_list_lock);
-
 	free(pending_list);
 
-	return ret;
+	return 0;
 }

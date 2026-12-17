@@ -23,6 +23,8 @@ use crate::utils;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Mutex;
 use std::vec;
 
@@ -30,8 +32,24 @@ use chrono::Local;
 use rusqlite::Transaction;
 use rusqlite::{Connection, OpenFlags, Result};
 
+const SETTINGS_DB_FILE_NAME: &str = "smartdns.db";
+const MEMORY_LOG_PATH: &str = "file:smartdns-log?mode=memory&cache=shared";
+const LOG_TABLES: [&str; 7] = [
+    "domain",
+    "domain_hourly_count",
+    "domain_daily_count",
+    "top_domain_list",
+    "top_client_list",
+    "client",
+    "status_data",
+];
+
+/// The query log is in the main database of the connection and the settings
+/// (`config`) are attached as `settings`. One connection and one lock serve
+/// both files, so a log in memory cannot deadlock against the settings.
 pub struct DB {
     conn: Mutex<Option<Connection>>,
+    log_path: Mutex<String>,
     version: i32,
     query_plan: bool,
 }
@@ -204,10 +222,47 @@ impl DomainListGetParam {
     }
 }
 
+fn remove_sidecars(path: &str) -> std::io::Result<()> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        match fs::remove_file(format!("{path}{suffix}")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn sync_dir(path: &str) {
+    if let Some(dir) = Path::new(path).parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
+    }
+}
+
+/// True when the file still has query log rows: it is an old single file.
+fn has_logs(path: &str) -> bool {
+    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
+        return false;
+    };
+    LOG_TABLES.iter().any(|table| {
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+    })
+}
+
 impl DB {
     pub fn new() -> Self {
         DB {
             conn: Mutex::new(None),
+            log_path: Mutex::new(String::new()),
             version: 10000, /* x: major version, xx: minor version, xx: patch version */
             query_plan: std::env::var("SMARTDNS_DEBUG_SQL").is_ok(),
         }
@@ -351,45 +406,103 @@ impl DB {
         Ok(())
     }
 
-    pub fn open(&self, path: &str) -> Result<(), Box<dyn Error>> {
-        let ruconn: std::result::Result<Connection, rusqlite::Error> =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE);
+    /// Opens the settings file `settings_path` (`config`, small, on flash) and
+    /// the log file `log_path`. Both have the complete schema, so an older
+    /// release can use `smartdns.db` alone: the log tables of the settings
+    /// file stay empty and all log writes go to the log file.
+    pub fn open(&self, settings_path: &str, log_path: &str) -> Result<(), Box<dyn Error>> {
+        self.apply_system_backup(settings_path);
+        self.split_old_file(settings_path, log_path)?;
+        drop(self.open_file(settings_path)?);
+
         let mut conn = self.conn.lock().unwrap();
-        if let Err(_) = ruconn {
-            let ruconn = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-            )?;
+        let log_conn = self.open_log(log_path);
+        log_conn.execute("ATTACH DATABASE ?1 AS settings", [settings_path])?;
+        log_conn.query_row("PRAGMA settings.journal_mode = DELETE", [], |_| Ok(()))?;
+        log_conn.execute_batch("PRAGMA settings.synchronous = NORMAL")?;
+        *conn = Some(log_conn);
+        Ok(())
+    }
 
-            let ret = self.init_db(&ruconn);
-            if let Err(e) = ret {
-                _ = ruconn.close();
-                fs::remove_file(path)?;
-                return Err(e);
-            }
-
-            *conn = Some(ruconn);
-        } else {
-            *conn = Some(ruconn.unwrap());
+    fn open_file(&self, path: &str) -> Result<Connection, Box<dyn Error>> {
+        if let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+            return Ok(conn);
         }
 
-        conn.as_ref()
-            .unwrap()
-            .execute("PRAGMA synchronous = OFF", [])?;
-        conn.as_ref()
-            .unwrap()
-            .execute("PRAGMA page_size  = 4096", [])?;
-        conn.as_ref()
-            .unwrap()
-            .execute("PRAGMA cache_size = -8192", [])?;
-        conn.as_ref()
-            .unwrap()
-            .execute("PRAGMA temp_store = MEMORY", [])?;
+        // only the owner may read the files: password hashes, the query log
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        if let Err(e) = self.init_db(&conn) {
+            _ = conn.close();
+            fs::remove_file(path)?;
+            return Err(e);
+        }
+        Ok(conn)
+    }
+
+    /// A log file that is damaged or cannot be written is replaced, and when
+    /// that fails too the log lives in memory: the service must still start.
+    fn open_log(&self, path: &str) -> Connection {
+        if let Some(dir) = Path::new(path).parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+
+        for _ in 0..2 {
+            match self.open_log_file(path) {
+                Ok(conn) => {
+                    *self.log_path.lock().unwrap() = path.to_string();
+                    return conn;
+                }
+                Err(e) => {
+                    dns_log!(LogLevel::WARN, "log db {} is unusable: {}", path, e);
+                    let _ = fs::remove_file(path);
+                    let _ = remove_sidecars(path);
+                }
+            }
+        }
+
+        dns_log!(LogLevel::WARN, "keep the query log in memory");
+        *self.log_path.lock().unwrap() = MEMORY_LOG_PATH.to_string();
+        let conn = Connection::open_with_flags(
+            MEMORY_LOG_PATH,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_SHARED_CACHE,
+        )
+        .expect("open memory db");
+        self.init_db(&conn).expect("init memory db");
+        let _ = conn.execute_batch(
+            "PRAGMA synchronous = OFF; PRAGMA cache_size = -8192; PRAGMA temp_store = MEMORY",
+        );
+        conn
+    }
+
+    fn open_log_file(&self, path: &str) -> Result<Connection, Box<dyn Error>> {
+        let conn = self.open_file(path)?;
+        conn.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
+
+        // The settings were copied out of an old single file before it became
+        // the log file, and they must not stay in it.
+        conn.execute_batch("PRAGMA secure_delete = ON")?;
+        let deleted = conn.execute("DELETE FROM config", [])?;
+        conn.execute_batch("PRAGMA secure_delete = OFF")?;
+
+        conn.execute("PRAGMA synchronous = OFF", [])?;
+        conn.execute("PRAGMA page_size  = 4096", [])?;
+        conn.execute("PRAGMA cache_size = -8192", [])?;
+        conn.execute("PRAGMA temp_store = MEMORY", [])?;
 
         let current_auto_vacuum: i32 =
-            conn.as_ref()
-                .unwrap()
-                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+            conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
         dns_log!(
             LogLevel::DEBUG,
             "Current auto_vacuum: {}",
@@ -397,18 +510,145 @@ impl DB {
         );
         if current_auto_vacuum != 2 {
             dns_log!(LogLevel::INFO, "Set auto_vacuum to INCREMENTAL");
-            conn.as_ref()
-                .unwrap()
-                .execute("PRAGMA auto_vacuum = INCREMENTAL", [])?;
-            conn.as_ref().unwrap().execute("VACUUM", [])?;
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL", [])?;
+            conn.execute("VACUUM", [])?;
         }
 
-        conn.as_ref()
-            .unwrap()
-            .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
-        conn.as_ref()
-            .unwrap()
-            .query_row("PRAGMA wal_autocheckpoint = 1000", [], |_| Ok(()))?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        conn.query_row("PRAGMA wal_autocheckpoint = 1000", [], |_| Ok(()))?;
+        if deleted > 0 {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(conn)
+    }
+
+    pub fn log_in_memory(&self) -> bool {
+        *self.log_path.lock().unwrap() == MEMORY_LOG_PATH
+    }
+
+    /// An old single file holds the settings and the log. The settings are
+    /// copied to `smartdns.db.new`, the old file becomes the log file, and
+    /// `smartdns.db.new` becomes `smartdns.db`. The next start finishes
+    /// whatever a power cut interrupted: the copy is rebuilt while the old
+    /// file exists, and renamed once it is gone. The settings left in the log
+    /// file are removed when it is opened.
+    ///
+    /// The old file is `smartdns.db` when it holds a log, or the one in the
+    /// log directory when there is no settings file yet (the old OpenWrt
+    /// default is in RAM; only the settings go to flash).
+    fn split_old_file(&self, settings_path: &str, log_path: &str) -> Result<(), Box<dyn Error>> {
+        let new_path = format!("{settings_path}.new");
+        let old_in_log_dir = Path::new(log_path).with_file_name(SETTINGS_DB_FILE_NAME);
+        let old = if Path::new(settings_path).exists() {
+            has_logs(settings_path).then(|| settings_path.to_string())
+        } else if old_in_log_dir != Path::new(settings_path) && old_in_log_dir.exists() {
+            Some(old_in_log_dir.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        if let Some(old) = old {
+            self.copy_settings(&old, &new_path)?;
+            if Path::new(log_path).exists() {
+                fs::remove_file(&old)?;
+            } else {
+                remove_sidecars(log_path)?;
+                // another disk: the old log is dropped
+                fs::rename(&old, log_path).or_else(|_| fs::remove_file(&old))?;
+            }
+            remove_sidecars(&old)?;
+            sync_dir(log_path);
+        } else if Path::new(settings_path).exists() || !Path::new(&new_path).exists() {
+            return Ok(());
+        }
+
+        remove_sidecars(settings_path)?;
+        fs::rename(&new_path, settings_path)?;
+        sync_dir(settings_path);
+        Ok(())
+    }
+
+    /// Makes `dest` a database like the one the first start creates, with the
+    /// settings of `src`, in one transaction.
+    fn copy_settings(&self, src: &str, dest: &str) -> Result<(), Box<dyn Error>> {
+        remove_sidecars(dest)?;
+        let _ = fs::remove_file(dest);
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dest);
+        let mut conn = Connection::open(dest)?;
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+        conn.execute_batch("PRAGMA synchronous = FULL")?;
+        conn.execute("ATTACH DATABASE ?1 AS old", [src])?;
+        let tx = conn.transaction()?;
+        self.init_db(&tx)?;
+        tx.execute(
+            "INSERT INTO main.config SELECT key, value FROM old.config",
+            [],
+        )?;
+        tx.commit()?;
+        // closing the old file empties its WAL, which does not move with the file
+        conn.execute_batch("DETACH DATABASE old")?;
+        drop(conn);
+        fs::File::open(dest)?.sync_all()?;
+        sync_dir(dest);
+        Ok(())
+    }
+
+    /// `smartdns.db.system-backup` is the copy of the settings the system
+    /// backup (sysupgrade) took. It replaces the database when it is usable,
+    /// is a leftover when the mark `.local` exists, and is set aside as
+    /// `.unusable` otherwise. A failure never stops the start.
+    fn apply_system_backup(&self, settings_path: &str) {
+        let copy = format!("{settings_path}.system-backup");
+        let mark = format!("{copy}.local");
+        if !Path::new(&copy).exists() {
+            let _ = fs::remove_file(&mark);
+            return;
+        }
+        if Path::new(&mark).exists() {
+            let _ = fs::remove_file(&copy);
+            let _ = fs::remove_file(&mark);
+            return;
+        }
+
+        if let Err(e) = self.restore_system_copy(settings_path, &copy) {
+            let unusable = format!("{copy}.unusable");
+            let _ = fs::rename(&copy, &unusable);
+            sync_dir(settings_path);
+            dns_log!(
+                LogLevel::ERROR,
+                "the system backup cannot be restored ({}), it is kept as {} and the current database stays",
+                e,
+                unusable
+            );
+        }
+    }
+
+    fn restore_system_copy(&self, live: &str, copy: &str) -> Result<(), Box<dyn Error>> {
+        {
+            let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let status: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if status != "ok" {
+                return Err(format!("the copy is damaged: {status}").into());
+            }
+            // only this schema: there is no conversion from another one
+            let version: i32 =
+                conn.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                    row.get(0)
+                })?;
+            if version != self.version {
+                return Err(format!("schema {version}, expected {}", self.version).into());
+            }
+            conn.query_row("SELECT COUNT(*) FROM config", [], |_| Ok(()))?;
+        }
+
+        fs::set_permissions(copy, fs::Permissions::from_mode(0o600))?;
+        remove_sidecars(live)?;
+        fs::rename(copy, live)?;
+        sync_dir(live);
         Ok(())
     }
 
@@ -448,7 +688,7 @@ impl DB {
 
         let conn = conn.as_ref().unwrap();
         let mut stmt =
-            conn.prepare("INSERT OR REPLACE INTO config (key, value) VALUES (?1, ?2)")?;
+            conn.prepare("INSERT OR REPLACE INTO settings.config (key, value) VALUES (?1, ?2)")?;
         let ret = stmt.execute(&[&key, &value]);
 
         if let Err(e) = ret {
@@ -466,7 +706,9 @@ impl DB {
         }
 
         let conn = conn.as_ref().unwrap();
-        let mut stmt = conn.prepare("SELECT key, value FROM config").unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM settings.config")
+            .unwrap();
 
         let rows = stmt.query_map([], |row| {
             let key: String = row.get(0)?;
@@ -573,7 +815,7 @@ impl DB {
 
         let conn = conn.as_ref().unwrap();
         let mut stmt = conn
-            .prepare("SELECT value FROM config WHERE key = ?")
+            .prepare("SELECT value FROM settings.config WHERE key = ?")
             .unwrap();
         let rows = stmt.query_map(&[&key], |row| Ok(row.get(0)?));
 
@@ -696,33 +938,30 @@ impl DB {
     }
 
     pub fn get_db_file_path(&self) -> Option<String> {
-        let conn = self.conn.lock().unwrap();
-        if conn.is_none() {
-            return None;
-        }
-
-        let conn = conn.as_ref().unwrap();
-        conn.path().map(|v| v.to_string())
+        self.conn.lock().unwrap().as_ref()?;
+        Some(self.log_path.lock().unwrap().clone())
     }
 
     pub fn get_readonly_conn(&self) -> Option<Connection> {
-        let conn = self.conn.lock().unwrap();
-        if conn.is_none() {
-            return None;
+        let path = self.get_db_file_path()?;
+        if path == MEMORY_LOG_PATH {
+            // readers of a shared memory database must not wait for the writer's table locks
+            let conn = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_SHARED_CACHE,
+            )
+            .ok()?;
+            conn.execute_batch("PRAGMA read_uncommitted = 1").ok()?;
+            return Some(conn);
         }
 
-        let conn = conn.as_ref().unwrap();
-
-        let read_conn = Connection::open_with_flags(
-            conn.path().unwrap(),
+        Connection::open_with_flags(
+            path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        );
-
-        if let Err(_) = read_conn {
-            return None;
-        }
-
-        Some(read_conn.unwrap())
+        )
+        .ok()
     }
 
     /// # Returns
@@ -738,13 +977,19 @@ impl DB {
         let mut is_cursor_prev = false;
         let param = match param {
             Some(v) => v,
-            None => return Ok((String::new(), String::new(), Vec::new())),
+            None => {
+                return Ok((
+                    " WHERE timestamp <= ?".to_string(),
+                    String::new(),
+                    vec![smartdns::get_utc_time_ms().to_string()],
+                ))
+            }
         };
         let mut order_timestamp_first = true;
         let mut cusor_with_timestamp = false;
 
-        let mut sql_where = Vec::new();
-        let mut sql_param: Vec<String> = Vec::new();
+        let mut sql_where = vec!["timestamp <= ?".to_string()];
+        let mut sql_param = vec![smartdns::get_utc_time_ms().to_string()];
         let mut sql_order = String::new();
 
         if let Some(v) = &param.id {
@@ -807,7 +1052,7 @@ impl DB {
         if let Some(v) = &param.domain_type {
             let mode = param.domain_type_filter_mode.as_deref().unwrap_or("equals").to_lowercase();
             let op = match mode.as_str() {
-                "notequals" => "<>",
+                "notequal" | "notequals" => "<>",
                 "equals" => "=",
                 _ => return Err("domain_type_filter_mode param error".into()),
             };
@@ -825,12 +1070,17 @@ impl DB {
         if let Some(v) = &param.domain_group {
             let mode = param.domain_group_filter_mode.as_deref().unwrap_or("equals").to_lowercase();
             let op = match mode.as_str() {
-                "notequals" => "<>",
+                "notequal" | "notequals" => "<>",
                 "equals" => "=",
                 _ => return Err("domain_group_filter_mode param error".into()),
             };
             if v == "default" {
-                sql_where.push(format!("domain_group {} ''", op));
+                let filter = if op == "=" {
+                    "domain_group IN ('', 'default')"
+                } else {
+                    "domain_group NOT IN ('', 'default')"
+                };
+                sql_where.push(filter.to_string());
             } else {
                 sql_where.push(format!("domain_group {} ?", op));
                 sql_param.push(v.clone());
@@ -946,11 +1196,7 @@ impl DB {
             }
         }
 
-        let sql_where = if sql_where.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", sql_where.join(" AND "))
-        };
+        let sql_where = format!(" WHERE {}", sql_where.join(" AND "));
 
         Ok((sql_where, sql_order, sql_param))
     }

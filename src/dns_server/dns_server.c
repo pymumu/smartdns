@@ -120,8 +120,8 @@ static int _dns_server_resolve_callback_reply_passthrough(struct dns_request *re
 	int ret = 0;
 
 	ret = _dns_server_passthrough_rule_check(request, domain, packet, result_flag, &ttl);
-	if (ret == 0) {
-		return 0;
+	if (ret != -1) {
+		return ret;
 	}
 
 	ttl = _dns_server_get_conf_ttl(request, ttl);
@@ -153,8 +153,14 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 			 dns_client_get_server_type(server_info), domain, request->qtype, packet->head.rcode, request->id);
 
 		if (request->passthrough == 1 && atomic_read(&request->notified) == 0) {
-			return _dns_server_resolve_callback_reply_passthrough(request, domain, packet, inpacket, inpacket_len,
-																  result_flag);
+			ret = _dns_server_resolve_callback_reply_passthrough(request, domain, packet, inpacket, inpacket_len,
+																 result_flag);
+			if (ret != 1) {
+				return ret;
+			}
+
+			/* Rules rewrite this answer, so it cannot be passed through: process it as without the DO bit. */
+			request->passthrough = 2;
 		}
 
 		if (request->prefetch == 0 && request->response_mode == DNS_RESPONSE_MODE_FASTEST_RESPONSE &&
@@ -162,7 +168,7 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 			struct dns_server_post_context context;
 			int ttl = 0;
 			ret = _dns_server_passthrough_rule_check(request, domain, packet, result_flag, &ttl);
-			if (ret != 0) {
+			if (ret == -1) {
 				_dns_server_post_context_init_from(&context, request, packet, inpacket, inpacket_len);
 				context.do_cache = 1;
 				context.do_audit = 1;
@@ -375,11 +381,11 @@ int _dns_server_do_query(struct dns_request *request, int skip_notify_event)
 	}
 
 	// Get reference for DNS query
-	request->request_wait++;
+	_dns_server_request_wait_inc(request);
 	_dns_server_request_get(request);
 	if (dns_client_query(request_domain, request->qtype, dns_server_resolve_callback, request, server_group_name,
 						 &options) != 0) {
-		request->request_wait--;
+		_dns_server_request_wait_dec(request, NULL);
 		_dns_server_request_release(request);
 		tlog(TLOG_DEBUG, "send dns request failed.");
 		goto errout;
@@ -687,6 +693,7 @@ static void _dns_server_period_run_second(void)
 	sec++;
 
 	_dns_server_tcp_idle_check();
+	_dns_server_expire_pending(get_tick_count());
 	_dns_server_check_need_exit();
 
 	if (sec % IPV6_READY_CHECK_TIME == 0 && is_ipv6_ready == 0) {
@@ -905,6 +912,7 @@ int dns_server_init(void)
 	}
 
 	memset(&server, 0, sizeof(server));
+	server.local_addr_cache.fd_netlink = -1;
 	server.neigh_netlink_fd = -1;
 
 	pthread_mutexattr_init(&attr);
@@ -913,6 +921,7 @@ int dns_server_init(void)
 	INIT_LIST_HEAD(&server.conn_list);
 	time(&server.cache_save_time);
 	atomic_set(&server.request_num, 0);
+	atomic_set(&server.tls_handshaking_num, 0);
 	pthread_mutex_init(&server.request_list_lock, NULL);
 	pthread_mutex_init(&server.conn_list_lock, &attr);
 	INIT_LIST_HEAD(&server.request_list);
@@ -996,15 +1005,14 @@ void dns_server_exit(void)
 		server.event_fd = -1;
 	}
 
-	if (server.cache_save_pid > 0) {
-		kill(server.cache_save_pid, SIGKILL);
-		server.cache_save_pid = 0;
-	}
+	_dns_server_cache_wait_checkpoint();
 
 	_dns_server_close_socket();
 	_dns_server_local_addr_cache_destroy();
 	_dns_server_neighbor_cache_remove_all();
-	_dns_server_cache_save(0);
+	if (server.cache_save_pid == 0) {
+		_dns_server_cache_save(0);
+	}
 	_dns_server_request_remove_all();
 	pthread_mutex_destroy(&server.request_list_lock);
 	dns_cache_destroy();

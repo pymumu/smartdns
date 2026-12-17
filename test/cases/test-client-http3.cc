@@ -477,6 +477,17 @@ TEST_F(ClientHTTP3, header_only_without_content_length_keeps_stream_pending)
 #endif
 }
 
+TEST_F(ClientHTTP3, huffman_literal_name_with_plain_value)
+{
+	// QPACK prefix, indexed :status=200, then a Huffman name and a plain value.
+	const unsigned char response[] = {0x01, 0x09, 0x00, 0x00, 0xd9, 0x29, 0x1f, 0x03, 't', 'e', 'x'};
+	struct http_head *http_head = http_head_init(1024, HTTP_VERSION_3_0);
+	ASSERT_NE(http_head, nullptr);
+	EXPECT_EQ(http_head_parse(http_head, response, sizeof(response)), sizeof(response));
+	EXPECT_STREQ(http_head_get_fields_value(http_head, "a"), "tex");
+	http_head_destroy(http_head);
+}
+
 TEST_F(ClientHTTP3, response_without_content_length_accepts_complete_dns_message)
 {
 #if defined(OSSL_QUIC1_VERSION) && !defined(OPENSSL_NO_QUIC)

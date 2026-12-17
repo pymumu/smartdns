@@ -252,7 +252,7 @@ bool MockServer::Start(const std::string &url, ServerRequest callback)
 		return false;
 	}
 
-	if (parse_uri(url.c_str(), c_scheme, c_host, &port, c_path) != 0) {
+	if (parse_uri(url.c_str(), c_scheme, c_host, &port, c_path, sizeof(c_path)) != 0) {
 		return false;
 	}
 

@@ -35,6 +35,8 @@ void _fast_ping_close_host_sock(struct ping_host_struct *ping_host);
 
 void _fast_ping_remove_all(void);
 
+void _fast_ping_retire_hosts(void);
+
 #ifdef __cplusplus
 }
 #endif /*__cplusplus */

@@ -264,7 +264,7 @@ static int _dns_client_process_https_streams(struct dns_server_info *server_info
 	}
 
 	pthread_mutex_lock(&server_info->lock);
-	list_for_each_entry_safe(stream, tmp, &server_info->conn_stream_list, server_list)
+	list_for_each_entry_safe(stream, tmp, &server_info->http2_pending_stream_list, server_list)
 	{
 		if (stream->send_buff.len == 0) {
 			continue;

@@ -22,6 +22,8 @@ SMARTDNS_DOWNLOAD_TMP_DIR="/tmp/smartdns-download"
 SMARTDNS_DEFAULT_FORWARDING_FILE="/etc/smartdns/domain-forwarding.list"
 SMARTDNS_DEFAULT_DOMAIN_BLOCK_FILE="/etc/smartdns/domain-block.list"
 SMARTDNS_CONF_DIR="/etc/smartdns"
+SMARTDNS_CRONTAB="/etc/crontabs/root"
+SMARTDNS_CRON_ENTRY_FILE="$SMARTDNS_CONF_DIR/.auto-update-cron"
 SMARTDNS_CONF_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/conf.d"
 SMARTDNS_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/download"
 SMARTDNS_DOMAIN_LIST_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/domain-set"
@@ -289,15 +291,29 @@ restart_crond()
 	/etc/init.d/cron restart >/dev/null 2>&1
 }
 
+auto_update_cron_entry()
+{
+	printf '%s\n' "0 $auto_update_day_time * * $auto_update_week_time /etc/init.d/smartdns updatefiles"
+}
+
 disable_auto_update()
 {
 	local no_restart="$1"
-	grep "/etc/init.d/smartdns updatefiles" /etc/crontabs/root 1>/dev/null 2>&1
-	if [ $? -ne 0 ]; then
-		return 
+	local cron_entry pattern
+	if [ -f "$SMARTDNS_CRON_ENTRY_FILE" ]; then
+		IFS= read -r cron_entry < "$SMARTDNS_CRON_ENTRY_FILE"
+		if [ -z "$cron_entry" ] || ! grep -Fqx -- "$cron_entry" "$SMARTDNS_CRONTAB" 2>/dev/null; then
+			rm -f "$SMARTDNS_CRON_ENTRY_FILE"
+			return
+		fi
+		pattern="$(printf '%s\n' "$cron_entry" | sed 's/[][\.^$*|]/\\&/g')"
+		sed -i "\\|^${pattern}\$|d" "$SMARTDNS_CRONTAB" || return 1
+	else
+		pattern='^([0-9]+|\*) ([0-9]+|\*) \* \* ([0-9]+|\*) /etc/init\.d/smartdns updatefiles$'
+		grep -Eq -- "$pattern" "$SMARTDNS_CRONTAB" 2>/dev/null || return 0
+		sed -E -i "\\#$pattern#d" "$SMARTDNS_CRONTAB" || return 1
 	fi
-
-	sed -i '\@/etc/init.d/smartdns updatefiles@d' /etc/crontabs/root
+	rm -f "$SMARTDNS_CRON_ENTRY_FILE"
 
 	if [ "$no_restart" = "1" ]; then
 		return
@@ -308,14 +324,20 @@ disable_auto_update()
 
 enable_auto_update()
 {
-	local cron_entry="0 $auto_update_day_time * * $auto_update_week_time /etc/init.d/smartdns updatefiles"
-	grep -Fqx "$cron_entry" /etc/crontabs/root 2>/dev/null
-	if [ $? -eq 0 ]; then
-		return 
+	local cron_entry="$(auto_update_cron_entry)"
+	local previous=""
+	if [ -f "$SMARTDNS_CRON_ENTRY_FILE" ]; then
+		IFS= read -r previous < "$SMARTDNS_CRON_ENTRY_FILE"
+	fi
+	if [ "$previous" != "$cron_entry" ]; then
+		disable_auto_update 1 || return 1
 	fi
 
-	disable_auto_update 1
-	echo "$cron_entry" >> /etc/crontabs/root
+	printf '%s\n' "$cron_entry" > "$SMARTDNS_CRON_ENTRY_FILE" || return 1
+	if grep -Fqx -- "$cron_entry" "$SMARTDNS_CRONTAB" 2>/dev/null; then
+		return 0
+	fi
+	printf '%s\n' "$cron_entry" >> "$SMARTDNS_CRONTAB" || return 1
 	restart_crond
 }
 
@@ -920,6 +942,35 @@ load_service()
 
 	config_foreach load_server "server"
 
+	# before the user's files, so that their smartdns-ui settings win
+	config_get_bool ui "$section" "ui" '0'
+
+	[ "$ui" = "1" ] && {
+		config_get ui_port "$section" "ui_port" "6080"
+		config_get ui_data_dir "$section" "ui_data_dir"
+		config_get ui_log_dir "$section" "ui_log_dir"
+		config_get ui_log_max_age "$section" "ui_log_max_age" "30"
+
+		ui_log_max_age_s=$((ui_log_max_age * 86400))
+
+		# The settings (password, UI settings) are small and live on flash. The
+		# query log is written all the time and stays in RAM (/var is tmpfs),
+		# unless the user chose a data directory: the logs stay there then.
+		# A database of the old default in /var/lib/smartdns is split at the
+		# first start: its settings go to flash, its logs stay where they are.
+		[ -z "$ui_data_dir" ] && {
+			ui_data_dir="/etc/smartdns/data"
+			[ -z "$ui_log_dir" ] && ui_log_dir="/var/lib/smartdns"
+		}
+
+		conf_append "plugin" "smartdns_ui.so"
+		conf_append "smartdns-ui.www-root" "/usr/share/smartdns/wwwroot"
+		conf_append "smartdns-ui.ip" "http://[::]:$ui_port"
+		conf_append "data-dir" "$ui_data_dir"
+		[ -n "$ui_log_dir" ] && conf_append "smartdns-ui.log-dir" "$ui_log_dir"
+		conf_append "smartdns-ui.max-query-log-age" "$ui_log_max_age_s"
+	}
+
 	config_list_foreach "$section" "conf_files" conf_append_conf_files
 
 	config_list_foreach "$section" "hosts_files" conf_append_hosts_files
@@ -933,22 +984,6 @@ load_service()
 	config_foreach load_IP_rule_list "ip-rule"
 
 	config_foreach load_IP_rule_list "ip-rule-list"
-
-	config_get_bool ui "$section" "ui" '0'
-
-	[ "$ui" = "1" ] && {
-		config_get ui_port "$section" "ui_port" "6080"
-		config_get ui_data_dir "$section" "ui_data_dir" "/var/lib/smartdns"
-		config_get ui_log_max_age "$section" "ui_log_max_age" "30"
-
-		ui_log_max_age_s=$((ui_log_max_age * 86400))
-
-		conf_append "plugin" "smartdns_ui.so"
-		conf_append "smartdns-ui.www-root" "/usr/share/smartdns/wwwroot"
-		conf_append "smartdns-ui.ip" "http://[::]:$ui_port"
-		conf_append "data-dir" "$ui_data_dir"
-		conf_append "smartdns-ui.max-query-log-age" "$ui_log_max_age_s"
-	}
 
 	{
 		echo "conf-file $ADDRESS_CONF"
