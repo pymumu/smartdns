@@ -324,6 +324,10 @@ static int _dns_get_domain_offset(struct dns_context *context, const char *domai
 			return -1;
 		}
 
+		if (strncmp(domain_check, domain, DNS_MAX_CNAME_LEN) != 0) {
+			continue;
+		}
+
 		return dict->names[i].pos;
 	}
 
