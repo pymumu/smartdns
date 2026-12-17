@@ -602,3 +602,41 @@ TEST_F(Server, nul_byte_in_label_rejected)
 
 	EXPECT_NE(dns_decode(packet, sizeof(pkt_buf), wire, sizeof(wire)), 0);
 }
+
+TEST_F(Server, name_compression_hash_collision)
+{
+	/* both names have the same hash in the name compression dictionary */
+	const char *domain = "an.example.com";
+	const char *cname = "c0.example.com";
+	unsigned char addr[4] = {1, 2, 3, 4};
+	unsigned char pkt_buf[DNS_PACKSIZE];
+	unsigned char wire[DNS_PACKSIZE];
+	struct dns_packet *packet = (struct dns_packet *)pkt_buf;
+	struct dns_head head = {};
+
+	ASSERT_EQ(dns_packet_init(packet, sizeof(pkt_buf), &head), 0);
+	ASSERT_EQ(dns_add_domain(packet, domain, DNS_T_A, DNS_C_IN), 0);
+	ASSERT_EQ(dns_add_CNAME(packet, DNS_RRS_AN, domain, 300, cname), 0);
+	ASSERT_EQ(dns_add_A(packet, DNS_RRS_AN, cname, 300, addr), 0);
+	int len = dns_encode(wire, sizeof(wire), packet);
+	ASSERT_GT(len, 0);
+	ASSERT_EQ(dns_decode(packet, sizeof(pkt_buf), wire, len), 0);
+
+	int count = 0;
+	int ttl = 0;
+	char name[DNS_MAX_CNAME_LEN];
+	char target[DNS_MAX_CNAME_LEN];
+	struct dns_rrs *rrs = dns_get_rrs_start(packet, DNS_RRS_AN, &count);
+	ASSERT_EQ(count, 2);
+	ASSERT_EQ(dns_get_CNAME(rrs, name, sizeof(name), &ttl, target, sizeof(target)), 0);
+	EXPECT_STREQ(name, domain);
+	EXPECT_STREQ(target, cname);
+
+	rrs = dns_get_rrs_next(packet, rrs);
+	ASSERT_NE(rrs, nullptr);
+	ASSERT_EQ(dns_get_A(rrs, name, sizeof(name), &ttl, addr), 0);
+	EXPECT_STREQ(name, cname);
+
+	/* "example.com" and the second "c0.example.com" are still compressed */
+	EXPECT_EQ(len, 65);
+}
