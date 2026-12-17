@@ -25,6 +25,8 @@
 #include <openssl/ssl.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <string.h>
 
 int _dns_server_epoll_ctl(struct dns_server_conn_head *head, int op, uint32_t events)
 {
@@ -166,6 +168,20 @@ void _dns_server_close_socket_server(void)
 void _dns_server_client_touch(struct dns_server_conn_head *conn)
 {
 	time(&conn->last_request_time);
+}
+
+void _dns_server_conn_set_rst(struct dns_server_conn_head *conn)
+{
+	struct linger so_linger;
+
+	if (conn == NULL || conn->fd <= 0) {
+		return;
+	}
+
+	memset(&so_linger, 0, sizeof(so_linger));
+	so_linger.l_onoff = 1;
+	so_linger.l_linger = 0;
+	setsockopt(conn->fd, SOL_SOCKET, SO_LINGER, &so_linger, sizeof(so_linger));
 }
 
 int _dns_server_client_close(struct dns_server_conn_head *conn)

@@ -442,6 +442,30 @@ out:
 	return ret;
 }
 
+int _dns_server_is_query_limit_exceeded(void)
+{
+	static time_t last_log_time = 0;
+	time_t now = 0;
+
+	if (dns_conf.max_query_limit <= 0) {
+		return 0;
+	}
+
+	/* Reject a new query once the concurrent request count has reached the limit,
+	 * matching the original post-increment "request_num > max_query_limit" check. */
+	if (atomic_read(&server.request_num) < dns_conf.max_query_limit) {
+		return 0;
+	}
+
+	now = time(NULL);
+	if (now - last_log_time > 120) {
+		last_log_time = now;
+		tlog(TLOG_WARN, "maximum number of dns queries reached, max: %d", dns_conf.max_query_limit);
+	}
+
+	return 1;
+}
+
 int _dns_server_recv(struct dns_server_conn_head *conn, unsigned char *inpacket, int inpacket_len,
 					 struct sockaddr_storage *local, socklen_t local_len, struct sockaddr_storage *from,
 					 socklen_t from_len)
@@ -453,6 +477,7 @@ int _dns_server_recv(struct dns_server_conn_head *conn, unsigned char *inpacket,
 	struct dns_packet *packet = (struct dns_packet *)packet_buff;
 	struct dns_request *request = NULL;
 	struct dns_client_rules *client_rules = NULL;
+	int query_limit_exceeded = 0;
 
 	/* decode packet */
 	tlog(TLOG_DEBUG, "recv query packet from %s, len = %d, type = %d",
@@ -469,6 +494,31 @@ int _dns_server_recv(struct dns_server_conn_head *conn, unsigned char *inpacket,
 
 	if (smartdns_plugin_func_server_recv(packet, inpacket, inpacket_len, local, local_len, from, from_len) != 0) {
 		return 0;
+	}
+
+	/* Check max-query-limit before allocating a dns_request (~2KB) and before entering
+	 * the memory queue, so that over-limit queries do not consume memory and are not
+	 * reflected back (UDP source address can be spoofed, causing DNS amplification). */
+	query_limit_exceeded = _dns_server_is_query_limit_exceeded();
+	if (query_limit_exceeded) {
+		switch (conn->type) {
+		case DNS_CONN_TYPE_UDP_SERVER:
+			/* Silently drop the query: avoid creating dns_request and avoid reflection. */
+			return 0;
+		case DNS_CONN_TYPE_TCP_CLIENT:
+			/* Reject the connection with a TCP RST. */
+			_dns_server_conn_set_rst(conn);
+			return RECV_ERROR_CLOSE;
+		case DNS_CONN_TYPE_TLS_CLIENT:
+		case DNS_CONN_TYPE_HTTPS_CLIENT:
+		case DNS_CONN_TYPE_HTTP_CLIENT:
+		case DNS_CONN_TYPE_HTTP2_STREAM:
+			/* Reply SERVFAIL on the existing connection and close it after the
+			 * send queue is flushed. Handled below. */
+			break;
+		default:
+			return 0;
+		}
 	}
 
 	tlog(TLOG_DEBUG,
@@ -500,14 +550,12 @@ int _dns_server_recv(struct dns_server_conn_head *conn, unsigned char *inpacket,
 	tlog(TLOG_DEBUG, "query %s from %s, qtype: %d, id: %d, query-num: %ld", request->domain, name, request->qtype,
 		 request->id, atomic_read(&server.request_num));
 
-	if (atomic_read(&server.request_num) > dns_conf.max_query_limit && dns_conf.max_query_limit > 0) {
-		static time_t last_log_time = 0;
-		time_t now = time(NULL);
-		if (now - last_log_time > 120) {
-			last_log_time = now;
-			tlog(TLOG_WARN, "maximum number of dns queries reached, max: %d", dns_conf.max_query_limit);
-		}
-		request->rcode = DNS_RC_REFUSED;
+	if (query_limit_exceeded) {
+		/* Existing connection over the query limit: reply SERVFAIL only. Do NOT close the
+		 * connection here, otherwise other in-flight requests on the same connection would
+		 * be interrupted; the connection naturally recovers once the concurrent request
+		 * count drops back below the limit. */
+		request->rcode = DNS_RC_SERVFAIL;
 		ret = 0;
 		goto errout;
 	}
