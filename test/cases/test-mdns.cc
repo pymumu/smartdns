@@ -120,6 +120,41 @@ TEST(mDNS, AbandonedPendingOwnerReleasesWaiters)
 	EXPECT_TRUE(list_empty(&waiter->pending_list));
 }
 
+TEST(mDNS, DualstackCompanionFinishingFirstKeepsTheAnswer)
+{
+	constexpr int client_port = 62065;
+	std::atomic<int> upstream_a{0};
+	smartdns::MockServer upstream;
+	smartdns::Server server(smartdns::Server::CREATE_MODE_THREAD);
+	auto reply = [&](struct smartdns::ServerRequestContext *request) {
+		// Only the retry of the A query is answered, after the companion has finished.
+		if (request->qtype == DNS_T_A && upstream_a.fetch_add(1) == 0) {
+			return smartdns::SERVER_REQUEST_NO_RESPONSE;
+		}
+		const char *ip = request->qtype == DNS_T_A ? "192.0.2.10" : "2001:db8::10";
+		return upstream.AddIP(request, request->domain.c_str(), ip, 60) ? smartdns::SERVER_REQUEST_OK
+																		: smartdns::SERVER_REQUEST_ERROR;
+	};
+	ASSERT_TRUE(upstream.Start("udp://" DNS_MDNS_IP ":" + std::to_string(DNS_MDNS_PORT), reply));
+	server.MockPing(PING_TYPE_ICMP, "192.0.2.10", 60, 10);
+	server.MockPing(PING_TYPE_ICMP, "2001:db8::10", 60, 10);
+	ASSERT_TRUE(server.Start("bind 127.0.0.1:" + std::to_string(client_port) + R"""(
+wait-for-runtime-upstreams yes
+mdns-lookup yes
+dualstack-ip-selection yes
+speed-check-mode ping
+response-mode first-ping
+cache-size 0
+log-level warn
+)"""));
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("slow.local A +tries=1 +time=5", client_port));
+	EXPECT_GT(upstream_a.load(), 1);
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "192.0.2.10");
+}
+
 TEST(mDNS, ImmediateDualstackDrainsPendingWaiters)
 {
 	constexpr char domain[] = "pending-fast.local";

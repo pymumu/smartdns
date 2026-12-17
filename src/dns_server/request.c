@@ -557,14 +557,14 @@ void _dns_server_query_end(struct dns_request *request)
 	int request_wait = 0;
 	struct dns_conf_group *conf = request->conf;
 
-	/* if mdns request timeout */
-	if (request->is_mdns_lookup == 1 && request->rcode == DNS_RC_SERVFAIL) {
+	request_wait = _dns_server_request_wait_dec(request, &ip_num);
+
+	/* if mdns request timeout, a dualstack companion may end while the query itself is still waiting */
+	if (request_wait == 1 && request->is_mdns_lookup == 1 && request->rcode == DNS_RC_SERVFAIL) {
 		request->rcode = DNS_RC_NOERROR;
 		request->force_soa = 1;
 		request->ip_ttl = _dns_server_get_conf_ttl(request, DNS_SERVER_ADDR_TTL);
 	}
-
-	request_wait = _dns_server_request_wait_dec(request, &ip_num);
 
 	/* Not need to wait check result if only has one ip address */
 	if (ip_num <= 1 && request_wait == 1) {
