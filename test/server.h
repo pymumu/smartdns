@@ -93,6 +93,8 @@ struct ServerRequestContext {
 	struct dns_packet *response_packet;
 	int response_data_max_len;
 	int response_data_len;
+	/* set by tests to craft a response with a modified/absent question */
+	bool echo_question;
 };
 
 typedef enum {

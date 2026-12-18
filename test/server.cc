@@ -104,6 +104,7 @@ void MockServer::Run()
 			struct dns_packet *packet = (struct dns_packet *)packet_buff;
 			struct ServerRequestContext request;
 			memset(&request, 0, sizeof(request));
+			request.echo_question = true;
 
 			ret = dns_decode(packet, sizeof(packet_buff), in_buff, len);
 			if (ret == 0) {
@@ -149,17 +150,24 @@ void MockServer::Run()
 			head.rcode = DNS_RC_NOERROR;
 			dns_packet_init(request.response_packet, sizeof(response_packet_buff), &head);
 
+			auto echo_question = [&]() {
+				if (request.echo_question && !request.domain.empty() && request.response_packet->head.qdcount == 0) {
+					dns_add_domain(request.response_packet, request.domain.c_str(), request.qtype, request.qclass);
+				}
+			};
+
 			auto callback_ret = callback_(&request);
 			if (callback_ret == SERVER_REQUEST_ERROR) {
 				dns_packet_init(request.response_packet, sizeof(response_packet_buff), &head);
 				request.response_packet->head.rcode = DNS_RC_SERVFAIL;
-				dns_add_domain(request.response_packet, request.domain.c_str(), request.qtype, request.qclass);
+				echo_question();
 				request.response_data_len =
 					dns_encode(request.response_data, request.response_data_max_len, request.response_packet);
 			} else if (callback_ret == SERVER_REQUEST_NO_RESPONSE) {
 				continue;
 			} else if (request.response_data_len == 0) {
 				if (callback_ret == SERVER_REQUEST_OK) {
+					echo_question();
 					request.response_data_len =
 						dns_encode(request.response_data, request.response_data_max_len, request.response_packet);
 				} else if (callback_ret == SERVER_REQUEST_SOA) {
@@ -173,7 +181,7 @@ void MockServer::Run()
 					soa.expire = 86400;
 					soa.minimum = 3600;
 					dns_packet_init(request.response_packet, sizeof(response_packet_buff), &head);
-					dns_add_domain(request.response_packet, request.domain.c_str(), request.qtype, request.qclass);
+					echo_question();
 					request.response_packet->head.rcode = DNS_RC_NXDOMAIN;
 					dns_add_SOA(request.response_packet, DNS_RRS_AN, request.domain.c_str(), 1, &soa);
 					request.response_data_len =

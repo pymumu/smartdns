@@ -440,8 +440,7 @@ static int _dns_client_process_quic_stream_read(struct dns_server_info *server_i
 			}
 
 			memcpy(conn_stream->recv_buff.data + 2, &qid, 2);
-			if (_dns_client_recv(server_info, conn_stream->recv_buff.data + 2, conn_stream->recv_buff.len - 2,
-								 &server_info->addr, server_info->ai_addrlen) != 0) {
+			if (_dns_client_recv(server_info, conn_stream->recv_buff.data + 2, conn_stream->recv_buff.len - 2, NULL, 0) != 0) {
 				break;
 			}
 			stream_ret = 0;
