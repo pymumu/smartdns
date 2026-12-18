@@ -41,6 +41,9 @@ extern "C" {
 #define IPV6_READY_CHECK_TIME 180
 #define DNS_SERVER_TMOUT_TTL (5 * 60)
 #define DNS_SERVER_FAIL_TTL (3)
+/* Wait this long for ip-rules -cname targets, then reply with what is resolved; the reply ttl is short. */
+#define DNS_SERVER_IP_RULE_CNAME_WAIT (500)
+#define DNS_SERVER_IP_RULE_CNAME_TIMEOUT_TTL (5)
 #define DNS_SERVER_SOA_TTL (30)
 #define DNS_SERVER_ADDR_TTL (60)
 #define DNS_CONN_BUFF_SIZE 4096
@@ -413,6 +416,9 @@ struct dns_request {
 	} ip_rule_cname_originals[MAX_IP_NUM];
 	int ip_rule_cname_original_count;
 	atomic_t ip_rule_cname_wait;
+	/* Tick after which the client is answered without the unfinished targets. */
+	unsigned long ip_rule_cname_deadline;
+	int ip_rule_cname_timed_out;
 
 	int has_cname_loop;
 

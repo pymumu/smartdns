@@ -601,3 +601,131 @@ ip-rules 192.0.2.1/32 -cname target.test
 	EXPECT_TRUE(overlap.replacement_started);
 	EXPECT_TRUE(overlap.source_entry_locked);
 }
+
+TEST_F(IPRule, cname_keeps_originals_when_target_servfails)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->domain == "target.test") {
+			return smartdns::SERVER_REQUEST_ERROR;
+		}
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "192.0.2.1", 300);
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:60053
+server 127.0.0.1:61053
+speed-check-mode none
+dualstack-ip-selection no
+cache-size 0
+rr-ttl-min 1
+ip-rules 192.0.2.1/32 -cname target.test
+)"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("source.test A", 60053));
+	EXPECT_EQ(client.GetStatus(), "NOERROR");
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "192.0.2.1");
+}
+
+TEST_F(IPRule, cname_replies_originals_when_target_never_answers)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->domain == "target.test") {
+			return smartdns::SERVER_REQUEST_NO_RESPONSE;
+		}
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "192.0.2.1", 300);
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "198.51.100.2", 300);
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:60053
+server 127.0.0.1:61053
+speed-check-mode none
+dualstack-ip-selection no
+cache-size 0
+rr-ttl-min 1
+ip-rules 192.0.2.1/32 -cname target.test
+)"));
+	smartdns::Client client;
+	auto begin = std::chrono::steady_clock::now();
+	ASSERT_TRUE(client.Query("source.test A", 60053));
+	auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
+	EXPECT_LT(elapsed.count(), 1500);
+	EXPECT_EQ(client.GetStatus(), "NOERROR");
+	ASSERT_EQ(client.GetAnswerNum(), 2);
+	std::vector<std::string> addresses;
+	for (auto &answer : client.GetAnswer()) {
+		EXPECT_LE(answer.GetTTL(), 5);
+		addresses.push_back(answer.GetData());
+	}
+	std::sort(addresses.begin(), addresses.end());
+	EXPECT_EQ(addresses, (std::vector<std::string>{"192.0.2.1", "198.51.100.2"}));
+}
+
+TEST_F(IPRule, cname_late_target_result_does_not_reply_twice_and_next_query_retries)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	std::atomic<int> target_queries(0);
+	ASSERT_TRUE(
+		upstream.Start("udp://127.0.0.1:61053", [&target_queries](struct smartdns::ServerRequestContext *request) {
+			if (request->domain == "target.test") {
+				/* The first target lookup answers only after the rewrite deadline. */
+				if (target_queries++ == 0) {
+					usleep(900 * 1000);
+				}
+				smartdns::MockServer::AddIP(request, request->domain.c_str(), "203.0.113.9", 300);
+				return smartdns::SERVER_REQUEST_OK;
+			}
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), "192.0.2.1", 300);
+			return smartdns::SERVER_REQUEST_OK;
+		}));
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:60053
+server 127.0.0.1:61053
+speed-check-mode none
+dualstack-ip-selection no
+cache-size 1024
+rr-ttl-min 1
+ip-rules 192.0.2.1/32 -cname target.test
+)"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("source.test A", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "192.0.2.1");
+	EXPECT_LE(client.GetAnswer()[0].GetTTL(), 5);
+
+	/* Let the late target result arrive and the short fallback TTL expire. */
+	sleep(6);
+	ASSERT_TRUE(client.Query("source.test A", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "203.0.113.9");
+}
+
+TEST_F(IPRule, cname_replaces_with_target_when_target_answers_in_time)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->domain == "target.test") {
+			usleep(100 * 1000);
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), "203.0.113.9", 300);
+		} else {
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), "192.0.2.1", 300);
+		}
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:60053
+server 127.0.0.1:61053
+speed-check-mode none
+dualstack-ip-selection no
+cache-size 0
+rr-ttl-min 1
+ip-rules 192.0.2.1/32 -cname target.test
+)"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("source.test A", 60053));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "203.0.113.9");
+}

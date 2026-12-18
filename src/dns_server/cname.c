@@ -23,6 +23,10 @@
 
 static void _dns_server_finish_ip_rule_cname(struct dns_request *request)
 {
+	if (request->ip_rule_cname_timed_out) {
+		return;
+	}
+
 	if (atomic_dec_and_test(&request->ip_rule_cname_wait)) {
 		_dns_server_request_complete_with_all_IPs(request, 1);
 	}
@@ -50,6 +54,12 @@ static DNS_CHILD_POST_RESULT _dns_server_process_ip_rule_cname_callback(struct d
 		}
 #endif
 		pthread_mutex_lock(&request->ip_map_lock);
+		if (request->ip_rule_cname_timed_out) {
+			/* The client already got its answer without this target. */
+			pthread_mutex_unlock(&request->ip_map_lock);
+			pthread_mutex_unlock(&child_request->ip_map_lock);
+			return DNS_CHILD_POST_SKIP;
+		}
 		/* The primary address can come from a local answer without an address map. */
 		_dns_ip_address_check_add_locked(request, child_request->domain, child_request->ip_addr, type,
 										 child_request->ping_time, &replacement);
@@ -97,6 +107,9 @@ void _dns_server_process_ip_rule_cname(struct dns_request *request)
 		return;
 	}
 
+	pthread_mutex_lock(&request->ip_map_lock);
+	request->ip_rule_cname_deadline = get_tick_count() + DNS_SERVER_IP_RULE_CNAME_WAIT;
+	pthread_mutex_unlock(&request->ip_map_lock);
 	for (int i = 0; i < request->ip_rule_cname_original_count; i++) {
 		const char *target = request->ip_rule_cname_originals[i].target;
 		int j = 0;
@@ -130,6 +143,34 @@ void _dns_server_process_ip_rule_cname(struct dns_request *request)
 		_dns_server_finish_ip_rule_cname(request);
 	}
 	_dns_server_finish_ip_rule_cname(request);
+}
+
+/* Called without locks; the timeout handler re-checks under the request's IP map lock. */
+int _dns_server_ip_rule_cname_due(struct dns_request *request, unsigned long now)
+{
+	return request->prefetch == 0 && request->ip_rule_cname_deadline != 0 && now >= request->ip_rule_cname_deadline &&
+		   atomic_read(&request->ip_rule_cname_wait) > 0 && request->ip_rule_cname_timed_out == 0;
+}
+
+/* Some targets have not finished in time: answer now with the originals and the targets
+ * already resolved. The answer is not cached and lives briefly, so the next query retries. */
+void _dns_server_ip_rule_cname_timeout(struct dns_request *request)
+{
+	pthread_mutex_lock(&request->ip_map_lock);
+	if (request->ip_rule_cname_timed_out || atomic_read(&request->ip_rule_cname_wait) <= 0) {
+		pthread_mutex_unlock(&request->ip_map_lock);
+		return;
+	}
+	tlog(TLOG_INFO, "ip-rules cname targets of %s not ready, reply with current answers.", request->domain);
+	request->ip_rule_cname_timed_out = 1;
+	atomic_set(&request->ip_rule_cname_wait, 0);
+	if (request->ip_ttl == 0 || request->ip_ttl > DNS_SERVER_IP_RULE_CNAME_TIMEOUT_TTL) {
+		request->ip_ttl = DNS_SERVER_IP_RULE_CNAME_TIMEOUT_TTL;
+	}
+	request->no_cache = 1;
+	pthread_mutex_unlock(&request->ip_map_lock);
+
+	_dns_server_request_complete_with_all_IPs(request, 1);
 }
 
 static int _dns_server_has_exact_local_record(struct dns_request *request)

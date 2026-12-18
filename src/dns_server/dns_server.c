@@ -716,6 +716,7 @@ static void _dns_server_period_run(unsigned int msec)
 	struct dns_request *request = NULL;
 	struct dns_request *tmp = NULL;
 	LIST_HEAD(check_list);
+	LIST_HEAD(cname_list);
 
 	if ((msec % 10) == 0) {
 		_dns_server_period_run_second();
@@ -726,6 +727,12 @@ static void _dns_server_period_run(unsigned int msec)
 	pthread_mutex_lock(&server.request_list_lock);
 	list_for_each_entry_safe(request, tmp, &server.request_list, list)
 	{
+		if (_dns_server_ip_rule_cname_due(request, now)) {
+			_dns_server_request_get(request);
+			list_add_tail(&request->check_list, &cname_list);
+			continue;
+		}
+
 		/* Need to use tcping detection speed */
 		int check_order = request->check_order + 1;
 		if (atomic_read(&request->ip_map_num) == 0 || request->has_soa) {
@@ -740,6 +747,13 @@ static void _dns_server_period_run(unsigned int msec)
 		}
 	}
 	pthread_mutex_unlock(&server.request_list_lock);
+
+	list_for_each_entry_safe(request, tmp, &cname_list, check_list)
+	{
+		_dns_server_ip_rule_cname_timeout(request);
+		list_del_init(&request->check_list);
+		_dns_server_request_release(request);
+	}
 
 	list_for_each_entry_safe(request, tmp, &check_list, check_list)
 	{
