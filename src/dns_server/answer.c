@@ -422,6 +422,53 @@ static int _dns_server_process_answer_HTTPS(struct dns_rrs *rrs, struct dns_requ
 	return 0;
 }
 
+/* The CNAME records of one answer are not required to be in chain order, so follow the chain from the queried name
+ * instead of relying on the record order. Returns 1 when the chain starts at the queried name. */
+static int _dns_server_process_answer_cname(struct dns_request *request, struct dns_packet *packet, char *cname)
+{
+	int has_cname = 0;
+
+	for (int hop = 0; hop < DNS_SERVER_MAX_CNAME_HOP; hop++) {
+		int found = 0;
+
+		for (int j = 1; j < DNS_RRS_OPT && found == 0; j++) {
+			int rr_count = 0;
+			struct dns_rrs *rrs = dns_get_rrs_start(packet, j, &rr_count);
+			for (int i = 0; i < rr_count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
+				char domain_name[DNS_MAX_CNAME_LEN] = {0};
+				char domain_cname[DNS_MAX_CNAME_LEN] = {0};
+				int ttl = 0;
+
+				if (rrs->type != DNS_T_CNAME) {
+					continue;
+				}
+
+				dns_get_CNAME(rrs, domain_name, DNS_MAX_CNAME_LEN, &ttl, domain_cname, DNS_MAX_CNAME_LEN);
+				if (strncasecmp(domain_name, hop == 0 ? request->domain : cname, DNS_MAX_CNAME_LEN - 1) != 0) {
+					continue;
+				}
+
+				safe_strncpy(cname, domain_cname, DNS_MAX_CNAME_LEN);
+				if (request->conf->dns_force_no_cname == 0) {
+					request->has_cname = 1;
+					safe_strncpy(request->cname, cname, sizeof(request->cname));
+				}
+				request->ttl_cname = _dns_server_get_conf_ttl(request, ttl);
+				tlog(TLOG_DEBUG, "name: %s ttl: %d cname: %s\n", domain_name, ttl, cname);
+				has_cname = 1;
+				found = 1;
+				break;
+			}
+		}
+
+		if (found == 0) {
+			break;
+		}
+	}
+
+	return has_cname;
+}
+
 int _dns_server_process_answer(struct dns_request *request, const char *domain, struct dns_packet *packet,
 							   unsigned int result_flag, int *need_passthrouh)
 {
@@ -450,6 +497,11 @@ int _dns_server_process_answer(struct dns_request *request, const char *domain, 
 		}
 
 		return DNS_CLIENT_ACTION_UNDEFINE;
+	}
+
+	if (_dns_server_process_answer_cname(request, packet, cname) != 0) {
+		request->rcode = packet->head.rcode;
+		is_rcode_set = 1;
 	}
 
 	for (j = 1; j < DNS_RRS_OPT; j++) {
@@ -488,24 +540,9 @@ int _dns_server_process_answer(struct dns_request *request, const char *domain, 
 				dns_get_CNAME(rrs, name, DNS_MAX_CNAME_LEN, &ttl, nsname, DNS_MAX_CNAME_LEN);
 				tlog(TLOG_DEBUG, "NS: %s ttl: %d nsname: %s\n", name, ttl, nsname);
 			} break;
-			case DNS_T_CNAME: {
-				char domain_name[DNS_MAX_CNAME_LEN] = {0};
-				char domain_cname[DNS_MAX_CNAME_LEN] = {0};
-				dns_get_CNAME(rrs, domain_name, DNS_MAX_CNAME_LEN, &ttl, domain_cname, DNS_MAX_CNAME_LEN);
-				if (strncasecmp(domain_name, request->domain, DNS_MAX_CNAME_LEN - 1) != 0 &&
-					strncasecmp(domain_name, cname, DNS_MAX_CNAME_LEN - 1) != 0) {
-					continue;
-				}
-				safe_strncpy(cname, domain_cname, DNS_MAX_CNAME_LEN);
-				if (request->conf->dns_force_no_cname == 0) {
-					request->has_cname = 1;
-					safe_strncpy(request->cname, cname, sizeof(request->cname));
-				}
-				request->ttl_cname = _dns_server_get_conf_ttl(request, ttl);
-				request->rcode = packet->head.rcode;
-				is_rcode_set = 1;
-				tlog(TLOG_DEBUG, "name: %s ttl: %d cname: %s\n", domain_name, ttl, cname);
-			} break;
+			case DNS_T_CNAME:
+				/* handled before the records are walked */
+				break;
 			case DNS_T_HTTPS: {
 				ret = _dns_server_process_answer_HTTPS(rrs, request, domain, cname, result_flag);
 				if (ret == -1) {
