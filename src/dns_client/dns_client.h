@@ -286,6 +286,8 @@ struct dns_query_struct {
 
 	/* retry count */
 	atomic_t retry_count;
+	/* fallback group was selected for at least one retry */
+	atomic_t fallback_sent;
 
 	/* has result */
 	int has_result;
