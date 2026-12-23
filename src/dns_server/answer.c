@@ -36,6 +36,13 @@ static void _dns_server_record_ip_rule_cname_original(struct dns_request *reques
 	dns_type_t addr_type = addr_len == DNS_RR_A_LEN ? DNS_T_A : DNS_T_AAAA;
 
 	pthread_mutex_lock(&request->ip_map_lock);
+	for (int i = 0; i < request->ip_rule_cname_original_count; i++) {
+		if (request->ip_rule_cname_originals[i].resolved &&
+			strcasecmp(request->ip_rule_cname_originals[i].target, target) == 0) {
+			pthread_mutex_unlock(&request->ip_map_lock);
+			return;
+		}
+	}
 	if (request->ip_ttl == 0 || ip_ttl < request->ip_ttl) {
 		request->ip_ttl = ip_ttl;
 	}
@@ -91,6 +98,7 @@ static int _dns_server_process_answer_A_IP(struct dns_request *request, char *cn
 		/* match */
 		if (cname_target != NULL) {
 			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_A_LEN, ttl, cname_target);
+			return 0;
 		}
 		return -1;
 	} else if (ip_check_result == -2 || ip_check_result == -3) {
@@ -165,6 +173,7 @@ static int _dns_server_process_answer_AAAA_IP(struct dns_request *request, char 
 		/* match */
 		if (cname_target != NULL) {
 			_dns_server_record_ip_rule_cname_original(request, cname, addr, DNS_RR_AAAA_LEN, ttl, cname_target);
+			return 0;
 		}
 		return -1;
 	} else if (ip_check_result == -2 || ip_check_result == -3) {

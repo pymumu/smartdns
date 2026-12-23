@@ -818,6 +818,80 @@ ip-rules 192.0.2.1/32 -cname target.test
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "203.0.113.9");
 }
 
+TEST_F(IPRule, IpRuleCnameRefreshDoesNotWaitForSilentUpstreams)
+{
+	smartdns::MockServer upstream;
+	smartdns::MockServer silent;
+	smartdns::Server server;
+	ASSERT_TRUE(silent.Start("udp://127.0.0.1:24719",
+							 [](smartdns::ServerRequestContext *) { return smartdns::SERVER_REQUEST_NO_RESPONSE; }));
+	std::atomic<int> generation(1);
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:24718", [&](smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		if (request->domain == "target.test") {
+			usleep(300 * 1000);
+			smartdns::MockServer::AddIP(request, request->domain.c_str(),
+										("203.0.113." + std::to_string(generation)).c_str(), 1);
+		} else {
+			smartdns::MockServer::AddIP(request, request->domain.c_str(), "192.0.2.1", 1);
+		}
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:24618
+server 127.0.0.1:24718
+server 127.0.0.1:24719
+speed-check-mode none
+dualstack-ip-selection no
+cache-size 1024
+serve-expired yes
+serve-expired-ttl 600
+prefetch-domain no
+rr-ttl-min 1
+ip-rules 192.0.2.1/32 -cname target.test
+)"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("source.test A", 24618));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "203.0.113.1");
+	/* The first query ends at the first retry check (500 ms), not after all retries (2 s). */
+	EXPECT_LT(client.GetQueryTime(), 1000);
+
+	sleep(3);
+	generation = 2;
+	ASSERT_TRUE(client.Query("source.test A", 24618));
+	usleep(1200 * 1000);
+	ASSERT_TRUE(client.Query("source.test A", 24618));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "203.0.113.2");
+}
+
+TEST_F(IPRule, IpRuleCnameKeepsBlacklistedAddressesOut)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:24720", [](smartdns::ServerRequestContext *request) {
+		if (request->domain == "target.test") {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "192.0.2.1", 300);
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), "198.51.100.1", 300);
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:24620
+server 127.0.0.1:24720 -blacklist-ip
+speed-check-mode none
+dualstack-ip-selection no
+blacklist-ip 198.51.100.0/24
+ip-rules 192.0.2.1/32 -cname target.test
+)"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("source.test A", 24620));
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "192.0.2.1");
+}
+
 TEST_F(IPRule, IpRuleCnameRefreshesExpiredAnswersWithDualstackSelection)
 {
 	smartdns::MockServer upstream;

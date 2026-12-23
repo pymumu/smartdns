@@ -81,6 +81,7 @@ static DNS_CHILD_POST_RESULT _dns_server_process_ip_rule_cname_callback(struct d
 				if (strcasecmp(request->ip_rule_cname_originals[i].target, child_request->domain) != 0) {
 					continue;
 				}
+				request->ip_rule_cname_originals[i].resolved = 1;
 				addr_map = _dns_ip_address_get_locked(request, request->ip_rule_cname_originals[i].ip, type);
 				if (addr_map != NULL && !addr_map->ip_rule_cname_replacement) {
 					hash_del(&addr_map->node);
@@ -101,16 +102,12 @@ static DNS_CHILD_POST_RESULT _dns_server_process_ip_rule_cname_callback(struct d
 	return DNS_CHILD_POST_SKIP;
 }
 
+/* Look the targets up as soon as an answer names them, while the other upstreams are still answering. */
 void _dns_server_process_ip_rule_cname(struct dns_request *request)
 {
-	if (request->ip_rule_cname_original_count == 0) {
-		return;
-	}
-
-	pthread_mutex_lock(&request->ip_map_lock);
-	request->ip_rule_cname_deadline = get_tick_count() + DNS_SERVER_IP_RULE_CNAME_WAIT;
-	pthread_mutex_unlock(&request->ip_map_lock);
-	for (int i = 0; i < request->ip_rule_cname_original_count; i++) {
+	while (request->ip_rule_cname_timed_out == 0 &&
+		   request->ip_rule_cname_started_count < request->ip_rule_cname_original_count) {
+		int i = request->ip_rule_cname_started_count++;
 		const char *target = request->ip_rule_cname_originals[i].target;
 		int j = 0;
 		for (; j < i; j++) {
@@ -142,6 +139,18 @@ void _dns_server_process_ip_rule_cname(struct dns_request *request)
 		_dns_server_request_release(request);
 		_dns_server_finish_ip_rule_cname(request);
 	}
+}
+
+/* All upstreams have answered: complete the request when its targets are ready, otherwise wait for them briefly. */
+void _dns_server_ip_rule_cname_query_end(struct dns_request *request)
+{
+	if (request->ip_rule_cname_original_count == 0) {
+		return;
+	}
+
+	pthread_mutex_lock(&request->ip_map_lock);
+	request->ip_rule_cname_deadline = get_tick_count() + DNS_SERVER_IP_RULE_CNAME_WAIT;
+	pthread_mutex_unlock(&request->ip_map_lock);
 	_dns_server_finish_ip_rule_cname(request);
 }
 

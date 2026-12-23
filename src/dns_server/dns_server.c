@@ -203,6 +203,7 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 		}
 
 		ret = _dns_server_process_answer(request, domain, packet, result_flag, &need_passthrouh);
+		_dns_server_process_ip_rule_cname(request);
 		if (ret == 0 && need_passthrouh == 1 && atomic_read(&request->notified) == 0) {
 			/* not supported record, passthrouth */
 			request->passthrough = 1;
@@ -215,7 +216,7 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 		tlog(TLOG_ERROR, "request failed, %s", domain);
 		return -1;
 	} else {
-		_dns_server_process_ip_rule_cname(request);
+		_dns_server_ip_rule_cname_query_end(request);
 		_dns_server_query_end(request);
 	}
 

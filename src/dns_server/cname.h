@@ -31,6 +31,8 @@ int _dns_server_process_cname(struct dns_request *request);
 
 void _dns_server_process_ip_rule_cname(struct dns_request *request);
 
+void _dns_server_ip_rule_cname_query_end(struct dns_request *request);
+
 int _dns_server_ip_rule_cname_due(struct dns_request *request, unsigned long now);
 
 void _dns_server_ip_rule_cname_timeout(struct dns_request *request);

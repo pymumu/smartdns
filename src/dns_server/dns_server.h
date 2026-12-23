@@ -415,10 +415,13 @@ struct dns_request {
 	struct {
 		const char *target;
 		unsigned char ip[DNS_RR_AAAA_LEN];
+		/* The target's addresses already replaced this one. */
+		int resolved;
 	} ip_rule_cname_originals[MAX_IP_NUM];
 	int ip_rule_cname_original_count;
+	int ip_rule_cname_started_count;
 	atomic_t ip_rule_cname_wait;
-	/* Tick after which the client is answered without the unfinished targets. */
+	/* Tick after which the client is answered without the unfinished targets, 0 while upstreams still answer. */
 	unsigned long ip_rule_cname_deadline;
 	int ip_rule_cname_timed_out;
 
