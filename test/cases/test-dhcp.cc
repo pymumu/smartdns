@@ -435,6 +435,8 @@ TEST_F(DHCP, disabled_opens_nothing)
 	struct sockaddr_in addr = {};
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons(67);
+	/* tests of other shards serve their own interfaces meanwhile */
+	setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, lan.server_if.c_str(), lan.server_if.size() + 1);
 	EXPECT_EQ(bind(fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
 	close(fd);
 }

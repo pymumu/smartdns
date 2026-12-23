@@ -465,20 +465,19 @@ static void _follow_interface(struct dhcp_server *srv)
 	srv->conf = conf;
 }
 
-static int64_t _clock_offset(void)
+/* Returns the wall time the leases now agree with. */
+static time_t _follow_clock(struct dhcp_server *srv)
 {
-	return (int64_t)time(NULL) - _now_ms() / 1000;
-}
-
-static void _follow_clock(struct dhcp_server *srv)
-{
-	int64_t offset = _clock_offset();
+	time_t now = time(NULL);
+	int64_t offset = (int64_t)now - _now_ms() / 1000;
 
 	if (llabs((long long)(offset - srv->clock_offset)) > DHCP_CLOCK_JUMP) {
 		tlog(TLOG_INFO, "dhcp: clock set by %lld seconds", (long long)(offset - srv->clock_offset));
 		dhcp_leases_clock_jump(srv, (time_t)(offset - srv->clock_offset));
 		srv->clock_offset = offset;
 	}
+
+	return now;
 }
 
 static void *_thread(void *arg)
@@ -520,7 +519,8 @@ static void *_thread(void *arg)
 			_receive_netlink(srv);
 		}
 
-		now = time(NULL);
+		/* the clock can be set since the check above */
+		now = _follow_clock(srv);
 		if (now == last_second) {
 			continue;
 		}
@@ -615,7 +615,7 @@ static int _start(struct dhcp_conf *conf)
 	if (_open(&server, err, sizeof(err)) != 0) {
 		tlog(TLOG_ERROR, "dhcp: %s", err);
 	}
-	server.clock_offset = _clock_offset();
+	server.clock_offset = (int64_t)time(NULL) - _now_ms() / 1000;
 	/* after the constructor prefixes are known, which decide whether a v6 lease still fits */
 	dhcp_leases_load(&server);
 	server.leases_loaded = 1;
