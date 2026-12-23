@@ -17,29 +17,20 @@ dhcp_server.interface br-lan
 dhcp_server.lease-time 43200
 dhcp_server.ipv4.range 192.168.1.100-192.168.1.249
 dhcp_server.ipv4.domain-name lan
-dhcp_server.ipv4.static-lease 02:00:00:00:00:01,192.168.1.10,nas;02:00:00:00:00:02,192.168.1.11
+dhcp_server.ipv4.static-lease 02:00:00:00:00:01,192.168.1.10,nas
+dhcp_server.ipv4.static-lease 02:00:00:00:00:02,192.168.1.11
 dhcp_server.ipv6.enable yes
 dhcp_server.ipv6.mode managed,slaac,pd
 ```
 
-A key is given once in smartdns.conf: of repeated lines only the last one counts
-(the core keeps one value per plugin key). Lists are separated with `;` on one
-line, and a line is limited to 4096 or 8192 bytes, about 90 or 180 reservations.
-Long lists go into a file of their own, where repeated lines add up:
+A list option can be given on several lines, and each line can hold several
+items separated with `;`. Of the other options the last line counts.
 
-```
-dhcp_server.conf-file /etc/smartdns/dhcp-hosts.conf
-```
-
-```
-# /etc/smartdns/dhcp-hosts.conf: only dhcp_server list keys, # starts a comment
-dhcp_server.ipv4.static-lease 02:00:00:00:00:01,192.168.1.10,nas
-dhcp_server.ipv4.static-lease 02:00:00:00:00:02,192.168.1.11
-```
-
-Each kind of reservation is limited to 1000 entries, and 1000 leases (IPv4, IPv6
-and delegated prefixes together) are held at a time. Unknown `dhcp_server.` keys
-in smartdns.conf are ignored.
+Long lists can live in a file of their own, included with the `conf-file`
+directive of smartdns. Each kind
+of reservation is limited to 1000 entries, and 1000 leases (IPv4, IPv6 and
+delegated prefixes together) are held at a time. Unknown `dhcp_server.` keys are
+ignored.
 
 ## Options (prefix `dhcp_server.`)
 
@@ -49,7 +40,6 @@ in smartdns.conf are ignored.
 | interface | name | required |
 | lease-time | seconds, at least 120 | 3600 |
 | lease-file | absolute path | /var/lib/smartdns/dhcp.leases |
-| conf-file | absolute path of a file with further list lines | none |
 | ipv4.enable | yes/no | yes |
 | ipv4.range | start-end; ... | required for IPv4 |
 | ipv4.subnet | mask or /bits | of the interface |
@@ -129,6 +119,8 @@ with a warning.
 
 ## DNS names
 
-The core reads `dnsmasq-lease-file` every 60 seconds and only once the file is
-30 seconds old, so a new name resolves within about 90 seconds. Expiry-only
-changes are written every quarter of the lease time (at most 300 seconds).
+The core looks at `dnsmasq-lease-file` every second. The server replaces the
+file as a whole, so a new name resolves within a second. A file that is written
+in place, as dnsmasq does, is read once it has not changed for a second.
+Expiry-only changes are written every quarter of the lease time (at most 300
+seconds).

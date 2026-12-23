@@ -82,9 +82,16 @@ class DHCP : public ::testing::Test
 		lease_file = leases.GetPath();
 	}
 
+	/* parallel shards share the namespace, a query must not reach the server of another one */
+	static int DnsPort()
+	{
+		const char *shard = getenv("GTEST_SHARD_INDEX");
+		return 60700 + (shard != nullptr ? atoi(shard) : 0);
+	}
+
 	std::string Config(const std::string &extra = "", const std::string &range = "10.66.0.100-10.66.0.150")
 	{
-		return "bind [::]:60053\nplugin " + plugin + "\ndnsmasq-lease-file " + lease_file +
+		return "bind [::]:" + std::to_string(DnsPort()) + "\nplugin " + plugin + "\ndnsmasq-lease-file " + lease_file +
 			   "\ndhcp_server.enable yes\ndhcp_server.interface " + lan.server_if + "\ndhcp_server.lease-file " +
 			   lease_file + "\n" + (range.empty() ? "" : "dhcp_server.ipv4.range " + range + "\n") + extra;
 	}
@@ -396,13 +403,27 @@ TEST_F(DHCP, leases_and_dns_names_survive_a_restart)
 
 	EXPECT_EQ(client.Exchange(Client(1)).Address(), address);
 	smartdns::Client dns;
-	ASSERT_TRUE(dns.Query("printer A", 60053));
+	ASSERT_TRUE(dns.Query("printer A", DnsPort()));
 	ASSERT_EQ(dns.GetAnswerNum(), 1) << dns.GetResult();
 	EXPECT_EQ(dns.GetAnswer()[0].GetData(), address);
 	std::string reverse = "-x " + address;
-	ASSERT_TRUE(dns.Query(reverse, 60053));
+	ASSERT_TRUE(dns.Query(reverse, DnsPort()));
 	ASSERT_EQ(dns.GetAnswerNum(), 1) << dns.GetResult();
 	EXPECT_EQ(dns.GetAnswer()[0].GetData(), "printer.");
+}
+
+TEST_F(DHCP, lease_name_resolves_at_once)
+{
+	ASSERT_TRUE(server.Start(Config()));
+	DhcpClient client(lan);
+	sleep(2);
+	std::string address = client.Lease(Client(1, "printer"));
+	ASSERT_NE(address, "");
+	usleep(1200 * 1000);
+	smartdns::Client dns;
+	ASSERT_TRUE(dns.Query("printer A", DnsPort()));
+	ASSERT_EQ(dns.GetAnswerNum(), 1) << dns.GetResult();
+	EXPECT_EQ(dns.GetAnswer()[0].GetData(), address);
 }
 
 TEST_F(DHCP, reads_dnsmasq_and_damaged_lease_files)
@@ -430,7 +451,8 @@ TEST_F(DHCP, reads_dnsmasq_and_damaged_lease_files)
 
 TEST_F(DHCP, disabled_opens_nothing)
 {
-	ASSERT_TRUE(server.Start("bind [::]:60053\nplugin " + plugin + "\ndhcp_server.interface " + lan.server_if + "\n"));
+	ASSERT_TRUE(server.Start("bind [::]:" + std::to_string(DnsPort()) + "\nplugin " + plugin +
+							 "\ndhcp_server.interface " + lan.server_if + "\n"));
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	struct sockaddr_in addr = {};
 	addr.sin_family = AF_INET;
@@ -445,7 +467,7 @@ TEST_F(DHCP, wrong_setting_keeps_dns_running)
 {
 	ASSERT_TRUE(server.Start(Config("address /a.test/1.2.3.4\n", "10.66.0.150-10.66.0.100")));
 	smartdns::Client dns;
-	ASSERT_TRUE(dns.Query("a.test A", 60053));
+	ASSERT_TRUE(dns.Query("a.test A", DnsPort()));
 	EXPECT_EQ(dns.GetAnswerNum(), 1);
 	DhcpClient client(lan);
 	EXPECT_EQ(client.Exchange(Client(1)).type, 0);
@@ -827,6 +849,25 @@ Binding Ask(Dhcp6Client &client, uint8_t type, const Bytes &duid, bool pd = fals
 	return result;
 }
 
+/* receives a datagram and tells the address it was sent to */
+ssize_t ReceiveTo(int fd, Bytes &data, struct in6_addr &to)
+{
+	char control[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+	struct iovec iov = {data.data(), data.size()};
+	struct msghdr msg = {};
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control;
+	msg.msg_controllen = sizeof(control);
+	ssize_t len = recvmsg(fd, &msg, 0);
+	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); len > 0 && cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+		if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
+			to = ((struct in6_pktinfo *)CMSG_DATA(cmsg))->ipi6_addr;
+		}
+	}
+	return len;
+}
+
 /* solicits and returns the router advertisement */
 Bytes Advertisement(Lan &lan, int hops = 255)
 {
@@ -839,13 +880,16 @@ Bytes Advertisement(Lan &lan, int hops = 255)
 		to.sin6_family = AF_INET6;
 		to.sin6_scope_id = lan.client_index;
 		inet_pton(AF_INET6, "ff02::2", &to.sin6_addr);
+		int on = 1;
+		setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
 		const uint8_t solicit[8] = {133, 0, 0, 0, 0, 0, 0, 0};
 		sendto(fd, solicit, sizeof(solicit), 0, (struct sockaddr *)&to, sizeof(to));
 		struct pollfd wait = {fd, POLLIN, 0};
 		while (advert.empty() && poll(&wait, 1, 2000) > 0) {
 			Bytes data(1500);
-			ssize_t len = recv(fd, data.data(), data.size(), 0);
-			if (len >= 16 && data[0] == 134) {
+			struct in6_addr to_addr = {};
+			ssize_t len = ReceiveTo(fd, data, to_addr);
+			if (len >= 16 && data[0] == 134 && !IN6_IS_ADDR_MULTICAST(&to_addr)) {
 				data.resize(len);
 				advert = data;
 			}
@@ -1095,27 +1139,29 @@ TEST_F(DHCP, v6_takes_over_odhcpd_and_dnsmasq_leases)
 	EXPECT_TRUE(LeaseFileHas(" 1 fd66::4242 phone ")) << LeaseFile();
 }
 
-TEST_F(DHCP, long_lists_come_from_a_file)
+TEST_F(DHCP, list_lines_are_repeated)
 {
-	smartdns::TempFile list;
-	std::ofstream out(list.GetPath());
-	out << "# reservations\n";
+	std::string lines;
 	for (int i = 1; i <= 200; i++) {
 		char line[128];
 		snprintf(line, sizeof(line), "dhcp_server.ipv4.static-lease 02:00:00:00:01:%02x,10.66.0.%d\n", i, 20 + i);
-		out << line;
+		lines += line;
 	}
-	out.close();
-	ASSERT_TRUE(server.Start(Config("dhcp_server.conf-file " + list.GetPath() + "\n")));
+	ASSERT_TRUE(server.Start(Config(lines)));
 	DhcpClient client(lan);
-	Request request = Client(0);
-	request.mac[4] = 1;
-	request.mac[5] = 200;
-	EXPECT_EQ(client.Exchange(request).Address(), "10.66.0.220");
+	for (int i : {1, 200}) {
+		Request request = Client(0);
+		request.mac[4] = 1;
+		request.mac[5] = i;
+		EXPECT_EQ(client.Exchange(request).Address(), "10.66.0." + std::to_string(20 + i));
+	}
 }
 
 TEST_F(DHCP, v6_router_solicitations_from_off_link_are_ignored)
 {
+	/* the kernel of the client solicits on its own too, and would be answered */
+	ASSERT_TRUE(lan.InClient(
+		[&] { return Sh("echo 0 > /proc/sys/net/ipv6/conf/" + lan.client_if + "/router_solicitations"); }));
 	ASSERT_TRUE(server.Start(Config(MANAGED)));
 	WaitForLink(lan);
 	/* a hop limit below 255 means the packet went through a router */
