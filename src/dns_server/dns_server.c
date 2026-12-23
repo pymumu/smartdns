@@ -828,6 +828,11 @@ int dns_server_run(void)
 				uint64_t value;
 				int unused __attribute__((unused));
 				unused = read(server.event_fd, &value, sizeof(uint64_t));
+
+				/* A request may have been added while the idle sleep skipped ticks: return to the
+				 * 100ms ticks so its follow-up speed checks are not postponed to the next second. */
+				msec = (get_tick_count() - start_time) / sleep;
+				expect_time = start_time + (msec + 1) * sleep;
 				continue;
 			}
 

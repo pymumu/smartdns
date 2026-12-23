@@ -659,6 +659,11 @@ static void *_dns_client_work(void *arg)
 			struct dns_server_info *server_info = (struct dns_server_info *)event->data.ptr;
 			if (event->data.fd == client.fd_wakeup) {
 				_dns_client_clear_wakeup_event();
+
+				/* A query may have been added while the idle sleep skipped ticks: return to the
+				 * 100ms ticks so its retry is not postponed to the next second. */
+				msec = (get_tick_count() - start_time) / sleep;
+				expect_time = start_time + (msec + 1) * sleep;
 				continue;
 			}
 
