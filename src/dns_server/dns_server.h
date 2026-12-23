@@ -242,6 +242,7 @@ struct dns_request_pending_list {
 	unsigned long created;
 	unsigned short qtype;
 	unsigned char edns0_do;
+	int no_ip_rule_cname;
 	char domain[DNS_MAX_CNAME_LEN];
 	uint32_t server_flags;
 	char dns_group_name[DNS_GROUP_NAME_LEN];

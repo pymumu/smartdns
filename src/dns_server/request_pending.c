@@ -48,6 +48,11 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 			continue;
 		}
 
+		/* A rewriting owner waits for its targets: a target lookup joining it would wait forever. */
+		if (request->no_ip_rule_cname != pending_list_tmp->no_ip_rule_cname) {
+			continue;
+		}
+
 		if (strcmp(request->dns_group_name, pending_list_tmp->dns_group_name) != 0) {
 			continue;
 		}
@@ -71,6 +76,7 @@ int _dns_server_set_to_pending_list(struct dns_request *request)
 		INIT_HLIST_NODE(&pending_list->node);
 		pending_list->qtype = request->qtype;
 		pending_list->edns0_do = request->edns0_do;
+		pending_list->no_ip_rule_cname = request->no_ip_rule_cname;
 		pending_list->server_flags = request->server_flags;
 		safe_strncpy(pending_list->domain, request->domain, DNS_MAX_CNAME_LEN);
 		safe_strncpy(pending_list->dns_group_name, request->dns_group_name, DNS_GROUP_NAME_LEN);
