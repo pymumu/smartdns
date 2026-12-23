@@ -780,8 +780,6 @@ static int _set_server_duid(struct dhcp_conf *conf, char *value)
 	return conf->server_duid_len >= 2 ? 0 : -1;
 }
 
-static int _set_conf_file(struct dhcp_conf *conf, char *value);
-
 #define DHCP_KEY_PREFIX "dhcp_server."
 
 static const struct {
@@ -817,7 +815,6 @@ static const struct {
 	{0, _set_server_duid},
 	{0, _set_hostid_length},
 	{0, _set_odhcpd_lease_file},
-	{0, _set_conf_file},
 };
 
 const char *const dhcp_key_names[] = {
@@ -850,66 +847,11 @@ const char *const dhcp_key_names[] = {
 	DHCP_KEY_PREFIX "ipv6.server-duid",
 	DHCP_KEY_PREFIX "ipv6.hostid-length",
 	DHCP_KEY_PREFIX "ipv6.odhcpd-lease-file",
-	DHCP_KEY_PREFIX "conf-file",
 };
 
 const int dhcp_key_count = sizeof(dhcp_keys) / sizeof(dhcp_keys[0]);
 _Static_assert(sizeof(dhcp_key_names) / sizeof(dhcp_key_names[0]) == sizeof(dhcp_keys) / sizeof(dhcp_keys[0]),
 			   "a name and a parser for every key");
-
-/*
- * The core keeps one value per key, so a long list cannot repeat its line in
- * smartdns.conf. In this file it can: "dhcp_server.<list option> <value>".
- */
-static int _set_conf_file(struct dhcp_conf *conf, char *value)
-{
-	char line[1024];
-	FILE *fp = fopen(value, "re");
-	int line_no = 0;
-	int ret = -1;
-
-	if (fp == NULL) {
-		tlog(TLOG_ERROR, "dhcp: open %s failed: %s", value, strerror(errno));
-		return -1;
-	}
-
-	while (fgets(line, sizeof(line), fp) != NULL) {
-		char *name = dhcp_trim(line);
-		char *arg = NULL;
-		char *saveptr = NULL;
-		int key = 0;
-
-		line_no++;
-		if (name[0] == '\0' || name[0] == '#') {
-			continue;
-		}
-
-		arg = strpbrk(name, " \t");
-		if (arg == NULL) {
-			goto out;
-		}
-		*arg++ = '\0';
-		key = dhcp_key_find(name);
-		if (key < 0 || !dhcp_keys[key].list) {
-			goto out;
-		}
-
-		for (char *item = strtok_r(arg, ";", &saveptr); item != NULL; item = strtok_r(NULL, ";", &saveptr)) {
-			item = dhcp_trim(item);
-			if (item[0] != '\0' && dhcp_keys[key].set(conf, item) != 0) {
-				goto out;
-			}
-		}
-	}
-	ret = 0;
-
-out:
-	if (ret != 0) {
-		tlog(TLOG_ERROR, "dhcp: %s line %d is not a valid list option", value, line_no);
-	}
-	fclose(fp);
-	return ret;
-}
 
 int dhcp_key_is_list(int key)
 {
@@ -978,38 +920,50 @@ void dhcp_settings_free(struct dhcp_settings *settings)
 	memset(settings, 0, sizeof(*settings));
 }
 
+/* One line of the configuration; a list option holds several items separated by ';'. */
+static int _load_value(struct dhcp_settings *settings, int key, const char *value)
+{
+	char *copy = NULL;
+	char *saveptr = NULL;
+	int ret = 0;
+
+	if (!dhcp_keys[key].list) {
+		return dhcp_settings_add(settings, key, value);
+	}
+
+	copy = strdup(value);
+	if (copy == NULL) {
+		return -1;
+	}
+
+	for (char *item = strtok_r(copy, ";", &saveptr); item != NULL && ret == 0; item = strtok_r(NULL, ";", &saveptr)) {
+		item = dhcp_trim(item);
+		if (item[0] != '\0') {
+			ret = dhcp_settings_add(settings, key, item);
+		}
+	}
+	free(copy);
+
+	return ret;
+}
+
 int dhcp_settings_load(struct dhcp_settings *settings)
 {
 	for (int key = 0; key < dhcp_key_count; key++) {
-		const char *value = smartdns_plugin_get_config(dhcp_key_names[key]);
-		char *copy = NULL;
-		char *saveptr = NULL;
-		int ret = 0;
+		const char *value = NULL;
 
-		if (value == NULL) {
+		if (!dhcp_keys[key].list) {
+			value = smartdns_plugin_get_config(dhcp_key_names[key]);
+			if (value != NULL && _load_value(settings, key, value) != 0) {
+				return -1;
+			}
 			continue;
 		}
 
-		if (!dhcp_keys[key].list) {
-			ret = dhcp_settings_add(settings, key, value);
-		} else {
-			copy = strdup(value);
-			if (copy == NULL) {
+		for (int i = 0; (value = smartdns_plugin_get_config_at(dhcp_key_names[key], i)) != NULL; i++) {
+			if (_load_value(settings, key, value) != 0) {
 				return -1;
 			}
-
-			for (char *item = strtok_r(copy, ";", &saveptr); item != NULL && ret == 0;
-				 item = strtok_r(NULL, ";", &saveptr)) {
-				item = dhcp_trim(item);
-				if (item[0] != '\0') {
-					ret = dhcp_settings_add(settings, key, item);
-				}
-			}
-			free(copy);
-		}
-
-		if (ret != 0) {
-			return -1;
 		}
 	}
 

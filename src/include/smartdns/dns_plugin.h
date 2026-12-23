@@ -29,7 +29,7 @@ extern "C" {
 #define DNS_PLUGIN_INIT_FUNC "dns_plugin_init"
 #define DNS_PLUGIN_EXIT_FUNC "dns_plugin_exit"
 #define DNS_PLUGIN_API_VERSION_FUNC "dns_plugin_api_version"
-#define SMARTDNS_PLUGIN_API_VERSION 0x00000101
+#define SMARTDNS_PLUGIN_API_VERSION 0x00000102
 #define SMARTDNS_PLUGIN_API_VERSION_MAJOR(v) ((v >> 8) & 0xFFFFFF)
 #define SMARTDNS_PLUGIN_API_VERSION_MINOR(v) (v & 0xFF)
 
@@ -79,7 +79,11 @@ int smartdns_plugin_log_getlevel(void);
 
 int smartdns_plugin_is_audit_enabled(void);
 
+/* The value of the last configuration line of a key. */
 const char *smartdns_plugin_get_config(const char *key);
+
+/* The value of the index-th line of a key in configuration order, NULL past the last one. */
+const char *smartdns_plugin_get_config_at(const char *key, int index);
 
 void smartdns_plugin_clear_all_config(void);
 

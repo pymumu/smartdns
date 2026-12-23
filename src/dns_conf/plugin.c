@@ -24,9 +24,20 @@
 
 struct dns_conf_plugin_table dns_conf_plugin_table;
 
+/* the values of the lines of one key, in configuration order */
+struct dns_conf_plugin_values {
+	int num;
+	char *value[];
+};
+
 static int _config_plugin_iter_free(void *data, const unsigned char *key, uint32_t key_len, void *value)
 {
-	free(value);
+	struct dns_conf_plugin_values *values = value;
+
+	for (int i = 0; i < values->num; i++) {
+		free(values->value[i]);
+	}
+	free(values);
 	return 0;
 }
 
@@ -48,13 +59,27 @@ static struct dns_conf_plugin *_config_get_plugin(const char *file)
 	return NULL;
 }
 
-const char *dns_conf_get_plugin_conf(const char *key)
+static struct dns_conf_plugin_values *_config_get_plugin_values(const char *key)
 {
 	if (key == NULL) {
 		return NULL;
 	}
 
 	return art_search(&dns_conf_plugin_table.plugins_conf, (unsigned char *)key, strlen(key) + 1);
+}
+
+const char *dns_conf_get_plugin_conf(const char *key)
+{
+	struct dns_conf_plugin_values *values = _config_get_plugin_values(key);
+
+	return values == NULL ? NULL : values->value[values->num - 1];
+}
+
+const char *dns_conf_get_plugin_conf_at(const char *key, int index)
+{
+	struct dns_conf_plugin_values *values = _config_get_plugin_values(key);
+
+	return values == NULL || index < 0 || index >= values->num ? NULL : values->value[index];
 }
 
 int _config_plugin(void *data, int argc, char *argv[])
@@ -160,8 +185,10 @@ errout:
 
 int _config_plugin_conf_add(const char *key, const char *value)
 {
-	char *old_value = NULL;
+	struct dns_conf_plugin_values *values = NULL;
 	char *new_value = NULL;
+	int num = 0;
+
 	if (key == NULL || value == NULL) {
 		goto errout;
 	}
@@ -175,14 +202,22 @@ int _config_plugin_conf_add(const char *key, const char *value)
 		goto errout;
 	}
 
-	old_value = art_insert(&dns_conf_plugin_table.plugins_conf, (unsigned char *)key, strlen(key) + 1, new_value);
-	if (old_value) {
-		free(old_value);
+	values = _config_get_plugin_values(key);
+	num = values == NULL ? 0 : values->num;
+	values = realloc(values, sizeof(*values) + (num + 1) * sizeof(values->value[0]));
+	if (values == NULL) {
+		goto errout;
 	}
+	values->value[num] = new_value;
+	values->num = num + 1;
+
+	/* stores the grown array, the old pointer is gone with the realloc */
+	art_insert(&dns_conf_plugin_table.plugins_conf, (unsigned char *)key, strlen(key) + 1, values);
 
 	return 0;
 
 errout:
+	free(new_value);
 	return -1;
 }
 

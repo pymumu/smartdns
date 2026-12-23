@@ -801,6 +801,8 @@ int dns_server_load_conf(const char *file);
 
 int dns_server_check_update_hosts(void);
 
+int dns_server_check_update_leases(void);
+
 struct dns_proxy_names *dns_server_get_proxy_names(const char *proxyname);
 
 
@@ -811,6 +813,8 @@ struct dns_conf_group *dns_server_get_default_rule_group(void);
 struct client_roue_group_mac *dns_server_rule_group_mac_get(const uint8_t mac[6]);
 
 const char *dns_conf_get_plugin_conf(const char *key);
+
+const char *dns_conf_get_plugin_conf_at(const char *key, int index);
 
 void dns_conf_clear_all_plugin_conf(void);
 

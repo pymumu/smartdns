@@ -512,6 +512,11 @@ const char *smartdns_plugin_get_config(const char *key)
 	return dns_conf_get_plugin_conf(key);
 }
 
+const char *smartdns_plugin_get_config_at(const char *key, int index)
+{
+	return dns_conf_get_plugin_conf_at(key, index);
+}
+
 void smartdns_plugin_clear_all_config(void)
 {
 	dns_conf_clear_all_plugin_conf();
