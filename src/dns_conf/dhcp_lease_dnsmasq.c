@@ -31,7 +31,8 @@ typedef int (*dns_conf_dhcp_lease_add_fn)(const char *file);
 
 struct dns_conf_dhcp_lease_source {
 	char file[DNS_MAX_PATH];
-	time_t mtime;
+	/* the file as it was when last read */
+	struct stat loaded;
 	dns_conf_dhcp_lease_add_fn add;
 };
 
@@ -193,19 +194,13 @@ static int _conf_dhcp_lease_odhcpd_add(const char *file)
 
 static int _conf_dhcp_lease_file(struct dns_conf_dhcp_lease_source *lease, char *file)
 {
-	struct stat statbuf;
-
 	conf_get_conf_fullpath(file, lease->file, sizeof(lease->file));
-	if (lease->add(lease->file) != 0) {
-		return -1;
+	/* taken before reading: a change meanwhile is seen by the next check */
+	if (stat(lease->file, &lease->loaded) != 0) {
+		memset(&lease->loaded, 0, sizeof(lease->loaded));
 	}
 
-	if (stat(lease->file, &statbuf) != 0) {
-		return 0;
-	}
-
-	lease->mtime = statbuf.st_mtime;
-	return 0;
+	return lease->add(lease->file);
 }
 
 int _conf_dhcp_lease_dnsmasq_file(void *data, int argc, char *argv[])
@@ -228,62 +223,57 @@ int _conf_dhcp_lease_odhcpd_file(void *data, int argc, char *argv[])
 	return _conf_dhcp_lease_file(&dns_conf_odhcpd_lease, argv[1]);
 }
 
-static int _conf_dhcp_lease_need_update(struct dns_conf_dhcp_lease_source *lease, time_t now)
+/* how long a file written in place has to stay unchanged before it is read */
+#define DHCP_LEASE_SETTLE_MS 1000
+
+/*
+ * A file replaced by rename is complete. One written in place, as dnsmasq does,
+ * may be in the middle of it.
+ */
+static int _conf_dhcp_lease_need_update(struct dns_conf_dhcp_lease_source *lease, struct stat *statbuf)
 {
-	struct stat statbuf;
+	struct timespec now;
 
-	if (lease->file[0] == '\0') {
+	if (lease->file[0] == '\0' || stat(lease->file, statbuf) != 0) {
 		return -1;
 	}
 
-	if (stat(lease->file, &statbuf) != 0) {
+	if (statbuf->st_ino != lease->loaded.st_ino || statbuf->st_dev != lease->loaded.st_dev) {
+		return 0;
+	}
+
+	if (statbuf->st_size == lease->loaded.st_size && statbuf->st_mtim.tv_sec == lease->loaded.st_mtim.tv_sec &&
+		statbuf->st_mtim.tv_nsec == lease->loaded.st_mtim.tv_nsec) {
 		return -1;
 	}
 
-	if (lease->mtime == statbuf.st_mtime) {
-		return -1;
-	}
-
-	if (now - statbuf.st_mtime < 30) {
+	clock_gettime(CLOCK_REALTIME, &now);
+	if ((long long)(now.tv_sec - statbuf->st_mtim.tv_sec) * 1000 + (now.tv_nsec - statbuf->st_mtim.tv_nsec) / 1000000 <
+		DHCP_LEASE_SETTLE_MS) {
 		return -1;
 	}
 
 	return 0;
 }
 
-static int _conf_dhcp_lease_reload(struct dns_conf_dhcp_lease_source *lease)
+static void _conf_dhcp_lease_reload(struct dns_conf_dhcp_lease_source *lease)
 {
-	struct stat statbuf;
-
-	if (lease->file[0] == '\0') {
-		return -1;
+	if (lease->file[0] != '\0') {
+		lease->add(lease->file);
 	}
-
-	if (lease->add(lease->file) != 0) {
-		return -1;
-	}
-
-	if (stat(lease->file, &statbuf) == 0) {
-		lease->mtime = statbuf.st_mtime;
-	}
-
-	return 0;
 }
 
 static pthread_mutex_t hosts_update_lock = PTHREAD_MUTEX_INITIALIZER;
 
-int dns_server_check_update_hosts(void)
+/* Reads the lease files again when one of them or the hosts files changed. */
+static int _conf_dhcp_lease_update(int hosts_updated)
 {
-	time_t now = 0;
-	int hosts_updated = 0;
+	struct stat dnsmasq_stat;
+	struct stat odhcpd_stat;
+	int dnsmasq = _conf_dhcp_lease_need_update(&dns_conf_dnsmasq_lease, &dnsmasq_stat) == 0;
+	int odhcpd = _conf_dhcp_lease_need_update(&dns_conf_odhcpd_lease, &odhcpd_stat) == 0;
 
-	pthread_mutex_lock(&hosts_update_lock);
-	time(&now);
-	/* Check hosts independently: a lease change must not bypass their settling period. */
-	hosts_updated = _conf_hosts_file_update(now) == 0;
-	if (_conf_dhcp_lease_need_update(&dns_conf_dnsmasq_lease, now) != 0 &&
-		_conf_dhcp_lease_need_update(&dns_conf_odhcpd_lease, now) != 0 && !hosts_updated) {
-		pthread_mutex_unlock(&hosts_update_lock);
+	if (!dnsmasq && !odhcpd && !hosts_updated) {
 		return -1;
 	}
 
@@ -294,7 +284,37 @@ int dns_server_check_update_hosts(void)
 	_conf_dhcp_lease_reload(&dns_conf_dnsmasq_lease);
 	_conf_dhcp_lease_reload(&dns_conf_odhcpd_lease);
 	pthread_rwlock_unlock(&dns_hosts_lock);
-	pthread_mutex_unlock(&hosts_update_lock);
+
+	/* a file read before it settled is read again */
+	if (dnsmasq) {
+		dns_conf_dnsmasq_lease.loaded = dnsmasq_stat;
+	}
+	if (odhcpd) {
+		dns_conf_odhcpd_lease.loaded = odhcpd_stat;
+	}
 
 	return 0;
+}
+
+int dns_server_check_update_leases(void)
+{
+	int ret = 0;
+
+	pthread_mutex_lock(&hosts_update_lock);
+	ret = _conf_dhcp_lease_update(0);
+	pthread_mutex_unlock(&hosts_update_lock);
+
+	return ret;
+}
+
+int dns_server_check_update_hosts(void)
+{
+	int ret = 0;
+
+	pthread_mutex_lock(&hosts_update_lock);
+	/* Check hosts independently: a lease change must not bypass their settling period. */
+	ret = _conf_dhcp_lease_update(_conf_hosts_file_update(time(NULL)) == 0);
+	pthread_mutex_unlock(&hosts_update_lock);
+
+	return ret;
 }

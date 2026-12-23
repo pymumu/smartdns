@@ -708,10 +708,10 @@ static void _dns_server_period_run_second(void)
 		dns_server_check_ipv6_ready();
 	}
 
-	if (sec % 60 == 0) {
-		if (dns_server_check_update_hosts() == 0) {
-			tlog(TLOG_INFO, "Update host file data");
-		}
+	/* hosts files can be many and are looked at once a minute, lease files every second */
+	int updated = sec % 60 == 0 ? dns_server_check_update_hosts() : dns_server_check_update_leases();
+	if (updated == 0) {
+		tlog(TLOG_INFO, "Update host file data");
 	}
 
 	_dns_server_save_cache_to_file();

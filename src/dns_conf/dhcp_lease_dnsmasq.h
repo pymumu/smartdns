@@ -30,6 +30,7 @@ int _conf_dhcp_lease_dnsmasq_file(void *data, int argc, char *argv[]);
 int _conf_dhcp_lease_odhcpd_file(void *data, int argc, char *argv[]);
 
 int dns_server_check_update_hosts(void);
+int dns_server_check_update_leases(void);
 
 #ifdef __cplusplus
 }
