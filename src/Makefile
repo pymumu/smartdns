@@ -100,6 +100,8 @@ ifeq ($(USE_ATOMIC), 0)
  override LDFLAGS += -latomic 
 endif
 
+# musl gives threads 128 KB of stack by default; nested request completions need more. glibc ignores this.
+override LDFLAGS += -Wl,-z,stack-size=1048576
 override LDFLAGS += $(EXTRA_LDFLAGS)
 
 .PHONY: all clean
