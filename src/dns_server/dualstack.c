@@ -274,6 +274,7 @@ int _dns_server_query_dualstack(struct dns_request *request)
 	request_dualstack->qtype = qtype;
 	request_dualstack->dualstack_selection_query = 1;
 	request_dualstack->has_cname_loop = request->has_cname_loop;
+	request_dualstack->no_ip_rule_cname = request->no_ip_rule_cname;
 	request_dualstack->prefetch = request->prefetch;
 	request_dualstack->prefetch_flags = request->prefetch_flags;
 	request_dualstack->conf = request->conf;

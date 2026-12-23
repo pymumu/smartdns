@@ -817,3 +817,57 @@ ip-rules 192.0.2.1/32 -cname target.test
 	ASSERT_EQ(client.GetAnswerNum(), 1);
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "203.0.113.9");
 }
+
+TEST_F(IPRule, IpRuleCnameRefreshesExpiredAnswersWithDualstackSelection)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+	std::atomic<bool> in_range(false);
+	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:24716", [&](smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A && request->qtype != DNS_T_AAAA) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		bool ipv4 = request->qtype == DNS_T_A;
+		bool target = request->domain == "target.test";
+		/* The first answers do not match the rules and expire quickly. Later both families of the
+		 * target resolve into the rewritten ranges. */
+		std::string address =
+			ipv4 ? (in_range ? "192.0.2." : "198.51.100.") : (in_range ? "2001:db8::" : "2001:db8:1::");
+		smartdns::MockServer::AddIP(request, request->domain.c_str(), (address + (target ? "9" : "1")).c_str(),
+									in_range ? 300 : 1);
+		return smartdns::SERVER_REQUEST_OK;
+	}));
+	for (const char *address : {"192.0.2.1", "192.0.2.9", "198.51.100.1", "198.51.100.9"}) {
+		server.MockPing(PING_TYPE_ICMP, address, 60, 10);
+	}
+	for (const char *address : {"2001:db8::1", "2001:db8::9", "2001:db8:1::1", "2001:db8:1::9"}) {
+		server.MockPing(PING_TYPE_ICMP, address, 60, 12);
+	}
+	ASSERT_TRUE(server.Start(R"(bind 127.0.0.1:24616
+server 127.0.0.1:24716
+speed-check-mode ping
+dualstack-ip-selection yes
+cache-size 1024
+serve-expired yes
+serve-expired-ttl 600
+rr-ttl-min 1
+ip-rules 192.0.2.0/24 -cname target.test
+ip-rules 2001:db8::/64 -cname target.test
+)"));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("target.test A", 24616));
+	ASSERT_TRUE(client.Query("source.test A", 24616));
+	sleep(3);
+
+	in_range = true;
+	ASSERT_TRUE(client.Query("target.test A", 24616));
+	ASSERT_TRUE(client.Query("source.test A", 24616));
+	sleep(3);
+
+	for (const char *query : {"target.test A", "source.test A"}) {
+		ASSERT_TRUE(client.Query(query, 24616));
+		ASSERT_EQ(client.GetAnswerNum(), 1) << query;
+		EXPECT_EQ(client.GetAnswer()[0].GetData(), "192.0.2.9") << query;
+		EXPECT_GT(client.GetAnswer()[0].GetTTL(), 5) << query;
+	}
+}
