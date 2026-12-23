@@ -564,32 +564,22 @@ static int _set_ipv6_range(struct dhcp_conf *conf, char *value)
 	struct in6_addr start;
 	struct in6_addr end;
 
-	if (dash == NULL || conf->ipv6_range_count >= DHCP_MAX_IPV6_PREFIXES) {
+	/* one range: it gives the interface ids of every prefix */
+	if (dash == NULL || conf->ipv6_range) {
 		return -1;
 	}
 	*dash = '\0';
 
 	if (inet_pton(AF_INET6, dhcp_trim(value), &start) != 1 || inet_pton(AF_INET6, dhcp_trim(dash + 1), &end) != 1 ||
-		dhcpv6_addr_cmp(&start, &end) > 0) {
+		memcmp(&start, &end, sizeof(start)) > 0 || memcmp(&start, &end, 8) != 0) {
 		return -1;
 	}
 
 	/* A range of interface ids only takes its prefix from the addresses of the interface. */
-	if (_host_only(&start) && _host_only(&end)) {
-		if (conf->ipv6_range_count > 0 || conf->ipv6_constructor) {
-			return -1;
-		}
-		conf->ipv6_constructor = 1;
-		conf->constructor_start_host6 = start;
-		conf->constructor_end_host6 = end;
-		return 0;
-	}
-
-	if (conf->ipv6_constructor) {
-		return -1;
-	}
-
-	dhcp_add_ipv6_range(conf, &start, &end, 64);
+	conf->ipv6_range = 1;
+	conf->ipv6_constructor = _host_only(&start);
+	conf->range_start6 = start;
+	conf->range_end6 = end;
 	return 0;
 }
 
@@ -598,11 +588,37 @@ static int _set_ipv6_prefix(struct dhcp_conf *conf, char *value)
 	struct in6_addr prefix;
 	int len = 0;
 
-	if (conf->ipv6_prefix_count >= DHCP_MAX_IPV6_PREFIXES || _parse_prefix6(value, &prefix, &len) != 0) {
+	if (conf->ipv6_prefix_count >= DHCP_MAX_IPV6_PREFIXES || _parse_prefix6(value, &prefix, &len) != 0 || len > 64) {
 		return -1;
 	}
 
-	dhcp_add_ipv6_prefix(conf, &prefix, len);
+	dhcpv6_clear_host_bits(&prefix, len);
+	conf->ipv6_prefixes[conf->ipv6_prefix_count].prefix = prefix;
+	conf->ipv6_prefixes[conf->ipv6_prefix_count].len = len;
+	conf->ipv6_prefix_count++;
+	return 0;
+}
+
+static int _set_hostid_length(struct dhcp_conf *conf, char *value)
+{
+	long len = 0;
+
+	/* the limits of odhcpd */
+	if (_parse_number(value, 12, 64, &len) != 0) {
+		return -1;
+	}
+
+	conf->hostid_len = (int)len;
+	return 0;
+}
+
+static int _set_odhcpd_lease_file(struct dhcp_conf *conf, char *value)
+{
+	if (value[0] != '/' || strlen(value) >= sizeof(conf->odhcpd_lease_file)) {
+		return -1;
+	}
+
+	safe_strncpy(conf->odhcpd_lease_file, value, sizeof(conf->odhcpd_lease_file));
 	return 0;
 }
 
@@ -735,7 +751,7 @@ static int _set_pd_prefix_len(struct dhcp_conf *conf, char *value)
 {
 	long len = 0;
 
-	if (_parse_number(value, 1, 128, &len) != 0) {
+	if (_parse_number(value, 33, 64, &len) != 0) {
 		return -1;
 	}
 
@@ -759,8 +775,11 @@ static int _set_server_duid(struct dhcp_conf *conf, char *value)
 {
 	conf->server_duid_len = _parse_hex(value, conf->server_duid, sizeof(conf->server_duid));
 
+	conf->server_duid_set = 1;
 	return conf->server_duid_len >= 2 ? 0 : -1;
 }
+
+static int _set_conf_file(struct dhcp_conf *conf, char *value);
 
 #define DHCP_KEY_PREFIX "dhcp_server."
 
@@ -768,13 +787,36 @@ static const struct {
 	int list;
 	int (*set)(struct dhcp_conf *conf, char *value);
 } dhcp_keys[] = {
-	{0, _set_enable},        {0, _set_interface},   {0, _set_lease_time},       {0, _set_lease_file},
-	{0, _set_ipv4_enable},   {1, _set_ipv4_range},  {0, _set_ipv4_subnet},      {0, _set_ipv4_gateway},
-	{0, _set_ipv4_dns},      {0, _set_domain_name}, {0, _set_domain_search},    {0, _set_ipv4_ntp},
-	{1, _set_ipv4_option},   {1, _set_ipv4_static}, {0, _set_conflict_detect},  {0, _set_ipv6_enable},
-	{0, _set_ipv6_mode},     {1, _set_ipv6_range},  {1, _set_ipv6_prefix},      {0, _set_ipv6_dns},
-	{0, _set_domain_search}, {1, _set_ipv6_static}, {1, _set_ipv6_static_duid}, {1, _set_ipv6_static_pd},
-	{0, _set_pd_prefix_len}, {0, _set_ra_mtu},      {0, _set_server_duid},
+	{0, _set_enable},
+	{0, _set_interface},
+	{0, _set_lease_time},
+	{0, _set_lease_file},
+	{0, _set_ipv4_enable},
+	{1, _set_ipv4_range},
+	{0, _set_ipv4_subnet},
+	{0, _set_ipv4_gateway},
+	{0, _set_ipv4_dns},
+	{0, _set_domain_name},
+	{0, _set_domain_search},
+	{0, _set_ipv4_ntp},
+	{1, _set_ipv4_option},
+	{1, _set_ipv4_static},
+	{0, _set_conflict_detect},
+	{0, _set_ipv6_enable},
+	{0, _set_ipv6_mode},
+	{1, _set_ipv6_range},
+	{1, _set_ipv6_prefix},
+	{0, _set_ipv6_dns},
+	{0, _set_domain_search},
+	{1, _set_ipv6_static},
+	{1, _set_ipv6_static_duid},
+	{1, _set_ipv6_static_pd},
+	{0, _set_pd_prefix_len},
+	{0, _set_ra_mtu},
+	{0, _set_server_duid},
+	{0, _set_hostid_length},
+	{0, _set_odhcpd_lease_file},
+	{0, _set_conf_file},
 };
 
 const char *const dhcp_key_names[] = {
@@ -805,11 +847,68 @@ const char *const dhcp_key_names[] = {
 	DHCP_KEY_PREFIX "ipv6.pd-prefix-len",
 	DHCP_KEY_PREFIX "ipv6.ra-mtu",
 	DHCP_KEY_PREFIX "ipv6.server-duid",
+	DHCP_KEY_PREFIX "ipv6.hostid-length",
+	DHCP_KEY_PREFIX "ipv6.odhcpd-lease-file",
+	DHCP_KEY_PREFIX "conf-file",
 };
 
 const int dhcp_key_count = sizeof(dhcp_keys) / sizeof(dhcp_keys[0]);
 _Static_assert(sizeof(dhcp_key_names) / sizeof(dhcp_key_names[0]) == sizeof(dhcp_keys) / sizeof(dhcp_keys[0]),
 			   "a name and a parser for every key");
+
+/*
+ * The core keeps one value per key, so a long list cannot repeat its line in
+ * smartdns.conf. In this file it can: "dhcp_server.<list option> <value>".
+ */
+static int _set_conf_file(struct dhcp_conf *conf, char *value)
+{
+	char line[1024];
+	FILE *fp = fopen(value, "re");
+	int line_no = 0;
+	int ret = -1;
+
+	if (fp == NULL) {
+		tlog(TLOG_ERROR, "dhcp: open %s failed: %s", value, strerror(errno));
+		return -1;
+	}
+
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		char *name = dhcp_trim(line);
+		char *arg = NULL;
+		char *saveptr = NULL;
+		int key = 0;
+
+		line_no++;
+		if (name[0] == '\0' || name[0] == '#') {
+			continue;
+		}
+
+		arg = strpbrk(name, " \t");
+		if (arg == NULL) {
+			goto out;
+		}
+		*arg++ = '\0';
+		key = dhcp_key_find(name);
+		if (key < 0 || !dhcp_keys[key].list) {
+			goto out;
+		}
+
+		for (char *item = strtok_r(arg, ";", &saveptr); item != NULL; item = strtok_r(NULL, ";", &saveptr)) {
+			item = dhcp_trim(item);
+			if (item[0] != '\0' && dhcp_keys[key].set(conf, item) != 0) {
+				goto out;
+			}
+		}
+	}
+	ret = 0;
+
+out:
+	if (ret != 0) {
+		tlog(TLOG_ERROR, "dhcp: %s line %d is not a valid list option", value, line_no);
+	}
+	fclose(fp);
+	return ret;
+}
 
 int dhcp_key_is_list(int key)
 {
@@ -942,7 +1041,8 @@ int dhcp_conf_parse(struct dhcp_conf *conf, const struct dhcp_settings *settings
 	safe_strncpy(conf->lease_file, DHCP_DEFAULT_LEASE_FILE, sizeof(conf->lease_file));
 	conf->enable_ip4 = 1;
 	conf->conflict_detect = 1;
-	conf->ipv6_pd_prefix_len = 64;
+	conf->ipv6_pd_prefix_len = 62;
+	conf->hostid_len = 12;
 
 	for (int i = 0; i < settings->count; i++) {
 		const struct dhcp_setting *setting = &settings->items[i];
@@ -979,14 +1079,8 @@ int dhcp_conf_parse(struct dhcp_conf *conf, const struct dhcp_settings *settings
 	if (!conf->enable_ip6) {
 		conf->ipv6_flags = 0;
 	} else if (conf->ipv6_flags == 0) {
-		conf->ipv6_flags = conf->ipv6_range_count > 0 || conf->ipv6_constructor
-							   ? DHCP_IPV6_F_SLAAC | DHCP_IPV6_F_MANAGED
-							   : DHCP_IPV6_F_SLAAC | DHCP_IPV6_F_OTHER_CONFIG;
-	}
-
-	if ((conf->ipv6_flags & DHCP_IPV6_F_MANAGED) != 0 && conf->ipv6_range_count == 0 && !conf->ipv6_constructor) {
-		snprintf(err, err_len, "dhcp_server.ipv6.range is required for managed DHCPv6");
-		goto errout;
+		conf->ipv6_flags =
+			conf->ipv6_range ? DHCP_IPV6_F_SLAAC | DHCP_IPV6_F_MANAGED : DHCP_IPV6_F_SLAAC | DHCP_IPV6_F_OTHER_CONFIG;
 	}
 
 	if (!conf->enable_ip4 && !conf->enable_ip6) {

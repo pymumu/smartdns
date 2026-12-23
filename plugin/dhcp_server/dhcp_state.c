@@ -70,6 +70,7 @@ static void _lease_free(struct dhcp_lease *lease)
 
 void dhcp_remove_lease(struct dhcp_server *srv, struct dhcp_lease *lease)
 {
+	srv->routes_dirty |= lease->is_pd;
 	for (struct dhcp_lease **p = &srv->leases; *p != NULL; p = &(*p)->next) {
 		if (*p != lease) {
 			continue;
@@ -104,6 +105,7 @@ void dhcp_leases_prune(struct dhcp_server *srv, time_t now)
 
 		*p = lease->next;
 		srv->leases_changed |= lease->active;
+		srv->routes_dirty |= lease->is_pd;
 		_lease_free(lease);
 	}
 }
@@ -158,22 +160,11 @@ static void _print_hex(FILE *fp, const uint8_t *data, int len)
 
 static void _write_lease(FILE *fp, const struct dhcp_lease *lease)
 {
-	char ip[INET6_ADDRSTRLEN] = {0};
+	char ip[INET_ADDRSTRLEN] = {0};
 	const char *name = lease->hostname[0] != '\0' ? lease->hostname : "*";
 
-	inet_ntop(lease->is_ipv6 ? AF_INET6 : AF_INET, lease->is_ipv6 ? (const void *)&lease->ipv6 : &lease->ip, ip,
-			  sizeof(ip));
+	inet_ntop(AF_INET, &lease->ip, ip, sizeof(ip));
 	fprintf(fp, "%lu ", (unsigned long)lease->expires);
-
-	if (lease->is_ipv6) {
-		_print_hex(fp, lease->duid, lease->duid_len);
-		if (lease->is_pd) {
-			fprintf(fp, " %s %s pd:%08x/%d\n", ip, name, lease->iaid, lease->prefix_len);
-		} else {
-			fprintf(fp, " %s %s iaid:%08x\n", ip, name, lease->iaid);
-		}
-		return;
-	}
 
 	/* dnsmasq: "<expiry> [<htype>-]<mac> <address> <name|*> <client-id|*>" */
 	if (lease->htype != ARPHRD_ETHER || lease->hlen == 0) {
@@ -220,10 +211,12 @@ void dhcp_leases_save(struct dhcp_server *srv)
 	}
 
 	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
-		if (lease->active) {
+		if (lease->active && !lease->is_ipv6) {
 			_write_lease(fp, lease);
 		}
 	}
+	/* after the IPv4 lines, where dnsmasq writes them */
+	dhcpv6_write_leases(srv, fp);
 
 	if (fclose(fp) != 0 || rename(tmp, srv->conf.lease_file) != 0) {
 		goto errout;
@@ -321,38 +314,6 @@ static void _load_v4(struct dhcp_server *srv, time_t expires, const char *mac, u
 	dhcp_clean_name(lease->hostname, sizeof(lease->hostname), name, strcmp(name, "*") == 0 ? 0 : strlen(name));
 }
 
-static void _load_v6(struct dhcp_server *srv, time_t expires, const char *duid_text, const struct in6_addr *addr,
-					 const char *name, const char *id)
-{
-	struct dhcp_lease item = {0};
-	struct dhcp_lease *lease = NULL;
-
-	item.is_ipv6 = 1;
-	item.ipv6 = *addr;
-	item.prefix_len = 128;
-	if (sscanf(id, "pd:%x/%d", &item.iaid, &item.prefix_len) == 2) {
-		item.is_pd = 1;
-	} else if (sscanf(id, "iaid:%x", &item.iaid) != 1) {
-		return;
-	}
-
-	item.duid_len = _parse_colon_hex(duid_text, item.duid, sizeof(item.duid));
-	if (item.duid_len <= 0 || !dhcp_ipv6_lease_valid(srv, &item)) {
-		return;
-	}
-
-	lease = dhcp_lease_new(srv, 1);
-	if (lease == NULL) {
-		return;
-	}
-
-	item.active = 1;
-	item.expires = expires;
-	item.next = lease->next;
-	*lease = item;
-	dhcp_clean_name(lease->hostname, sizeof(lease->hostname), name, strcmp(name, "*") == 0 ? 0 : strlen(name));
-}
-
 void dhcp_leases_load(struct dhcp_server *srv)
 {
 	char line[1600];
@@ -363,13 +324,13 @@ void dhcp_leases_load(struct dhcp_server *srv)
 		if (errno != ENOENT) {
 			tlog(TLOG_ERROR, "dhcp: read lease file %s failed: %s", srv->conf.lease_file, strerror(errno));
 		}
-		return;
+		goto import;
 	}
 
 	while (fgets(line, sizeof(line), fp) != NULL) {
 		char expiry[32] = {0};
 		char id[400] = {0};
-		char ip[INET6_ADDRSTRLEN] = {0};
+		char ip[INET6_ADDRSTRLEN + 8] = {0};
 		char name[256] = {0};
 		char extra[800] = {0};
 		char *end = NULL;
@@ -384,7 +345,16 @@ void dhcp_leases_load(struct dhcp_server *srv)
 			continue;
 		}
 
-		if (sscanf(line, "%31s %399s %45s %255s %799s", expiry, id, ip, name, extra) != 5) {
+		int fields = sscanf(line, "%31s %399s %53s %255s %799s", expiry, id, ip, name, extra);
+		/* the server identity of the IPv6 leases, kept as long as the file */
+		if (fields == 2 && strcmp(expiry, "duid") == 0 && !srv->conf.server_duid_set) {
+			int duid_len = dhcpv6_parse_duid(id, srv->conf.server_duid, sizeof(srv->conf.server_duid));
+			if (duid_len > 0) {
+				srv->conf.server_duid_len = duid_len;
+			}
+			continue;
+		}
+		if (fields != 5) {
 			continue;
 		}
 
@@ -402,12 +372,24 @@ void dhcp_leases_load(struct dhcp_server *srv)
 				memcpy(&ip4, &addr, sizeof(ip4));
 				_load_v4(srv, (time_t)expires, id, ip4, name, extra);
 			}
-		} else if (inet_pton(AF_INET6, ip, &addr) == 1) {
-			_load_v6(srv, (time_t)expires, id, &addr, name, extra);
+		} else {
+			dhcpv6_load_line(srv, (time_t)expires, id, ip, name, extra);
 		}
 	}
 
 	fclose(fp);
+
+import:
+	for (struct dhcp_lease *lease = srv->leases;
+lease != NULL; lease = lease->next)
+{
+	if (lease->is_ipv6) {
+		return;
+	}
+}
+if (srv->conf.enable_ip6 && srv->conf.odhcpd_lease_file[0] != '\0') {
+	dhcpv6_import_odhcpd(srv, srv->conf.odhcpd_lease_file);
+}
 }
 
 static int _same_hwaddr(const struct dhcp_lease *lease, const struct dhcp_client *client)

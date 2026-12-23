@@ -16,11 +16,17 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* DHCPv6 address and prefix allocation, and the prefixes taken from the interface. */
+/*
+ * DHCPv6 bindings. A lease keeps the interface id of an address, or the subnet
+ * id of a delegated prefix, and is combined with every prefix of the link, so
+ * it survives a change of the prefix. The id a client gets and the lease file
+ * that can be taken over follow the behaviour of OpenWrt's odhcpd.
+ */
 
 #include "dhcp_server.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <linux/if_addr.h>
 #include <linux/netlink.h>
@@ -28,391 +34,155 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define DHCPV6_ADVERTISE_HOLD 60
+/* a deprecated prefix is advertised for at most this long (RFC 7084 L-13) */
+#define DHCP_DEPRECATED_TIME 7200
+/* the id pool of odhcpd starts here */
+#define DHCP_POOL_START 0x100
+#define DHCP_ASSIGN_TRIES 100
 
-static int dhcp_lease_expired(const struct dhcp_lease *lease, time_t now)
+static int64_t _monotonic(void)
 {
-	return lease->expires != 0 && lease->expires <= now;
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec;
 }
 
-struct dhcpv6_prefix_candidate {
-	struct in6_addr addr;
-	struct in6_addr prefix;
-	unsigned int preferred;
-	unsigned int valid;
-	int ifindex;
-	int prefix_len;
-	int score;
-	int found;
-};
-
-struct dhcpv6_prefix_candidates {
-	struct dhcpv6_prefix_candidate items[DHCP_MAX_IPV6_PREFIXES];
-	int count;
-};
-
-static struct dhcp_lease *dhcp_find_v6_lease_in_range(struct dhcp_server *srv, const uint8_t *duid, int duid_len,
-													  uint32_t iaid, const struct dhcp_ipv6_range *range);
-static struct dhcp_lease *dhcp_find_v6_lease_in_prefix(struct dhcp_server *srv, const uint8_t *duid, int duid_len,
-													   uint32_t iaid, const struct dhcp_ipv6_range *range);
-static struct dhcp_lease *dhcp_find_v6_lease_by_addr(struct dhcp_server *srv, const struct in6_addr *addr);
-static uint64_t dhcpv6_addr_tail64(const struct in6_addr *addr);
-static void dhcpv6_set_addr_tail64(struct in6_addr *addr, uint64_t value);
-static void dhcpv6_set_prefix_index(struct in6_addr *addr, int parent_len, int delegated_len, uint64_t index);
-static int dhcpv6_addr_in_range(struct dhcp_server *srv, const struct in6_addr *addr);
-static int dhcpv6_addr_in_any_range(struct dhcp_server *srv, const struct in6_addr *addr);
-static int dhcpv6_addr_is_ula(const struct in6_addr *addr);
-static int dhcpv6_addr_is_global_unicast(const struct in6_addr *addr);
-static int dhcpv6_prefix_candidate_score(const struct in6_addr *addr, unsigned int flags, unsigned int preferred,
-										 int prefix_len);
-static int dhcpv6_prefix_equal(const struct in6_addr *a, const struct in6_addr *b, int prefix_len);
-static void dhcpv6_insert_constructor_candidate(struct dhcpv6_prefix_candidates *candidates,
-												struct dhcpv6_prefix_candidate *candidate);
-static void dhcpv6_consider_constructor_addr(struct dhcp_server *srv, struct dhcpv6_prefix_candidates *candidates,
-											 const struct ifaddrmsg *ifa, struct in6_addr *addr, unsigned int flags,
-											 unsigned int preferred, unsigned int valid);
-static void dhcpv6_process_addr_msg(struct dhcp_server *srv, struct dhcpv6_prefix_candidates *candidates,
-									struct nlmsghdr *nlh);
-static int dhcpv6_select_constructor_prefixes(struct dhcp_server *srv, struct dhcpv6_prefix_candidates *candidates);
-static struct dhcp_static_lease6 *dhcp_find_static_lease6_by_client(struct dhcp_server *srv, const uint8_t *duid,
-																	int duid_len, uint32_t iaid);
-static uint32_t dhcpv6_client_hash(const uint8_t *duid, int duid_len, uint32_t iaid);
-static struct dhcp_lease *dhcp_add_v6_lease_ex(struct dhcp_server *srv, const struct in6_addr *addr,
-											   const uint8_t *duid, int duid_len, uint32_t iaid, const char *hostname,
-											   int active, int is_pd, int prefix_len);
-static struct dhcp_lease *dhcp_add_v6_lease(struct dhcp_server *srv, const struct in6_addr *addr, const uint8_t *duid,
-											int duid_len, uint32_t iaid, const char *hostname, int active);
-static struct dhcp_lease *dhcp_add_v6_pd_lease(struct dhcp_server *srv, const struct in6_addr *prefix,
-											   const uint8_t *duid, int duid_len, uint32_t iaid, int prefix_len,
-											   int active);
-static int dhcp_static_lease6_addr_for_range(struct dhcp_static_lease6 *static_lease,
-											 const struct dhcp_ipv6_range *range, struct in6_addr *addr);
-static int dhcp_static_lease6_matches_addr(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-										   const struct in6_addr *addr);
-static int dhcpv6_pd_prefix_in_config(struct dhcp_server *srv, const struct in6_addr *prefix, int prefix_len);
-static int dhcpv6_pd_prefix_equal(const struct in6_addr *a, const struct in6_addr *b, int prefix_len);
-static int dhcpv6_pd_prefix_available(struct dhcp_server *srv, const struct in6_addr *prefix, int prefix_len,
-									  const uint8_t *duid, int duid_len, uint32_t iaid);
-static struct dhcp_static_pd *dhcp_find_static_pd(struct dhcp_server *srv, const uint8_t *duid, int duid_len,
-												  uint32_t iaid);
-static int dhcp_allocate_static_ipv6_in_range(struct dhcp_server *srv, struct dhcp_ipv6_range *range,
-											  const uint8_t *duid, int duid_len, uint32_t iaid, struct in6_addr *addr,
-											  int active);
-static int dhcp_allocate_ipv6_in_range(struct dhcp_server *srv, struct dhcp_ipv6_range *range, const uint8_t *duid,
-									   int duid_len, uint32_t iaid, struct in6_addr *addr, int active);
-static int dhcp_allocate_ipv6(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-							  struct in6_addr *addr, int active);
-static int dhcp_allocate_ipv6_pd_from_parent(struct dhcp_server *srv, struct dhcp_ipv6_range *parent,
-											 const uint8_t *duid, int duid_len, uint32_t iaid,
-											 const struct in6_addr *requested_prefix, int requested_prefix_len,
-											 struct in6_addr *prefix, int *prefix_len, int active);
-
-struct dhcp_lease *dhcp_find_v6_lease(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid)
+void dhcpv6_clear_host_bits(struct in6_addr *addr, int prefix_len)
 {
-	time_t now = time(NULL);
-	for (struct dhcp_lease *l = srv->leases; l; l = l->next) {
-		if (l->is_ipv6 && !l->is_pd && l->iaid == iaid && l->duid_len == duid_len && !dhcp_lease_expired(l, now) &&
-			memcmp(l->duid, duid, (size_t)duid_len) == 0) {
-			return l;
-		}
+	for (int bit = prefix_len; bit < 128; bit++) {
+		addr->s6_addr[bit / 8] &= (uint8_t)~(0x80U >> (bit % 8));
 	}
-	return NULL;
-}
-
-struct dhcp_lease *dhcp_find_v6_pd_lease(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid)
-{
-	time_t now = time(NULL);
-
-	for (struct dhcp_lease *l = srv->leases; l; l = l->next) {
-		if (l->is_ipv6 && l->is_pd && l->iaid == iaid && l->duid_len == duid_len && !dhcp_lease_expired(l, now) &&
-			memcmp(l->duid, duid, (size_t)duid_len) == 0) {
-			return l;
-		}
-	}
-
-	return NULL;
-}
-
-static struct dhcp_lease *dhcp_find_v6_lease_in_range(struct dhcp_server *srv, const uint8_t *duid, int duid_len,
-													  uint32_t iaid, const struct dhcp_ipv6_range *range)
-{
-	time_t now = time(NULL);
-
-	for (struct dhcp_lease *l = srv->leases; l; l = l->next) {
-		if (l->is_ipv6 && !l->is_pd && l->iaid == iaid && l->duid_len == duid_len && !dhcp_lease_expired(l, now) &&
-			memcmp(l->duid, duid, (size_t)duid_len) == 0 && dhcpv6_addr_cmp(&l->ipv6, &range->start) >= 0 &&
-			dhcpv6_addr_cmp(&l->ipv6, &range->end) <= 0) {
-			return l;
-		}
-	}
-
-	return NULL;
 }
 
 int dhcpv6_addr_in_prefix(const struct in6_addr *addr, const struct in6_addr *prefix, int prefix_len)
 {
-	struct in6_addr addr_prefix = *addr;
-	struct in6_addr normalized_prefix = *prefix;
+	struct in6_addr a = *addr;
+	struct in6_addr b = *prefix;
 
-	if (prefix_len <= 0 || prefix_len > 128) {
-		return 0;
-	}
-
-	dhcpv6_clear_host_bits(&addr_prefix, prefix_len);
-	dhcpv6_clear_host_bits(&normalized_prefix, prefix_len);
-	return memcmp(&addr_prefix, &normalized_prefix, sizeof(addr_prefix)) == 0;
+	dhcpv6_clear_host_bits(&a, prefix_len);
+	dhcpv6_clear_host_bits(&b, prefix_len);
+	return IN6_ARE_ADDR_EQUAL(&a, &b);
 }
 
-static struct dhcp_lease *dhcp_find_v6_lease_in_prefix(struct dhcp_server *srv, const uint8_t *duid, int duid_len,
-													   uint32_t iaid, const struct dhcp_ipv6_range *range)
-{
-	time_t now = time(NULL);
-
-	for (struct dhcp_lease *l = srv->leases; l; l = l->next) {
-		if (l->is_ipv6 && !l->is_pd && l->iaid == iaid && l->duid_len == duid_len && !dhcp_lease_expired(l, now) &&
-			memcmp(l->duid, duid, (size_t)duid_len) == 0 &&
-			dhcpv6_addr_in_prefix(&l->ipv6, &range->prefix, range->prefix_len)) {
-			return l;
-		}
-	}
-
-	return NULL;
-}
-
-static struct dhcp_lease *dhcp_find_v6_lease_by_addr(struct dhcp_server *srv, const struct in6_addr *addr)
-{
-	time_t now = time(NULL);
-	for (struct dhcp_lease *l = srv->leases; l; l = l->next) {
-		if (l->is_ipv6 && !l->is_pd && !dhcp_lease_expired(l, now) && memcmp(&l->ipv6, addr, sizeof(*addr)) == 0) {
-			return l;
-		}
-	}
-	return NULL;
-}
-
-static uint64_t dhcpv6_addr_tail64(const struct in6_addr *addr)
+/* the lower 64 bits */
+uint64_t dhcpv6_suffix(const struct in6_addr *addr)
 {
 	uint64_t value = 0;
+
 	for (int i = 8; i < 16; i++) {
 		value = (value << 8) | addr->s6_addr[i];
 	}
 	return value;
 }
 
-static void dhcpv6_set_addr_tail64(struct in6_addr *addr, uint64_t value)
+void dhcpv6_address(struct in6_addr *out, const struct in6_addr *prefix, uint64_t suffix)
 {
-	for (int i = 15; i >= 8; i--) {
-		addr->s6_addr[i] = value & 0xff;
-		value >>= 8;
-	}
-}
-
-static void dhcpv6_set_prefix_index(struct in6_addr *addr, int parent_len, int delegated_len, uint64_t index)
-{
-	for (int bit = delegated_len - 1; bit >= parent_len; bit--) {
-		uint8_t mask = (uint8_t)(1U << (7 - (bit % 8)));
-
-		if ((index & 1U) != 0) {
-			addr->s6_addr[bit / 8] |= mask;
-		} else {
-			addr->s6_addr[bit / 8] &= (uint8_t)~mask;
-		}
-		index >>= 1;
-	}
-}
-
-int dhcpv6_addr_cmp(const struct in6_addr *a, const struct in6_addr *b)
-{
-	return memcmp(a->s6_addr, b->s6_addr, sizeof(a->s6_addr));
-}
-
-static int dhcpv6_addr_in_range(struct dhcp_server *srv, const struct in6_addr *addr)
-{
-	return dhcpv6_addr_cmp(addr, &srv->conf.start_ip6) >= 0 && dhcpv6_addr_cmp(addr, &srv->conf.end_ip6) <= 0;
-}
-
-static int dhcpv6_addr_in_any_range(struct dhcp_server *srv, const struct in6_addr *addr)
-{
-	if (srv->conf.ipv6_range_count == 0) {
-		return dhcpv6_addr_in_range(srv, addr);
-	}
-
-	for (int i = 0; i < srv->conf.ipv6_range_count; i++) {
-		struct dhcp_ipv6_range *range = &srv->conf.ipv6_ranges[i];
-		if (range->valid && dhcpv6_addr_cmp(addr, &range->start) >= 0 && dhcpv6_addr_cmp(addr, &range->end) <= 0) {
-			return 1;
-		}
-	}
-
-	return 0;
-}
-
-static int dhcpv6_addr_is_ula(const struct in6_addr *addr)
-{
-	return (addr->s6_addr[0] & 0xfe) == 0xfc;
-}
-
-static int dhcpv6_addr_is_global_unicast(const struct in6_addr *addr)
-{
-	return (addr->s6_addr[0] & 0xe0) == 0x20;
-}
-
-void dhcpv6_clear_host_bits(struct in6_addr *addr, int prefix_len)
-{
-	for (int bit = prefix_len; bit < 128; bit++) {
-		addr->s6_addr[bit / 8] &= (uint8_t)~(1U << (7 - (bit % 8)));
-	}
-}
-
-int dhcpv6_build_addr_from_prefix(struct in6_addr *out, const struct in6_addr *prefix, int prefix_len,
-								  const struct in6_addr *host)
-{
-	if (prefix_len < 0 || prefix_len > 64) {
-		return -1;
-	}
-
 	*out = *prefix;
-	dhcpv6_clear_host_bits(out, prefix_len);
-	for (int bit = prefix_len; bit < 128; bit++) {
-		uint8_t mask = (uint8_t)(1U << (7 - (bit % 8)));
-		if ((host->s6_addr[bit / 8] & mask) != 0) {
-			out->s6_addr[bit / 8] |= mask;
-		}
+	for (int i = 15; i >= 8; i--) {
+		out->s6_addr[i] = (uint8_t)suffix;
+		suffix >>= 8;
 	}
+}
+
+/* The subnet id is the lower half of the upper 64 bits, below the length of the parent. */
+static uint32_t _subnet_of(const struct in6_addr *addr)
+{
+	uint32_t word = 0;
+
+	memcpy(&word, &addr->s6_addr[4], sizeof(word));
+	return ntohl(word);
+}
+
+int dhcpv6_delegated(struct in6_addr *out, const struct dhcp_prefix *parent, const struct dhcp_lease *lease)
+{
+	uint32_t mask = 0;
+	uint32_t word = 0;
+
+	if (parent->len < 32 || parent->len >= lease->prefix_len) {
+		return -1;
+	}
+
+	mask = parent->len == 32 ? UINT32_MAX : (1U << (64 - parent->len)) - 1;
+	word = htonl(_subnet_of(&parent->prefix) | (lease->subnet & mask));
+	*out = parent->prefix;
+	memcpy(&out->s6_addr[4], &word, sizeof(word));
+	dhcpv6_clear_host_bits(out, lease->prefix_len);
 	return 0;
 }
 
-static int dhcpv6_prefix_candidate_score(const struct in6_addr *addr, unsigned int flags, unsigned int preferred,
-										 int prefix_len)
+/* prefixes --------------------------------------------------------------- */
+
+uint32_t dhcp_prefix_preferred(const struct dhcp_server *srv, const struct dhcp_prefix *prefix)
 {
-	if (prefix_len <= 0 || prefix_len > 64) {
-		return -1;
-	}
+	uint32_t valid = dhcp_prefix_valid(srv, prefix);
+	int64_t left = prefix->preferred_until - _monotonic();
 
-	if (IN6_IS_ADDR_UNSPECIFIED(addr) || IN6_IS_ADDR_LOOPBACK(addr) || IN6_IS_ADDR_MULTICAST(addr) ||
-		IN6_IS_ADDR_LINKLOCAL(addr)) {
-		return -1;
+	if (left <= 0) {
+		return 0;
 	}
-
-	if ((flags & (IFA_F_TENTATIVE | IFA_F_DEPRECATED | IFA_F_TEMPORARY)) != 0) {
-		return -1;
-	}
-
-	if (preferred == 0) {
-		return -1;
-	}
-
-	if (dhcpv6_addr_is_global_unicast(addr)) {
-		return 300;
-	}
-
-	if (dhcpv6_addr_is_ula(addr)) {
-		return 200;
-	}
-
-	return 100;
+	return left < valid ? (uint32_t)left : valid;
 }
 
-static int dhcpv6_prefix_equal(const struct in6_addr *a, const struct in6_addr *b, int prefix_len)
+uint32_t dhcp_prefix_valid(const struct dhcp_server *srv, const struct dhcp_prefix *prefix)
 {
-	struct in6_addr prefix_a = *a;
-	struct in6_addr prefix_b = *b;
+	int64_t left = prefix->valid_until - _monotonic();
 
-	dhcpv6_clear_host_bits(&prefix_a, prefix_len);
-	dhcpv6_clear_host_bits(&prefix_b, prefix_len);
-	return memcmp(&prefix_a, &prefix_b, sizeof(prefix_a)) == 0;
+	if (left <= 0) {
+		return 0;
+	}
+	return left < srv->conf.lease_time ? (uint32_t)left : srv->conf.lease_time;
 }
 
-static void dhcpv6_insert_constructor_candidate(struct dhcpv6_prefix_candidates *candidates,
-												struct dhcpv6_prefix_candidate *candidate)
+struct dhcp_prefix_list {
+	struct dhcp_prefix items[DHCP_MAX_PREFIXES];
+	int count;
+};
+
+static void _add_prefix(struct dhcp_prefix_list *list, const struct in6_addr *addr, int len, int64_t preferred,
+						int64_t valid)
 {
-	int insert_at = candidates->count;
+	struct dhcp_prefix item = {.prefix = *addr, .len = len, .preferred_until = preferred, .valid_until = valid};
 
-	for (int i = 0; i < candidates->count; i++) {
-		struct dhcpv6_prefix_candidate *old = &candidates->items[i];
-
-		if (old->prefix_len == candidate->prefix_len &&
-			dhcpv6_prefix_equal(&old->prefix, &candidate->prefix, candidate->prefix_len)) {
-			if (candidate->score > old->score ||
-				(candidate->score == old->score && candidate->preferred > old->preferred)) {
-				*old = *candidate;
+	dhcpv6_clear_host_bits(&item.prefix, len);
+	for (int i = 0; i < list->count; i++) {
+		if (list->items[i].len == len && IN6_ARE_ADDR_EQUAL(&list->items[i].prefix, &item.prefix)) {
+			/* several addresses of one prefix: the longest living one */
+			if (preferred > list->items[i].preferred_until) {
+				list->items[i] = item;
 			}
 			return;
 		}
-
-		if (candidate->score > old->score ||
-			(candidate->score == old->score && candidate->preferred > old->preferred)) {
-			insert_at = i;
-			break;
-		}
 	}
 
-	if (candidates->count >= DHCP_MAX_IPV6_PREFIXES) {
-		tlog(TLOG_WARN, "Ignore extra DHCPv6 constructor prefix because the maximum is %d", DHCP_MAX_IPV6_PREFIXES);
-		return;
+	if (list->count < DHCP_MAX_PREFIXES) {
+		list->items[list->count++] = item;
 	}
-
-	for (int i = candidates->count; i > insert_at; i--) {
-		candidates->items[i] = candidates->items[i - 1];
-	}
-	candidates->items[insert_at] = *candidate;
-	candidates->count++;
 }
 
-static void dhcpv6_consider_constructor_addr(struct dhcp_server *srv, struct dhcpv6_prefix_candidates *candidates,
-											 const struct ifaddrmsg *ifa, struct in6_addr *addr, unsigned int flags,
-											 unsigned int preferred, unsigned int valid)
+static int64_t _until(uint32_t lifetime)
 {
-	struct dhcpv6_prefix_candidate candidate;
-	int score = 0;
-	int target_ifindex = 0;
-
-	if (srv->conf.ifname[0] != '\0') {
-		target_ifindex = if_nametoindex(srv->conf.ifname);
-		if (target_ifindex <= 0 || ifa->ifa_index != (unsigned int)target_ifindex) {
-			return;
-		}
-	}
-
-	score = dhcpv6_prefix_candidate_score(addr, flags, preferred, ifa->ifa_prefixlen);
-	if (score < 0) {
-		return;
-	}
-
-	memset(&candidate, 0, sizeof(candidate));
-	candidate.addr = *addr;
-	candidate.prefix = *addr;
-	dhcpv6_clear_host_bits(&candidate.prefix, ifa->ifa_prefixlen);
-	candidate.ifindex = ifa->ifa_index;
-	candidate.prefix_len = ifa->ifa_prefixlen;
-	candidate.preferred = preferred;
-	candidate.valid = valid;
-	candidate.score = score;
-	candidate.found = 1;
-	dhcpv6_insert_constructor_candidate(candidates, &candidate);
+	return lifetime == UINT32_MAX ? INT64_MAX : _monotonic() + lifetime;
 }
 
-static void dhcpv6_process_addr_msg(struct dhcp_server *srv, struct dhcpv6_prefix_candidates *candidates,
-									struct nlmsghdr *nlh)
+/* One address of the served interface as netlink reports it. */
+static void _interface_address(struct dhcp_prefix_list *list, int ifindex, struct nlmsghdr *nlh)
 {
 	struct ifaddrmsg *ifa = NLMSG_DATA(nlh);
 	struct rtattr *attr = IFA_RTA(ifa);
-	int len = IFA_PAYLOAD(nlh);
-	struct in6_addr addr;
-	int have_addr = 0;
-	unsigned int flags = ifa->ifa_flags;
-	unsigned int preferred = UINT32_MAX;
-	unsigned int valid = UINT32_MAX;
+	int len = (int)IFA_PAYLOAD(nlh);
+	struct in6_addr addr = {0};
+	uint32_t flags = ifa->ifa_flags;
+	uint32_t preferred = UINT32_MAX;
+	uint32_t valid = UINT32_MAX;
 
-	if (ifa->ifa_family != AF_INET6) {
+	if (ifa->ifa_family != AF_INET6 || (int)ifa->ifa_index != ifindex || ifa->ifa_prefixlen > 64) {
 		return;
 	}
 
-	memset(&addr, 0, sizeof(addr));
 	for (; RTA_OK(attr, len); attr = RTA_NEXT(attr, len)) {
-		if ((attr->rta_type == IFA_LOCAL || attr->rta_type == IFA_ADDRESS) && RTA_PAYLOAD(attr) >= sizeof(addr)) {
+		if (attr->rta_type == IFA_ADDRESS && RTA_PAYLOAD(attr) >= sizeof(addr)) {
 			memcpy(&addr, RTA_DATA(attr), sizeof(addr));
-			have_addr = 1;
 		} else if (attr->rta_type == IFA_CACHEINFO && RTA_PAYLOAD(attr) >= sizeof(struct ifa_cacheinfo)) {
 			const struct ifa_cacheinfo *cache = RTA_DATA(attr);
 			preferred = cache->ifa_prefered;
@@ -422,236 +192,293 @@ static void dhcpv6_process_addr_msg(struct dhcp_server *srv, struct dhcpv6_prefi
 		}
 	}
 
-	if (have_addr) {
-		dhcpv6_consider_constructor_addr(srv, candidates, ifa, &addr, flags, preferred, valid);
+	if (IN6_IS_ADDR_UNSPECIFIED(&addr) || IN6_IS_ADDR_LOOPBACK(&addr) || IN6_IS_ADDR_MULTICAST(&addr) ||
+		IN6_IS_ADDR_LINKLOCAL(&addr) || (flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED | IFA_F_TEMPORARY)) != 0) {
+		return;
 	}
+
+	_add_prefix(list, &addr, ifa->ifa_prefixlen,
+				(flags & IFA_F_DEPRECATED) != 0 || preferred == 0 ? 0 : _until(preferred), _until(valid));
 }
 
-static int dhcpv6_select_constructor_prefixes(struct dhcp_server *srv, struct dhcpv6_prefix_candidates *candidates)
+/* Dumps the IPv6 addresses or routes of the kernel, 0 on success. */
+static int _netlink_dump(int type, void (*handle)(struct nlmsghdr *nlh, void *arg), void *arg)
 {
-	int fd = -1;
-	int ret = -1;
-	uint32_t seq = (uint32_t)time(NULL);
-	struct sockaddr_nl sa;
 	struct {
 		struct nlmsghdr nlh;
-		struct ifaddrmsg ifa;
-	} req;
+		struct rtmsg body;
+	} req = {0};
 	char buf[8192];
+	int ret = -1;
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 
-	memset(candidates, 0, sizeof(*candidates));
-	memset(&sa, 0, sizeof(sa));
-	memset(&req, 0, sizeof(req));
-
-	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 	if (fd < 0) {
-		tlog(TLOG_WARN, "Failed to open netlink route socket for DHCPv6 constructor: %s", strerror(errno));
-		goto out;
-	}
-
-	sa.nl_family = AF_NETLINK;
-	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-		tlog(TLOG_WARN, "Failed to bind netlink route socket for DHCPv6 constructor: %s", strerror(errno));
-		goto out;
+		return -1;
 	}
 
 	req.nlh.nlmsg_len = sizeof(req);
-	req.nlh.nlmsg_type = RTM_GETADDR;
+	req.nlh.nlmsg_type = (uint16_t)type;
 	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-	req.nlh.nlmsg_seq = seq;
-	req.ifa.ifa_family = AF_INET6;
-
+	req.body.rtm_family = AF_INET6;
 	if (send(fd, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
-		tlog(TLOG_WARN, "Failed to request IPv6 addresses from netlink: %s", strerror(errno));
 		goto out;
 	}
 
-	for (;;) {
+	while (1) {
 		ssize_t len = recv(fd, buf, sizeof(buf), 0);
-		if (len < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			tlog(TLOG_WARN, "Failed to receive IPv6 addresses from netlink: %s", strerror(errno));
+		if (len <= 0) {
 			goto out;
 		}
 
-		for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf; NLMSG_OK(nlh, (unsigned int)len);
-			 nlh = NLMSG_NEXT(nlh, len)) {
-			if (nlh->nlmsg_seq != seq) {
-				continue;
-			}
-
+		for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf; NLMSG_OK(nlh, (size_t)len); nlh = NLMSG_NEXT(nlh, len)) {
 			if (nlh->nlmsg_type == NLMSG_DONE) {
-				ret = candidates->count > 0 ? 0 : -1;
+				ret = 0;
 				goto out;
 			}
-
 			if (nlh->nlmsg_type == NLMSG_ERROR) {
-				struct nlmsgerr *err = NLMSG_DATA(nlh);
-				if (err->error != 0) {
-					tlog(TLOG_WARN, "Netlink IPv6 address dump failed: %s", strerror(-err->error));
-					goto out;
-				}
-				continue;
+				goto out;
 			}
-
-			if (nlh->nlmsg_type == RTM_NEWADDR) {
-				dhcpv6_process_addr_msg(srv, candidates, nlh);
-			}
+			handle(nlh, arg);
 		}
 	}
 
 out:
-	if (fd >= 0) {
-		close(fd);
-	}
-
+	close(fd);
 	return ret;
 }
 
-int dhcp_refresh_ipv6_constructor(struct dhcp_server *srv)
+struct address_scan {
+	struct dhcp_prefix_list list;
+	int ifindex;
+};
+
+static void _scan_address(struct nlmsghdr *nlh, void *arg)
 {
-	struct dhcpv6_prefix_candidates candidates;
-	struct in6_addr start;
-	struct in6_addr end;
-	char prefix_str[INET6_ADDRSTRLEN] = {0};
-	int changed = 0;
+	struct address_scan *scan = arg;
 
-	if (!srv->conf.ipv6_constructor) {
-		return 0;
+	if (nlh->nlmsg_type == RTM_NEWADDR) {
+		_interface_address(&scan->list, scan->ifindex, nlh);
+	}
+}
+
+struct route_scan {
+	struct dhcp_server *srv;
+	int has_default;
+};
+
+static void _route_change(struct dhcp_server *srv, int type, const struct in6_addr *dst, int len,
+						  const struct in6_addr *gateway);
+
+/* Looks for the default route and removes delegation routes no lease stands behind. */
+static void _scan_route(struct nlmsghdr *nlh, void *arg)
+{
+	struct route_scan *scan = arg;
+	struct dhcp_server *srv = scan->srv;
+	struct rtmsg *route = NLMSG_DATA(nlh);
+	struct rtattr *attr = RTM_RTA(route);
+	int len = (int)RTM_PAYLOAD(nlh);
+	struct in6_addr dst = {0};
+	uint32_t table = route->rtm_table;
+	struct in6_addr gateway = {0};
+	int oif = 0;
+
+	if (nlh->nlmsg_type != RTM_NEWROUTE || route->rtm_family != AF_INET6) {
+		return;
 	}
 
-	if (dhcpv6_select_constructor_prefixes(srv, &candidates) != 0) {
-		if (srv->conf.ipv6_constructor_ready) {
-			tlog(TLOG_WARN, "No usable IPv6 prefix remains for DHCPv6 constructor on interface %s",
-				 srv->conf.ifname[0] ? srv->conf.ifname : "<any>");
+	for (; RTA_OK(attr, len); attr = RTA_NEXT(attr, len)) {
+		if (attr->rta_type == RTA_DST && RTA_PAYLOAD(attr) >= sizeof(dst)) {
+			memcpy(&dst, RTA_DATA(attr), sizeof(dst));
+		} else if (attr->rta_type == RTA_GATEWAY && RTA_PAYLOAD(attr) >= sizeof(gateway)) {
+			memcpy(&gateway, RTA_DATA(attr), sizeof(gateway));
+		} else if (attr->rta_type == RTA_OIF && RTA_PAYLOAD(attr) >= sizeof(oif)) {
+			memcpy(&oif, RTA_DATA(attr), sizeof(oif));
+		} else if (attr->rta_type == RTA_TABLE && RTA_PAYLOAD(attr) >= sizeof(table)) {
+			memcpy(&table, RTA_DATA(attr), sizeof(table));
 		}
-		srv->conf.ipv6_range_count = 0;
-		srv->conf.ipv6_prefix_count = 0;
-		srv->conf.ipv6_constructor_ready = 0;
-		return -1;
 	}
 
-	srv->conf.ipv6_range_count = 0;
-	srv->conf.ipv6_prefix_count = 0;
-	for (int i = 0; i < candidates.count; i++) {
-		struct dhcpv6_prefix_candidate *candidate = &candidates.items[i];
+	if (route->rtm_dst_len == 0) {
+		scan->has_default |= route->rtm_type == RTN_UNICAST && table == RT_TABLE_MAIN && oif != srv->ifindex;
+		return;
+	}
 
-		if (dhcpv6_build_addr_from_prefix(&start, &candidate->prefix, candidate->prefix_len,
-										  &srv->conf.constructor_start_host6) != 0 ||
-			dhcpv6_build_addr_from_prefix(&end, &candidate->prefix, candidate->prefix_len,
-										  &srv->conf.constructor_end_host6) != 0 ||
-			dhcpv6_addr_cmp(&start, &end) > 0) {
-			tlog(TLOG_WARN, "Invalid DHCPv6 constructor range on interface %s",
-				 srv->conf.ifname[0] ? srv->conf.ifname : "<any>");
+	if (!srv->leases_loaded || route->rtm_protocol != DHCP_ROUTE_PROTO || oif != srv->ifindex) {
+		return;
+	}
+
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		for (int i = 0; lease->is_pd && lease->active && i < srv->prefix_count; i++) {
+			struct in6_addr wanted;
+			if (route->rtm_dst_len == lease->prefix_len && dhcpv6_delegated(&wanted, &srv->prefixes[i], lease) == 0 &&
+				IN6_ARE_ADDR_EQUAL(&wanted, &dst)) {
+				/* one with another gateway is replaced */
+				if (IN6_IS_ADDR_UNSPECIFIED(&lease->router) || IN6_ARE_ADDR_EQUAL(&lease->router, &gateway)) {
+					lease->routed |= 1U << i;
+				}
+				return;
+			}
+		}
+	}
+
+	_route_change(srv, RTM_DELROUTE, &dst, route->rtm_dst_len, NULL);
+}
+
+static void _attr(struct nlmsghdr *nlh, int type, const void *data, size_t len)
+{
+	struct rtattr *attr = (struct rtattr *)((char *)nlh + NLMSG_ALIGN(nlh->nlmsg_len));
+
+	attr->rta_type = (unsigned short)type;
+	attr->rta_len = (unsigned short)RTA_LENGTH(len);
+	memcpy(RTA_DATA(attr), data, len);
+	nlh->nlmsg_len = NLMSG_ALIGN(nlh->nlmsg_len) + RTA_ALIGN(attr->rta_len);
+}
+
+static void _route_change(struct dhcp_server *srv, int type, const struct in6_addr *dst, int len,
+						  const struct in6_addr *gateway)
+{
+	struct {
+		struct nlmsghdr nlh;
+		struct rtmsg route;
+		char attrs[128];
+	} req = {0};
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+
+	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(req.route));
+	req.nlh.nlmsg_type = (uint16_t)type;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST | (type == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_REPLACE : 0);
+	req.route.rtm_family = AF_INET6;
+	req.route.rtm_dst_len = (unsigned char)len;
+	req.route.rtm_table = RT_TABLE_MAIN;
+	req.route.rtm_protocol = DHCP_ROUTE_PROTO;
+	req.route.rtm_type = RTN_UNICAST;
+	req.route.rtm_scope = RT_SCOPE_UNIVERSE;
+	_attr(&req.nlh, RTA_DST, dst, sizeof(*dst));
+	_attr(&req.nlh, RTA_OIF, &srv->ifindex, sizeof(srv->ifindex));
+	if (gateway != NULL) {
+		_attr(&req.nlh, RTA_GATEWAY, gateway, sizeof(*gateway));
+	}
+
+	if (fd < 0 || send(fd, &req, req.nlh.nlmsg_len, 0) < 0) {
+		tlog(TLOG_WARN, "dhcp: change route failed: %s", strerror(errno));
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+
+void dhcp_routes_sync(struct dhcp_server *srv)
+{
+	struct route_scan scan = {.srv = srv};
+
+	srv->routes_dirty = 0;
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		lease->routed = 0;
+	}
+
+	if (_netlink_dump(RTM_GETROUTE, _scan_route, &scan) != 0) {
+		return;
+	}
+	srv->has_default_route = scan.has_default;
+
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		/* the router of a lease read from the file is not known, its route is still there unless we rebooted */
+		if (!lease->is_pd || !lease->active || IN6_IS_ADDR_UNSPECIFIED(&lease->router)) {
 			continue;
 		}
 
-		if (i == 0 && (!srv->conf.ipv6_constructor_ready || dhcpv6_addr_cmp(&srv->conf.start_ip6, &start) != 0 ||
-					   dhcpv6_addr_cmp(&srv->conf.end_ip6, &end) != 0 ||
-					   dhcpv6_addr_cmp(&srv->conf.prefix6, &candidate->prefix) != 0 ||
-					   srv->conf.ipv6_constructor_prefix_len != candidate->prefix_len)) {
-			changed = 1;
+		for (int i = 0; i < srv->prefix_count; i++) {
+			struct in6_addr dst;
+			if ((lease->routed & (1U << i)) == 0 && dhcpv6_delegated(&dst, &srv->prefixes[i], lease) == 0) {
+				_route_change(srv, RTM_NEWROUTE, &dst, lease->prefix_len, &lease->router);
+			}
+		}
+	}
+}
+
+/*
+ * Reads the prefixes of the link again. A prefix that is gone stays for a
+ * while with preferred lifetime 0, so that hosts stop using it (RFC 7084).
+ * Returns 1 when hosts have to be told.
+ */
+int dhcp_prefixes_refresh(struct dhcp_server *srv)
+{
+	struct address_scan scan = {.ifindex = srv->ifindex};
+	struct dhcp_prefix_list *now_list = &scan.list;
+	int64_t now = _monotonic();
+	int default_route = srv->has_default_route;
+	int changed = 0;
+
+	for (int i = 0; i < srv->conf.ipv6_prefix_count; i++) {
+		_add_prefix(now_list, &srv->conf.ipv6_prefixes[i].prefix, srv->conf.ipv6_prefixes[i].len, INT64_MAX, INT64_MAX);
+	}
+	if (srv->conf.ipv6_range && !srv->conf.ipv6_constructor) {
+		_add_prefix(now_list, &srv->conf.range_start6, 64, INT64_MAX, INT64_MAX);
+	}
+	/* without a configured prefix, the ones of the interface are served */
+	if (now_list->count == 0 && _netlink_dump(RTM_GETADDR, _scan_address, &scan) != 0) {
+		return 0;
+	}
+
+	for (int i = 0; i < srv->prefix_count; i++) {
+		const struct dhcp_prefix *old = &srv->prefixes[i];
+		int found = 0;
+
+		for (int j = 0; j < now_list->count; j++) {
+			if (old->len == now_list->items[j].len && IN6_ARE_ADDR_EQUAL(&old->prefix, &now_list->items[j].prefix)) {
+				changed |= (old->preferred_until > now) != (now_list->items[j].preferred_until > now);
+				found = 1;
+			}
 		}
 
-		dhcp_add_ipv6_range(&srv->conf, &start, &end, candidate->prefix_len);
-		dhcp_add_ipv6_prefix(&srv->conf, &candidate->prefix, candidate->prefix_len);
+		if (!found && old->valid_until > now) {
+			int64_t until =
+				old->valid_until < now + DHCP_DEPRECATED_TIME ? old->valid_until : now + DHCP_DEPRECATED_TIME;
+			changed |= old->preferred_until != 0;
+			_add_prefix(now_list, &old->prefix, old->len, 0, old->preferred_until == 0 ? old->valid_until : until);
+		}
+	}
+	changed |= now_list->count != srv->prefix_count;
+
+	memcpy(srv->prefixes, now_list->items, sizeof(srv->prefixes));
+	srv->prefix_count = now_list->count;
+	dhcp_routes_sync(srv);
+	if (changed) {
+		/* the lease file names the addresses */
+		srv->leases_changed = 1;
 	}
 
-	if (srv->conf.ipv6_range_count == 0) {
-		srv->conf.ipv6_constructor_ready = 0;
-		return -1;
+	return changed || default_route != srv->has_default_route;
+}
+
+/* 1 when the address belongs to a prefix clients may use. */
+int dhcpv6_on_link(const struct dhcp_server *srv, const struct in6_addr *addr)
+{
+	for (int i = 0; i < srv->prefix_count; i++) {
+		if (dhcp_prefix_preferred(srv, &srv->prefixes[i]) != 0 &&
+			dhcpv6_addr_in_prefix(addr, &srv->prefixes[i].prefix, srv->prefixes[i].len)) {
+			return 1;
+		}
 	}
 
-	if (changed || !srv->conf.ipv6_constructor_ready) {
-		inet_ntop(AF_INET6, &srv->conf.prefix6, prefix_str, sizeof(prefix_str));
-		tlog(TLOG_INFO, "DHCPv6 constructor selected %d prefix(es), primary %s/%d on interface %s",
-			 srv->conf.ipv6_prefix_count, prefix_str, srv->conf.prefix6_len,
-			 srv->conf.ifname[0] ? srv->conf.ifname : "<any>");
-	}
-
-	srv->conf.ipv6_constructor_prefix_len = srv->conf.prefix6_len;
-	srv->conf.ipv6_constructor_ready = 1;
 	return 0;
 }
 
-void dhcp_add_ipv6_range(struct dhcp_conf *conf, const struct in6_addr *start, const struct in6_addr *end,
-						 int prefix_len)
+/* bindings --------------------------------------------------------------- */
+
+static int _same_client(const struct dhcp_lease *lease, const uint8_t *duid, int duid_len)
 {
-	struct dhcp_ipv6_range *range = NULL;
-	struct in6_addr prefix = *start;
-
-	if (conf->ipv6_range_count >= DHCP_MAX_IPV6_PREFIXES) {
-		return;
-	}
-
-	if (prefix_len <= 0 || prefix_len > 128) {
-		prefix_len = 64;
-	}
-	dhcpv6_clear_host_bits(&prefix, prefix_len);
-
-	range = &conf->ipv6_ranges[conf->ipv6_range_count++];
-	memset(range, 0, sizeof(*range));
-	range->start = *start;
-	range->end = *end;
-	range->prefix = prefix;
-	range->prefix_len = prefix_len;
-	range->valid = 1;
-
-	if (conf->ipv6_range_count == 1) {
-		conf->start_ip6 = *start;
-		conf->end_ip6 = *end;
-		conf->prefix6 = prefix;
-		conf->prefix6_len = prefix_len;
-	}
+	return lease->duid_len == duid_len && memcmp(lease->duid, duid, (size_t)duid_len) == 0;
 }
 
-void dhcp_add_ipv6_prefix(struct dhcp_conf *conf, const struct in6_addr *prefix, int prefix_len)
+struct dhcp_lease *dhcpv6_find_lease(struct dhcp_server *srv, int is_pd, const uint8_t *duid, int duid_len,
+									 uint32_t iaid)
 {
-	struct dhcp_ipv6_range *item = NULL;
-	struct in6_addr network = *prefix;
+	time_t now = time(NULL);
 
-	if (conf->ipv6_prefix_count >= DHCP_MAX_IPV6_PREFIXES) {
-		return;
-	}
-
-	dhcpv6_clear_host_bits(&network, prefix_len);
-	item = &conf->ipv6_prefixes[conf->ipv6_prefix_count++];
-	memset(item, 0, sizeof(*item));
-	item->prefix = network;
-	item->prefix_len = prefix_len;
-	item->valid = 1;
-
-	if (conf->ipv6_prefix_count == 1) {
-		conf->prefix6 = network;
-		conf->prefix6_len = prefix_len;
-	}
-}
-
-static struct dhcp_static_lease6 *dhcp_find_static_lease6_by_client(struct dhcp_server *srv, const uint8_t *duid,
-																	int duid_len, uint32_t iaid)
-{
-	uint8_t mac[6] = {0};
-	int has_mac = 0;
-
-	if (duid_len >= 10 && duid[0] == 0x00 && duid[1] == 0x03 && duid[2] == 0x00 && duid[3] == 0x01) {
-		memcpy(mac, duid + 4, sizeof(mac));
-		has_mac = 1;
-	} else if (duid_len >= 14 && duid[0] == 0x00 && duid[1] == 0x01 && duid[2] == 0x00 && duid[3] == 0x01) {
-		memcpy(mac, duid + 8, sizeof(mac));
-		has_mac = 1;
-	}
-
-	for (struct dhcp_static_lease6 *lease = srv->conf.static_leases6; lease; lease = lease->next) {
-		if (lease->duid_len > 0 && lease->duid_len == duid_len && memcmp(lease->duid, duid, (size_t)duid_len) == 0 &&
-			(!lease->has_iaid || lease->iaid == iaid)) {
-			return lease;
-		}
-	}
-
-	for (struct dhcp_static_lease6 *lease = srv->conf.static_leases6; has_mac && lease; lease = lease->next) {
-		if (lease->has_mac && memcmp(lease->mac, mac, sizeof(mac)) == 0) {
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		if (lease->is_ipv6 && lease->is_pd == is_pd && lease->iaid == iaid && _same_client(lease, duid, duid_len) &&
+			(lease->expires == 0 || lease->expires > now)) {
 			return lease;
 		}
 	}
@@ -659,535 +486,459 @@ static struct dhcp_static_lease6 *dhcp_find_static_lease6_by_client(struct dhcp_
 	return NULL;
 }
 
-static uint32_t dhcpv6_client_hash(const uint8_t *duid, int duid_len, uint32_t iaid)
+/* DUID-LLT and DUID-LL of ethernet carry the hardware address */
+static const uint8_t *_duid_mac(const uint8_t *duid, int duid_len)
 {
-	uint32_t j = iaid;
-
-	for (int i = 0; i < duid_len; i++) {
-		j = duid[i] + (j << 6) + (j << 16) - j;
+	if (duid_len == 14 && duid[0] == 0 && duid[1] == 1) {
+		return duid + 8;
 	}
-
-	if (j == 0) {
-		j = 1;
+	if (duid_len == 10 && duid[0] == 0 && duid[1] == 3) {
+		return duid + 4;
 	}
-
-	return j;
+	return NULL;
 }
 
-static struct dhcp_lease *dhcp_add_v6_lease_ex(struct dhcp_server *srv, const struct in6_addr *addr,
-											   const uint8_t *duid, int duid_len, uint32_t iaid, const char *hostname,
-											   int active, int is_pd, int prefix_len)
+static struct dhcp_static_lease6 *_static_of_client(struct dhcp_server *srv, const uint8_t *duid, int duid_len,
+													uint32_t iaid)
 {
-	struct dhcp_lease *lease = dhcp_lease_new(srv, 1);
+	const uint8_t *mac = _duid_mac(duid, duid_len);
 
-	if (lease == NULL) {
-		return NULL;
-	}
-
-	lease->is_pd = is_pd;
-	lease->prefix_len = prefix_len;
-	lease->active = active;
-	lease->iaid = iaid;
-	lease->ipv6 = *addr;
-	memcpy(lease->duid, duid, (size_t)duid_len);
-	lease->duid_len = duid_len;
-	lease->expires = time(NULL) + (active ? srv->conf.lease_time : DHCPV6_ADVERTISE_HOLD);
-	if (hostname != NULL && hostname[0] != '\0') {
-		safe_strncpy(lease->hostname, hostname, sizeof(lease->hostname) - 1);
-	}
-	srv->leases_changed |= active;
-
-	return lease;
-}
-
-static struct dhcp_lease *dhcp_add_v6_lease(struct dhcp_server *srv, const struct in6_addr *addr, const uint8_t *duid,
-											int duid_len, uint32_t iaid, const char *hostname, int active)
-{
-	return dhcp_add_v6_lease_ex(srv, addr, duid, duid_len, iaid, hostname, active, 0, 128);
-}
-
-static struct dhcp_lease *dhcp_add_v6_pd_lease(struct dhcp_server *srv, const struct in6_addr *prefix,
-											   const uint8_t *duid, int duid_len, uint32_t iaid, int prefix_len,
-											   int active)
-{
-	return dhcp_add_v6_lease_ex(srv, prefix, duid, duid_len, iaid, NULL, active, 1, prefix_len);
-}
-
-static int dhcp_static_lease6_addr_for_range(struct dhcp_static_lease6 *static_lease,
-											 const struct dhcp_ipv6_range *range, struct in6_addr *addr)
-{
-	if (static_lease->prefix_relative) {
-		if (dhcpv6_build_addr_from_prefix(addr, &range->prefix, range->prefix_len, &static_lease->addr) != 0) {
-			return -1;
+	for (struct dhcp_static_lease6 *fixed = srv->conf.static_leases6; fixed != NULL; fixed = fixed->next) {
+		if (fixed->duid_len == duid_len && duid_len > 0 && memcmp(fixed->duid, duid, (size_t)duid_len) == 0 &&
+			(!fixed->has_iaid || fixed->iaid == iaid)) {
+			return fixed;
 		}
-		return 0;
 	}
-
-	if (!dhcpv6_addr_in_prefix(&static_lease->addr, &range->prefix, range->prefix_len)) {
-		return -1;
-	}
-
-	*addr = static_lease->addr;
-	return 0;
-}
-
-static int dhcp_static_lease6_matches_addr(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-										   const struct in6_addr *addr)
-{
-	struct dhcp_static_lease6 *static_lease = dhcp_find_static_lease6_by_client(srv, duid, duid_len, iaid);
-
-	if (static_lease == NULL) {
-		return 0;
-	}
-
-	if (srv->conf.ipv6_range_count <= 0) {
-		return !static_lease->prefix_relative && dhcpv6_addr_cmp(&static_lease->addr, addr) == 0;
-	}
-
-	for (int i = 0; i < srv->conf.ipv6_range_count; i++) {
-		struct dhcp_ipv6_range *range = &srv->conf.ipv6_ranges[i];
-		struct in6_addr static_addr;
-
-		if (!range->valid) {
-			continue;
-		}
-
-		if (dhcp_static_lease6_addr_for_range(static_lease, range, &static_addr) == 0 &&
-			dhcpv6_addr_cmp(&static_addr, addr) == 0) {
-			return 1;
+	for (struct dhcp_static_lease6 *fixed = srv->conf.static_leases6; fixed != NULL; fixed = fixed->next) {
+		if (fixed->has_mac && mac != NULL && memcmp(fixed->mac, mac, 6) == 0) {
+			return fixed;
 		}
 	}
 
-	return 0;
+	return NULL;
 }
 
-static int dhcpv6_pd_prefix_in_config(struct dhcp_server *srv, const struct in6_addr *prefix, int prefix_len)
+/* interface identifiers that must not be assigned, RFC 5453 */
+static int _reserved_suffix(uint64_t suffix)
 {
-	if (prefix_len <= 0 || prefix_len > 128) {
-		return 0;
-	}
-
-	if (srv->conf.ipv6_prefix_count > 0) {
-		for (int i = 0; i < srv->conf.ipv6_prefix_count; i++) {
-			struct dhcp_ipv6_range *parent = &srv->conf.ipv6_prefixes[i];
-
-			if (!parent->valid || parent->prefix_len > prefix_len) {
-				continue;
-			}
-			if (dhcpv6_addr_in_prefix(prefix, &parent->prefix, parent->prefix_len)) {
-				return 1;
-			}
-		}
-		return 0;
-	}
-
-	if (srv->conf.prefix6_len <= 0 || srv->conf.prefix6_len > prefix_len) {
-		return 0;
-	}
-
-	return dhcpv6_addr_in_prefix(prefix, &srv->conf.prefix6, srv->conf.prefix6_len);
+	return suffix == 0 || (suffix & 0xffffffffff000000ULL) == 0x02005efffe000000ULL ||
+		   (suffix & 0xffffffffffffff80ULL) == 0xfdffffffffffff80ULL;
 }
 
-static int dhcpv6_pd_prefix_equal(const struct in6_addr *a, const struct in6_addr *b, int prefix_len)
-{
-	struct in6_addr prefix_a = *a;
-	struct in6_addr prefix_b = *b;
-
-	dhcpv6_clear_host_bits(&prefix_a, prefix_len);
-	dhcpv6_clear_host_bits(&prefix_b, prefix_len);
-	return memcmp(&prefix_a, &prefix_b, sizeof(prefix_a)) == 0;
-}
-
-static int dhcpv6_pd_prefix_available(struct dhcp_server *srv, const struct in6_addr *prefix, int prefix_len,
-									  const uint8_t *duid, int duid_len, uint32_t iaid)
+static struct dhcp_lease *_lease_of_suffix(struct dhcp_server *srv, uint64_t suffix)
 {
 	time_t now = time(NULL);
 
-	if (!dhcpv6_pd_prefix_in_config(srv, prefix, prefix_len)) {
-		return 0;
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		if (lease->is_ipv6 && !lease->is_pd && lease->suffix == suffix &&
+			(lease->expires == 0 || lease->expires > now)) {
+			return lease;
+		}
 	}
 
-	for (struct dhcp_lease *lease = srv->leases; lease; lease = lease->next) {
-		if (!lease->is_ipv6 || !lease->is_pd || lease->prefix_len != prefix_len || dhcp_lease_expired(lease, now) ||
-			!dhcpv6_pd_prefix_equal(&lease->ipv6, prefix, prefix_len)) {
+	return NULL;
+}
+
+/* where the search for a free id starts: odhcpd seeds jrand48 with the last bytes of the DUID */
+static uint64_t _start_value(const uint8_t *duid, int duid_len)
+{
+	uint8_t bytes[6] = {0};
+	unsigned short state[3];
+	int len = duid_len < (int)sizeof(bytes) ? duid_len : (int)sizeof(bytes);
+	uint64_t high = 0;
+	uint64_t low = 0;
+
+	memcpy(bytes, duid + duid_len - len, (size_t)len);
+	for (int i = 0; i < 3; i++) {
+		state[i] = (unsigned short)(bytes[2 * i] | bytes[2 * i + 1] << 8);
+	}
+	high = (uint32_t)jrand48(state);
+	low = (uint32_t)jrand48(state);
+	return high << 32 | low;
+}
+
+static int _pick_suffix(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint64_t *suffix)
+{
+	uint64_t start = DHCP_POOL_START;
+	uint64_t end = srv->conf.hostid_len >= 64 ? UINT64_MAX : (1ULL << srv->conf.hostid_len) - 1;
+	uint64_t size = 0;
+	uint64_t id = 0;
+
+	if (srv->conf.ipv6_range) {
+		start = dhcpv6_suffix(&srv->conf.range_start6);
+		end = dhcpv6_suffix(&srv->conf.range_end6);
+	}
+	size = end - start + 1;
+	id = start + (size != 0 ? _start_value(duid, duid_len) % size : _start_value(duid, duid_len));
+
+	for (int i = 0; i < DHCP_ASSIGN_TRIES; i++, id++) {
+		struct dhcp_static_lease6 *fixed = srv->conf.static_leases6;
+
+		if (id > end || id < start) {
+			id = start;
+		}
+		while (fixed != NULL && dhcpv6_suffix(&fixed->addr) != id) {
+			fixed = fixed->next;
+		}
+		if (fixed != NULL || _reserved_suffix(id) || _lease_of_suffix(srv, id) != NULL) {
 			continue;
 		}
 
-		if (lease->iaid == iaid && lease->duid_len == duid_len && memcmp(lease->duid, duid, (size_t)duid_len) == 0) {
-			return 1;
-		}
-
+		*suffix = id;
 		return 0;
+	}
+
+	return -1;
+}
+
+static int _subnet_free(struct dhcp_server *srv, uint32_t subnet, uint32_t size, const struct dhcp_lease *self)
+{
+	time_t now = time(NULL);
+
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		if (lease != self && lease->is_pd && lease->prefix_len > 32 && (lease->expires == 0 || lease->expires > now)) {
+			uint64_t other = 1ULL << (64 - lease->prefix_len);
+			if (subnet < lease->subnet + other && lease->subnet < (uint64_t)subnet + size) {
+				return 0;
+			}
+		}
+	}
+
+	for (struct dhcp_static_pd *fixed = srv->conf.static_pds; fixed != NULL; fixed = fixed->next) {
+		uint64_t other = 1ULL << (64 - fixed->prefix_len);
+		uint32_t id = _subnet_of(&fixed->prefix) & (uint32_t)(srv->pd_space - 1);
+		if (subnet < id + other && id < (uint64_t)subnet + size) {
+			return 0;
+		}
 	}
 
 	return 1;
 }
 
-static struct dhcp_static_pd *dhcp_find_static_pd(struct dhcp_server *srv, const uint8_t *duid, int duid_len,
-												  uint32_t iaid)
+/*
+ * Subnet id and length of a new delegation: the hint of the client when it is
+ * free, else the first free block of the requested size, else of a smaller one.
+ * The first block is left for the link itself.
+ */
+static int _pick_subnet(struct dhcp_server *srv, struct dhcp_lease *lease, const struct in6_addr *hint, int length)
 {
-	for (struct dhcp_static_pd *pd = srv->conf.static_pds; pd; pd = pd->next) {
-		if (pd->iaid == iaid && pd->duid_len == duid_len && memcmp(pd->duid, duid, (size_t)duid_len) == 0) {
-			return pd;
+	int parent = 0;
+
+	for (int i = 0; i < srv->prefix_count; i++) {
+		if (srv->prefixes[i].len < 64 && srv->prefixes[i].len > parent &&
+			dhcp_prefix_preferred(srv, &srv->prefixes[i]) != 0) {
+			parent = srv->prefixes[i].len;
+		}
+	}
+	if (parent <= 32) {
+		return -1;
+	}
+	srv->pd_space = 1ULL << (64 - parent);
+
+	if (length <= 0 || length < srv->conf.ipv6_pd_prefix_len) {
+		length = srv->conf.ipv6_pd_prefix_len;
+	}
+	length = length > 64 ? 64 : length;
+	length = length <= parent ? parent + 1 : length;
+
+	for (; length <= 64; length++) {
+		uint32_t size = 1U << (64 - length);
+		uint32_t wanted = hint != NULL ? _subnet_of(hint) & (uint32_t)(srv->pd_space - 1) : 0;
+
+		lease->prefix_len = length;
+		if (wanted != 0 && wanted % size == 0 && wanted + (uint64_t)size <= srv->pd_space &&
+			_subnet_free(srv, wanted, size, lease)) {
+			lease->subnet = wanted;
+			return 0;
+		}
+
+		for (uint64_t subnet = size; subnet + size <= srv->pd_space; subnet += size) {
+			if (_subnet_free(srv, (uint32_t)subnet, size, lease)) {
+				lease->subnet = (uint32_t)subnet;
+				return 0;
+			}
 		}
 	}
 
-	return NULL;
+	return -1;
 }
 
-static int dhcp_allocate_static_ipv6_in_range(struct dhcp_server *srv, struct dhcp_ipv6_range *range,
-											  const uint8_t *duid, int duid_len, uint32_t iaid, struct in6_addr *addr,
-											  int active)
+/*
+ * The binding of a client, made when there is none. commit: the client may use
+ * it, else it is only held for the request that follows an advertisement.
+ */
+struct dhcp_lease *dhcpv6_assign(struct dhcp_server *srv, int is_pd, const uint8_t *duid, int duid_len, uint32_t iaid,
+								 const struct in6_addr *hint, int hint_len, int commit)
 {
-	struct dhcp_static_lease6 *static_lease = dhcp_find_static_lease6_by_client(srv, duid, duid_len, iaid);
-	struct dhcp_lease *lease = NULL;
-	struct dhcp_lease *addr_lease = NULL;
-	const char *lease_hostname = NULL;
-	struct in6_addr static_addr;
+	struct dhcp_lease *lease = dhcpv6_find_lease(srv, is_pd, duid, duid_len, iaid);
+	struct dhcp_static_lease6 *fixed = is_pd ? NULL : _static_of_client(srv, duid, duid_len, iaid);
 
-	if (static_lease == NULL) {
-		return 1;
-	}
-
-	if (dhcp_static_lease6_addr_for_range(static_lease, range, &static_addr) != 0) {
-		return 1;
-	}
-
-	addr_lease = dhcp_find_v6_lease_by_addr(srv, &static_addr);
-	if (addr_lease != NULL && (addr_lease->iaid != iaid || addr_lease->duid_len != duid_len ||
-							   memcmp(addr_lease->duid, duid, (size_t)duid_len) != 0)) {
-		char ip_str[INET6_ADDRSTRLEN] = {0};
-		inet_ntop(AF_INET6, &static_addr, ip_str, sizeof(ip_str));
-		tlog(TLOG_WARN, "DHCPv6 static lease address %s is already used by another client", ip_str);
-		return -1;
-	}
-
-	lease = dhcp_find_v6_lease_in_prefix(srv, duid, duid_len, iaid, range);
-	if (lease != NULL && dhcpv6_addr_cmp(&lease->ipv6, &static_addr) != 0) {
+	if (lease != NULL && fixed != NULL && lease->suffix != dhcpv6_suffix(&fixed->addr)) {
 		dhcp_remove_lease(srv, lease);
 		lease = NULL;
 	}
 
-	lease_hostname = static_lease->hostname[0] ? static_lease->hostname : NULL;
 	if (lease == NULL) {
-		lease = dhcp_add_v6_lease(srv, &static_addr, duid, duid_len, iaid, lease_hostname, active);
-	} else {
-		if (active && !lease->active) {
-			lease->active = 1;
-			srv->leases_changed = 1;
+		struct dhcp_static_pd *fixed_pd = NULL;
+
+		for (fixed_pd = is_pd ? srv->conf.static_pds : NULL; fixed_pd != NULL; fixed_pd = fixed_pd->next) {
+			if (fixed_pd->duid_len == duid_len && fixed_pd->iaid == iaid &&
+				memcmp(fixed_pd->duid, duid, (size_t)duid_len) == 0) {
+				break;
+			}
 		}
-		lease->expires = time(NULL) + srv->conf.lease_time;
-		if (lease_hostname != NULL) {
-			safe_strncpy(lease->hostname, lease_hostname, sizeof(lease->hostname) - 1);
+
+		if (fixed != NULL) {
+			struct dhcp_lease *holder = _lease_of_suffix(srv, dhcpv6_suffix(&fixed->addr));
+			/* the same machine with another interface takes its reservation along */
+			if (holder != NULL && _static_of_client(srv, holder->duid, holder->duid_len, holder->iaid) != fixed) {
+				return NULL;
+			}
+			if (holder != NULL) {
+				dhcp_remove_lease(srv, holder);
+			}
 		}
+
+		lease = dhcp_lease_new(srv, 1);
+		if (lease == NULL) {
+			return NULL;
+		}
+		lease->active = 0;
+		lease->is_pd = is_pd;
+		lease->iaid = iaid;
+		lease->duid_len = duid_len;
+		memcpy(lease->duid, duid, (size_t)duid_len);
+
+		if (fixed_pd != NULL) {
+			lease->subnet = _subnet_of(&fixed_pd->prefix);
+			lease->prefix_len = fixed_pd->prefix_len;
+		} else if (is_pd) {
+			if (_pick_subnet(srv, lease, hint, hint_len) != 0) {
+				dhcp_remove_lease(srv, lease);
+				return NULL;
+			}
+		} else if (fixed != NULL) {
+			lease->suffix = dhcpv6_suffix(&fixed->addr);
+			lease->prefix_len = 128;
+			dhcp_lease_set_name(srv, lease, fixed->hostname);
+		} else {
+			lease->prefix_len = 128;
+			if (_pick_suffix(srv, duid, duid_len, &lease->suffix) != 0) {
+				dhcp_remove_lease(srv, lease);
+				return NULL;
+			}
+		}
+	}
+
+	if (commit && !lease->active) {
+		lease->active = 1;
+		srv->leases_changed = 1;
+	}
+	if (commit || !lease->active) {
+		lease->expires = time(NULL) + (commit ? srv->conf.lease_time : DHCPV6_ADVERTISE_HOLD);
+		lease->loaded = 0;
 		srv->leases_touched = 1;
 	}
 
-	if (lease == NULL) {
-		return -1;
-	}
-
-	*addr = static_addr;
-	return 0;
+	return lease;
 }
 
-static int dhcp_allocate_ipv6_in_range(struct dhcp_server *srv, struct dhcp_ipv6_range *range, const uint8_t *duid,
-									   int duid_len, uint32_t iaid, struct in6_addr *addr, int active)
+/* The address was found in use: keep it out of the pool for an hour. */
+void dhcpv6_decline(struct dhcp_server *srv, struct dhcp_lease *lease)
 {
-	if (!srv->conf.enable_ip6)
-		return -1;
-
-	if (duid_len <= 0 || (size_t)duid_len > sizeof(((struct dhcp_lease *)0)->duid)) {
-		return -1;
-	}
-
-	if ((srv->conf.ipv6_flags & DHCP_IPV6_F_MANAGED) == 0) {
-		return -1;
-	}
-
-	if (srv->conf.ipv6_constructor && !srv->conf.ipv6_constructor_ready) {
-		return -1;
-	}
-
-	int static_ret = dhcp_allocate_static_ipv6_in_range(srv, range, duid, duid_len, iaid, addr, active);
-	if (static_ret <= 0) {
-		return static_ret;
-	}
-
-	// Check existing lease
-	struct dhcp_lease *lease = dhcp_find_v6_lease_in_range(srv, duid, duid_len, iaid, range);
-	if (lease != NULL) {
-		if (dhcpv6_addr_cmp(&lease->ipv6, &range->start) < 0 || dhcpv6_addr_cmp(&lease->ipv6, &range->end) > 0) {
-			char old_addr[INET6_ADDRSTRLEN] = {0};
-			inet_ntop(AF_INET6, &lease->ipv6, old_addr, sizeof(old_addr));
-			tlog(TLOG_INFO, "Drop DHCPv6 lease %s because it is outside the current address range", old_addr);
-			dhcp_remove_lease(srv, lease);
-			lease = NULL;
-		}
-	}
-
-	if (lease != NULL) {
-		if (active) {
-			srv->leases_changed |= !lease->active;
-			srv->leases_touched = 1;
-			lease->active = 1;
-			lease->expires = time(NULL) + srv->conf.lease_time;
-		}
-		*addr = lease->ipv6;
-		return 0;
-	}
-
-	uint64_t start_part = dhcpv6_addr_tail64(&range->start);
-	uint64_t end_part = dhcpv6_addr_tail64(&range->end);
-	if (end_part < start_part) {
-		return -1;
-	}
-
-	uint64_t range_size = end_part - start_part + 1;
-	uint32_t hash = dhcpv6_client_hash(duid, duid_len, iaid);
-
-	for (uint64_t attempt = 0; attempt < range_size; attempt++) {
-		uint64_t offset = (hash + srv->addr_epoch6 + attempt) % range_size;
-		struct in6_addr candidate = range->start;
-		dhcpv6_set_addr_tail64(&candidate, start_part + offset);
-
-		if (dhcp_find_v6_lease_by_addr(srv, &candidate) == NULL) {
-			*addr = candidate;
-			return dhcp_add_v6_lease(srv, &candidate, duid, duid_len, iaid, NULL, active) != NULL ? 0 : -1;
-		}
-	}
-
-	return -1;
-}
-
-static int dhcp_allocate_ipv6(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-							  struct in6_addr *addr, int active)
-{
-	struct dhcp_ipv6_range fallback_range;
-	struct dhcp_ipv6_range *range = NULL;
-
-	if (srv->conf.ipv6_range_count > 0) {
-		range = &srv->conf.ipv6_ranges[0];
-	} else {
-		memset(&fallback_range, 0, sizeof(fallback_range));
-		fallback_range.start = srv->conf.start_ip6;
-		fallback_range.end = srv->conf.end_ip6;
-		fallback_range.valid = 1;
-		range = &fallback_range;
-	}
-
-	return dhcp_allocate_ipv6_in_range(srv, range, duid, duid_len, iaid, addr, active);
-}
-
-int dhcp_allocate_ipv6_all(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-						   struct in6_addr *addrs, int max_addrs, int active)
-{
-	int count = 0;
-
-	if ((srv->conf.ipv6_flags & DHCP_IPV6_F_MANAGED) == 0) {
-		return -1;
-	}
-
-	if (srv->conf.ipv6_range_count <= 0) {
-		return dhcp_allocate_ipv6(srv, duid, duid_len, iaid, addrs, active) == 0 ? 1 : -1;
-	}
-
-	for (int i = 0; i < srv->conf.ipv6_range_count && count < max_addrs; i++) {
-		struct dhcp_ipv6_range *range = &srv->conf.ipv6_ranges[i];
-		if (!range->valid) {
-			continue;
-		}
-
-		if (dhcp_allocate_ipv6_in_range(srv, range, duid, duid_len, iaid, &addrs[count], active) == 0) {
-			count++;
-		}
-	}
-
-	return count > 0 ? count : -1;
-}
-
-static int dhcp_allocate_ipv6_pd_from_parent(struct dhcp_server *srv, struct dhcp_ipv6_range *parent,
-											 const uint8_t *duid, int duid_len, uint32_t iaid,
-											 const struct in6_addr *requested_prefix, int requested_prefix_len,
-											 struct in6_addr *prefix, int *prefix_len, int active)
-{
-	struct dhcp_lease *lease = NULL;
-	struct dhcp_static_pd *static_pd = NULL;
-	int delegated_len = srv->conf.ipv6_pd_prefix_len > 0 ? srv->conf.ipv6_pd_prefix_len : 64;
-	int variable_bits = delegated_len - parent->prefix_len;
-	uint64_t prefix_count = 1;
-	uint64_t max_attempts = 0;
-	uint32_t hash = 0;
-
-	if (!parent->valid || parent->prefix_len <= 0 || parent->prefix_len > 128) {
-		return -1;
-	}
-	if (delegated_len < parent->prefix_len || delegated_len > 128) {
-		return -1;
-	}
-
-	static_pd = dhcp_find_static_pd(srv, duid, duid_len, iaid);
-	if (static_pd != NULL && static_pd->prefix_len == delegated_len &&
-		dhcpv6_pd_prefix_available(srv, &static_pd->prefix, static_pd->prefix_len, duid, duid_len, iaid)) {
-		lease = dhcp_find_v6_pd_lease(srv, duid, duid_len, iaid);
-		if (lease != NULL && (!dhcpv6_pd_prefix_equal(&lease->ipv6, &static_pd->prefix, delegated_len) ||
-							  lease->prefix_len != delegated_len)) {
-			dhcp_remove_lease(srv, lease);
-			lease = NULL;
-		}
-		if (lease == NULL &&
-			dhcp_add_v6_pd_lease(srv, &static_pd->prefix, duid, duid_len, iaid, delegated_len, active) == NULL) {
-			return -1;
-		}
-		if (lease != NULL) {
-			if (active && !lease->active) {
-				lease->active = 1;
-				srv->leases_changed = 1;
-			}
-			lease->expires = time(NULL) + srv->conf.lease_time;
-			srv->leases_touched = 1;
-		}
-		*prefix = static_pd->prefix;
-		*prefix_len = delegated_len;
-		return 0;
-	}
-
-	lease = dhcp_find_v6_pd_lease(srv, duid, duid_len, iaid);
-	if (lease != NULL) {
-		if (lease->prefix_len == delegated_len &&
-			dhcpv6_pd_prefix_available(srv, &lease->ipv6, lease->prefix_len, duid, duid_len, iaid)) {
-			if (active) {
-				srv->leases_changed |= !lease->active;
-				srv->leases_touched = 1;
-				lease->active = 1;
-				lease->expires = time(NULL) + srv->conf.lease_time;
-			}
-			*prefix = lease->ipv6;
-			*prefix_len = lease->prefix_len;
-			return 0;
-		}
-
+	if (_static_of_client(srv, lease->duid, lease->duid_len, lease->iaid) != NULL) {
 		dhcp_remove_lease(srv, lease);
-	}
-
-	if (requested_prefix != NULL && requested_prefix_len == delegated_len &&
-		dhcpv6_pd_prefix_available(srv, requested_prefix, requested_prefix_len, duid, duid_len, iaid)) {
-		struct in6_addr candidate = *requested_prefix;
-
-		dhcpv6_clear_host_bits(&candidate, delegated_len);
-		if (dhcp_add_v6_pd_lease(srv, &candidate, duid, duid_len, iaid, delegated_len, active) == NULL) {
-			return -1;
-		}
-		*prefix = candidate;
-		*prefix_len = delegated_len;
-		return 0;
-	}
-
-	if (variable_bits >= 64) {
-		prefix_count = UINT64_MAX;
-	} else {
-		prefix_count = 1ULL << variable_bits;
-	}
-	/* every lease can occupy one prefix only */
-	max_attempts = prefix_count > DHCP_MAX_LEASES + 1 ? DHCP_MAX_LEASES + 1 : prefix_count;
-
-	hash = dhcpv6_client_hash(duid, duid_len, iaid);
-	for (uint64_t attempt = 0; attempt < max_attempts; attempt++) {
-		uint64_t index = (hash + srv->addr_epoch6 + attempt) % prefix_count;
-		struct in6_addr candidate = parent->prefix;
-
-		dhcpv6_clear_host_bits(&candidate, parent->prefix_len);
-		dhcpv6_set_prefix_index(&candidate, parent->prefix_len, delegated_len, index);
-		dhcpv6_clear_host_bits(&candidate, delegated_len);
-
-		if (dhcpv6_pd_prefix_available(srv, &candidate, delegated_len, duid, duid_len, iaid)) {
-			if (dhcp_add_v6_pd_lease(srv, &candidate, duid, duid_len, iaid, delegated_len, active) == NULL) {
-				return -1;
-			}
-			*prefix = candidate;
-			*prefix_len = delegated_len;
-			return 0;
-		}
-	}
-
-	return -1;
-}
-
-int dhcp_allocate_ipv6_pd(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-						  const struct in6_addr *requested_prefix, int requested_prefix_len, struct in6_addr *prefix,
-						  int *prefix_len, int active)
-{
-	struct dhcp_ipv6_range fallback_prefix;
-
-	if (!srv->conf.enable_ip6 || (srv->conf.ipv6_flags & DHCP_IPV6_F_PD) == 0) {
-		return -1;
-	}
-
-	if (duid_len <= 0 || (size_t)duid_len > sizeof(((struct dhcp_lease *)0)->duid)) {
-		return -1;
-	}
-
-	if (srv->conf.ipv6_constructor && !srv->conf.ipv6_constructor_ready) {
-		return -1;
-	}
-
-	if (srv->conf.ipv6_prefix_count > 0) {
-		for (int i = 0; i < srv->conf.ipv6_prefix_count; i++) {
-			struct dhcp_ipv6_range *parent = &srv->conf.ipv6_prefixes[i];
-
-			if (dhcp_allocate_ipv6_pd_from_parent(srv, parent, duid, duid_len, iaid, requested_prefix,
-												  requested_prefix_len, prefix, prefix_len, active) == 0) {
-				return 0;
-			}
-		}
-		return -1;
-	}
-
-	memset(&fallback_prefix, 0, sizeof(fallback_prefix));
-	fallback_prefix.prefix = srv->conf.prefix6;
-	fallback_prefix.prefix_len = srv->conf.prefix6_len;
-	fallback_prefix.valid = srv->conf.prefix6_len > 0;
-
-	return dhcp_allocate_ipv6_pd_from_parent(srv, &fallback_prefix, duid, duid_len, iaid, requested_prefix,
-											 requested_prefix_len, prefix, prefix_len, active);
-}
-
-int dhcp_ipv6_lease_valid(struct dhcp_server *srv, const struct dhcp_lease *lease)
-{
-	if (!srv->conf.enable_ip6 || (srv->conf.ipv6_constructor && !srv->conf.ipv6_constructor_ready)) {
-		return 0;
-	}
-
-	if (lease->is_pd) {
-		return dhcpv6_pd_prefix_available(srv, &lease->ipv6, lease->prefix_len, lease->duid, lease->duid_len,
-										  lease->iaid) > 0 ||
-			   dhcp_find_v6_pd_lease(srv, lease->duid, lease->duid_len, lease->iaid) == lease;
-	}
-
-	return dhcpv6_addr_in_any_range(srv, &lease->ipv6) ||
-		   dhcp_static_lease6_matches_addr(srv, lease->duid, lease->duid_len, lease->iaid, &lease->ipv6);
-}
-
-void dhcp_ipv6_prefix_changed(struct dhcp_server *srv)
-{
-	struct dhcp_lease *lease = srv->leases;
-
-	if (!srv->conf.ipv6_constructor) {
 		return;
 	}
 
-	dhcp_refresh_ipv6_constructor(srv);
-	while (lease != NULL) {
-		struct dhcp_lease *next = lease->next;
-		if (lease->is_ipv6 && !(lease->is_pd ? srv->conf.ipv6_constructor_ready &&
-												   dhcpv6_pd_prefix_in_config(srv, &lease->ipv6, lease->prefix_len)
-											 : dhcp_ipv6_lease_valid(srv, lease))) {
-			char ip_str[INET6_ADDRSTRLEN] = {0};
-			inet_ntop(AF_INET6, &lease->ipv6, ip_str, sizeof(ip_str));
-			tlog(TLOG_INFO, "dhcp: drop lease %s, the prefix changed", ip_str);
-			dhcp_remove_lease(srv, lease);
-		}
-		lease = next;
+	memset(lease->duid, 0, sizeof(lease->duid));
+	lease->duid_len = 0;
+	lease->hostname[0] = '\0';
+	lease->active = 0;
+	lease->expires = time(NULL) + DHCP_DECLINE_TIME;
+	lease->loaded = 0;
+	srv->leases_changed = 1;
+}
+
+/* lease file ------------------------------------------------------------- */
+
+static void _print_duid(FILE *fp, const uint8_t *duid, int len)
+{
+	for (int i = 0; i < len; i++) {
+		fprintf(fp, "%s%02x", i > 0 ? ":" : "", duid[i]);
 	}
-	dhcp_send_ra(srv, NULL);
+}
+
+/*
+ * dnsmasq's lines, "duid <server>" and "<expiry> <iaid> <address> <name> <duid>",
+ * one per prefix. A delegation is written the same way with "address/length",
+ * which dnsmasq skips.
+ */
+void dhcpv6_write_leases(struct dhcp_server *srv, FILE *fp)
+{
+	if (srv->conf.server_duid_len > 0 && srv->conf.enable_ip6) {
+		fputs("duid ", fp);
+		_print_duid(fp, srv->conf.server_duid, srv->conf.server_duid_len);
+		fputc('\n', fp);
+	}
+
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		int written = 0;
+
+		if (!lease->is_ipv6 || !lease->active) {
+			continue;
+		}
+
+		for (int i = 0; i <= srv->prefix_count; i++) {
+			struct in6_addr addr = lease->ipv6;
+			char ip[INET6_ADDRSTRLEN] = {0};
+
+			/* the address of the file stays while no prefix is known */
+			if (i == srv->prefix_count) {
+				if (written) {
+					break;
+				}
+			} else if (dhcp_prefix_preferred(srv, &srv->prefixes[i]) == 0) {
+				continue;
+			} else if (lease->is_pd) {
+				if (written || dhcpv6_delegated(&addr, &srv->prefixes[i], lease) != 0) {
+					continue;
+				}
+			} else {
+				dhcpv6_address(&addr, &srv->prefixes[i].prefix, lease->suffix);
+			}
+
+			inet_ntop(AF_INET6, &addr, ip, sizeof(ip));
+			fprintf(fp, "%lu %u %s", (unsigned long)lease->expires, lease->iaid, ip);
+			if (lease->is_pd) {
+				fprintf(fp, "/%d", lease->prefix_len);
+			}
+			fprintf(fp, " %s ", lease->hostname[0] != '\0' ? lease->hostname : "*");
+			_print_duid(fp, lease->duid, lease->duid_len);
+			fputc('\n', fp);
+			lease->ipv6 = addr;
+			written = 1;
+		}
+	}
+}
+
+int dhcpv6_parse_duid(const char *text, uint8_t *duid, int max)
+{
+	int count = 0;
+
+	while (*text != '\0') {
+		unsigned int byte = 0;
+		int used = 0;
+
+		if (count >= max || !isxdigit((unsigned char)*text) || sscanf(text, "%2x%n", &byte, &used) != 1) {
+			return -1;
+		}
+		duid[count++] = (uint8_t)byte;
+		text += used;
+		if (*text == ':') {
+			text++;
+		} else if (*text != '\0' && !isxdigit((unsigned char)*text)) {
+			return -1;
+		}
+	}
+
+	return count;
+}
+
+/* Adds a lease read from a file, unless the binding is already there. */
+static void _load_lease(struct dhcp_server *srv, const struct dhcp_lease *item, const char *name)
+{
+	struct dhcp_lease *lease = NULL;
+
+	if (item->duid_len <= 0 || item->prefix_len <= 0 || item->prefix_len > 128 ||
+		(item->is_pd && (item->prefix_len <= 32 || item->prefix_len > 64)) || (!item->is_pd && item->suffix == 0) ||
+		dhcpv6_find_lease(srv, item->is_pd, item->duid, item->duid_len, item->iaid) != NULL) {
+		return;
+	}
+
+	lease = dhcp_lease_new(srv, 1);
+	if (lease != NULL) {
+		struct dhcp_lease *next = lease->next;
+		*lease = *item;
+		lease->next = next;
+		lease->is_ipv6 = 1;
+		lease->active = 1;
+		lease->loaded = 1;
+		dhcp_clean_name(lease->hostname, sizeof(lease->hostname), name, strcmp(name, "*") == 0 ? 0 : strlen(name));
+	}
+}
+
+/* One IPv6 line of the lease file; address may carry "/length". */
+void dhcpv6_load_line(struct dhcp_server *srv, time_t expires, const char *iaid, char *address, const char *name,
+					  const char *duid)
+{
+	struct dhcp_lease item = {.expires = expires, .prefix_len = 128};
+	char *slash = strchr(address, '/');
+	char *end = NULL;
+
+	if (slash != NULL) {
+		*slash = '\0';
+		item.is_pd = 1;
+		item.prefix_len = atoi(slash + 1);
+	}
+
+	/* temporary addresses ("T<iaid>") are not served */
+	item.iaid = (uint32_t)strtoul(iaid, &end, 10);
+	if (!isdigit((unsigned char)iaid[0]) || *end != '\0' || inet_pton(AF_INET6, address, &item.ipv6) != 1) {
+		return;
+	}
+
+	item.suffix = item.is_pd ? 0 : dhcpv6_suffix(&item.ipv6);
+	item.subnet = item.is_pd ? _subnet_of(&item.ipv6) : 0;
+	item.duid_len = dhcpv6_parse_duid(duid, item.duid, sizeof(item.duid));
+	_load_lease(srv, &item, name);
+}
+
+/*
+ * Takes over the bindings of odhcpd:
+ * "# <interface> <duid> <iaid hex> <name|-> <expiry|-1> <id hex> <length> [<address>/<length> ...]"
+ */
+void dhcpv6_import_odhcpd(struct dhcp_server *srv, const char *path)
+{
+	char line[2048];
+	time_t now = time(NULL);
+	FILE *fp = fopen(path, "re");
+	int count = 0;
+
+	if (fp == NULL) {
+		tlog(TLOG_DEBUG, "dhcp: no odhcpd lease file %s: %s", path, strerror(errno));
+		return;
+	}
+
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		char ifname[IF_NAMESIZE] = {0};
+		char duid[2 * DHCP_DUID_LEN + 1] = {0};
+		char name[256] = {0};
+		unsigned int iaid = 0;
+		long long expires = 0;
+		unsigned long long id = 0;
+		int length = 0;
+		struct dhcp_lease item = {0};
+
+		/* IPv4 lines have "ipv4" where the iaid is and do not scan */
+		if (sscanf(line, "# %15s %256s %x %255s %lld %llx %d", ifname, duid, &iaid, name, &expires, &id, &length) !=
+				7 ||
+			strcmp(ifname, srv->conf.ifname) != 0 || (expires >= 0 && expires <= (long long)now)) {
+			continue;
+		}
+
+		item.iaid = iaid;
+		item.expires = expires < 0 ? 0 : (time_t)expires;
+		item.prefix_len = length;
+		item.is_pd = length <= 64;
+		item.suffix = item.is_pd ? 0 : id;
+		item.subnet = item.is_pd ? (uint32_t)id : 0;
+		item.duid_len = dhcpv6_parse_duid(duid, item.duid, sizeof(item.duid));
+		_load_lease(srv, &item, strcmp(name, "-") == 0 ? "*" : name);
+		count++;
+	}
+
+	fclose(fp);
+	tlog(TLOG_INFO, "dhcp: took over %d IPv6 leases from %s", count, path);
+	srv->leases_changed = 1;
 }

@@ -64,6 +64,13 @@
 #define DHCP_IPV6_F_OTHER_CONFIG 0x04
 #define DHCP_IPV6_F_PD 0x08
 #define DHCP_MAX_IPV6_PREFIXES 8
+/* prefixes of the link, served and deprecated */
+#define DHCP_MAX_PREFIXES 16
+#define DHCP_DECLINE_TIME 3600
+/* an advertised binding is held this long for the request */
+#define DHCPV6_ADVERTISE_HOLD 60
+/* marks the routes of delegations, so that they are found again after a restart */
+#define DHCP_ROUTE_PROTO 212
 #define DHCP_MAX_IPV6_DNS_SERVERS 8
 
 /* configuration ---------------------------------------------------------- */
@@ -113,12 +120,17 @@ struct dhcp_ipv4_range {
 	uint32_t end;
 };
 
-struct dhcp_ipv6_range {
-	struct in6_addr start;
-	struct in6_addr end;
+struct dhcp_ipv6_prefix {
 	struct in6_addr prefix;
-	int prefix_len;
-	int valid;
+	int len;
+};
+
+/* a prefix of the link with the monotonic times its lifetimes end */
+struct dhcp_prefix {
+	struct in6_addr prefix;
+	int len;
+	int64_t preferred_until; /* 0: deprecated */
+	int64_t valid_until;
 };
 
 struct dhcp_ipv4_option {
@@ -152,19 +164,14 @@ struct dhcp_conf {
 
 	int enable_ip6;
 	unsigned int ipv6_flags;
-	struct in6_addr start_ip6;
-	struct in6_addr end_ip6;
-	struct in6_addr prefix6;
-	int prefix6_len;
-	struct dhcp_ipv6_range ipv6_ranges[DHCP_MAX_IPV6_PREFIXES];
-	int ipv6_range_count;
-	struct dhcp_ipv6_range ipv6_prefixes[DHCP_MAX_IPV6_PREFIXES];
+	int ipv6_range; /* the pool of interface ids is the one of this range */
+	struct in6_addr range_start6;
+	struct in6_addr range_end6;
+	int ipv6_constructor; /* the range has no prefix of its own */
+	struct dhcp_ipv6_prefix ipv6_prefixes[DHCP_MAX_IPV6_PREFIXES];
 	int ipv6_prefix_count;
-	struct in6_addr constructor_start_host6;
-	struct in6_addr constructor_end_host6;
-	int ipv6_constructor;
-	int ipv6_constructor_ready;
-	int ipv6_constructor_prefix_len;
+	int hostid_len;
+	char odhcpd_lease_file[256];
 	struct in6_addr dns_servers6[DHCP_MAX_IPV6_DNS_SERVERS];
 	int dns_server6_count;
 	struct dhcp_static_lease6 *static_leases6;
@@ -174,6 +181,7 @@ struct dhcp_conf {
 	uint32_t ra_mtu;
 	uint8_t server_duid[DHCP_DUID_LEN];
 	int server_duid_len;
+	int server_duid_set; /* configured */
 };
 
 /* Option names, in the order of the DHCP_KEY_* values. */
@@ -213,7 +221,11 @@ struct dhcp_lease {
 	int is_ipv6;
 	int is_pd;
 	int prefix_len;
-	int active; /* 0: only advertised (DHCPv6) */
+	uint64_t suffix;        /* interface id of an address */
+	uint32_t subnet;        /* subnet id of a delegated prefix */
+	struct in6_addr router; /* link local address of a delegating client, for its route */
+	int active;             /* 0: only advertised (DHCPv6) */
+	uint32_t routed;        /* prefixes the kernel has a route of this delegation for */
 	uint32_t iaid;
 	uint8_t htype;
 	uint8_t hlen;
@@ -239,7 +251,12 @@ struct dhcp_server {
 	uint32_t server_ip;
 	struct in6_addr server_ip6; /* link local address of the interface */
 	uint32_t addr_epoch[DHCP_MAX_RANGES];
-	uint32_t addr_epoch6;
+	struct dhcp_prefix prefixes[DHCP_MAX_PREFIXES];
+	int prefix_count;
+	uint64_t pd_space; /* subnets of the longest parent prefix */
+	int has_default_route;
+	int routes_dirty;
+	int leases_loaded; /* only then is a route without a lease a stale one */
 	struct dhcp_ping_result pings[DHCP_PING_MAX];
 	int leases_changed; /* address or name set changed: write now */
 	int leases_touched; /* only expiry times changed: write later */
@@ -280,27 +297,34 @@ void dhcp4_decline(struct dhcp_server *srv, const struct dhcp_client *client, ui
 /* Sends an echo request on the served interface, 1 when the address answers. */
 int dhcp_ping(struct dhcp_server *srv, uint32_t addr);
 
-/* DHCPv6 allocation ------------------------------------------------------ */
+/* DHCPv6 bindings -------------------------------------------------------- */
 
-int dhcp_refresh_ipv6_constructor(struct dhcp_server *srv);
-void dhcp_ipv6_prefix_changed(struct dhcp_server *srv);
 void dhcpv6_clear_host_bits(struct in6_addr *addr, int prefix_len);
-int dhcpv6_addr_cmp(const struct in6_addr *a, const struct in6_addr *b);
 int dhcpv6_addr_in_prefix(const struct in6_addr *addr, const struct in6_addr *prefix, int prefix_len);
-int dhcpv6_build_addr_from_prefix(struct in6_addr *out, const struct in6_addr *prefix, int prefix_len,
-								  const struct in6_addr *host);
-void dhcp_add_ipv6_range(struct dhcp_conf *conf, const struct in6_addr *start, const struct in6_addr *end,
-						 int prefix_len);
-void dhcp_add_ipv6_prefix(struct dhcp_conf *conf, const struct in6_addr *prefix, int prefix_len);
-struct dhcp_lease *dhcp_find_v6_lease(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid);
-struct dhcp_lease *dhcp_find_v6_pd_lease(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid);
-int dhcp_allocate_ipv6_all(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-						   struct in6_addr *addrs, int max_addrs, int active);
-int dhcp_allocate_ipv6_pd(struct dhcp_server *srv, const uint8_t *duid, int duid_len, uint32_t iaid,
-						  const struct in6_addr *requested_prefix, int requested_prefix_len, struct in6_addr *prefix,
-						  int *prefix_len, int active);
-/* 1 when a lease read from the lease file still fits the configuration. */
-int dhcp_ipv6_lease_valid(struct dhcp_server *srv, const struct dhcp_lease *lease);
+uint64_t dhcpv6_suffix(const struct in6_addr *addr);
+void dhcpv6_address(struct in6_addr *out, const struct in6_addr *prefix, uint64_t suffix);
+/* The prefix of a delegation within a parent, -1 when the parent is too small. */
+int dhcpv6_delegated(struct in6_addr *out, const struct dhcp_prefix *parent, const struct dhcp_lease *lease);
+int dhcpv6_on_link(const struct dhcp_server *srv, const struct in6_addr *addr);
+
+/* Lifetimes to hand out now, limited by the lease time. */
+uint32_t dhcp_prefix_preferred(const struct dhcp_server *srv, const struct dhcp_prefix *prefix);
+uint32_t dhcp_prefix_valid(const struct dhcp_server *srv, const struct dhcp_prefix *prefix);
+int dhcp_prefixes_refresh(struct dhcp_server *srv);
+/* Adds and removes the routes of delegated prefixes. */
+void dhcp_routes_sync(struct dhcp_server *srv);
+
+struct dhcp_lease *dhcpv6_find_lease(struct dhcp_server *srv, int is_pd, const uint8_t *duid, int duid_len,
+									 uint32_t iaid);
+struct dhcp_lease *dhcpv6_assign(struct dhcp_server *srv, int is_pd, const uint8_t *duid, int duid_len, uint32_t iaid,
+								 const struct in6_addr *hint, int hint_len, int commit);
+void dhcpv6_decline(struct dhcp_server *srv, struct dhcp_lease *lease);
+
+int dhcpv6_parse_duid(const char *text, uint8_t *duid, int max);
+void dhcpv6_write_leases(struct dhcp_server *srv, FILE *fp);
+void dhcpv6_load_line(struct dhcp_server *srv, time_t expires, const char *iaid, char *address, const char *name,
+					  const char *duid);
+void dhcpv6_import_odhcpd(struct dhcp_server *srv, const char *path);
 
 /* protocol --------------------------------------------------------------- */
 

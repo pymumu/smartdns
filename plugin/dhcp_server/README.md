@@ -19,13 +19,27 @@ dhcp_server.ipv4.range 192.168.1.100-192.168.1.249
 dhcp_server.ipv4.domain-name lan
 dhcp_server.ipv4.static-lease 02:00:00:00:00:01,192.168.1.10,nas;02:00:00:00:00:02,192.168.1.11
 dhcp_server.ipv6.enable yes
-dhcp_server.ipv6.range ::100-::1ff
+dhcp_server.ipv6.mode managed,slaac,pd
 ```
 
-A key is given once: of repeated lines only the last one counts. Lists are
-separated with `;` on one line (a trailing `\` continues the line). Unknown
-`dhcp_server.` keys are ignored. A line is limited by the core to 4096 or 8192
-bytes, about 90 or 180 reservations.
+A key is given once in smartdns.conf: of repeated lines only the last one counts
+(the core keeps one value per plugin key). Lists are separated with `;` on one
+line, and a line is limited to 4096 or 8192 bytes, about 90 or 180 reservations.
+Long lists go into a file of their own, where repeated lines add up:
+
+```
+dhcp_server.conf-file /etc/smartdns/dhcp-hosts.conf
+```
+
+```
+# /etc/smartdns/dhcp-hosts.conf: only dhcp_server list keys, # starts a comment
+dhcp_server.ipv4.static-lease 02:00:00:00:00:01,192.168.1.10,nas
+dhcp_server.ipv4.static-lease 02:00:00:00:00:02,192.168.1.11
+```
+
+Each kind of reservation is limited to 1000 entries, and 1000 leases (IPv4, IPv6
+and delegated prefixes together) are held at a time. Unknown `dhcp_server.` keys
+in smartdns.conf are ignored.
 
 ## Options (prefix `dhcp_server.`)
 
@@ -35,6 +49,7 @@ bytes, about 90 or 180 reservations.
 | interface | name | required |
 | lease-time | seconds, at least 120 | 3600 |
 | lease-file | absolute path | /var/lib/smartdns/dhcp.leases |
+| conf-file | absolute path of a file with further list lines | none |
 | ipv4.enable | yes/no | yes |
 | ipv4.range | start-end; ... | required for IPv4 |
 | ipv4.subnet | mask or /bits | of the interface |
@@ -46,16 +61,18 @@ bytes, about 90 or 180 reservations.
 | ipv4.conflict-detect | yes/no, ping before offering a new address | yes |
 | ipv6.enable | yes/no | no |
 | ipv6.mode | slaac, ra-stateless, managed, hybrid, pd (comma separated) | hybrid with a range, else ra-stateless |
-| ipv6.range | start-end; `::x-::y` uses the prefixes of the interface | none |
-| ipv6.prefix | prefix/len; ... | none |
+| ipv6.range | one start-end, limits the interface ids; `::x-::y` uses the prefixes of the interface | ids from hostid-length |
+| ipv6.hostid-length | 12-64 bits, the ids are 0x100 .. 2^bits-1 | 12 |
+| ipv6.prefix | prefix/len (at most 64); ... , instead of those of the interface | of the interface |
 | ipv6.dns-server | address,... (`::x` is put into every prefix) | the link local address |
 | ipv6.domain-search | domain,... | none |
 | ipv6.static-lease | mac,address[,name]; ... | none |
-| ipv6.static-lease-duid | duid,iaid,address[,name]; ... | none |
-| ipv6.static-pd | duid,iaid,prefix/len; ... | none |
-| ipv6.pd-prefix-len | bits | 64 |
+| ipv6.static-lease-duid | duid,iaid in hex,address[,name]; ... | none |
+| ipv6.static-pd | duid,iaid in hex,prefix/len; ... | none |
+| ipv6.pd-prefix-len | 33-64, the longest prefix delegated and the default | 62 |
 | ipv6.ra-mtu | 1280-65535 | none |
-| ipv6.server-duid | hex with colons | DUID-LL of the interface |
+| ipv6.server-duid | hex with colons | that of the lease file, else DUID-LL of the interface |
+| ipv6.odhcpd-lease-file | absolute path, imported while there is no IPv6 lease | none |
 
 A setting that does not validate leaves DHCP stopped with an error in the log;
 DNS keeps running. An interface that is not ready yet is retried.
@@ -75,9 +92,40 @@ Differences, on purpose:
 - The names `wpad` and `localhost` are not accepted from clients.
 - Relayed requests, BOOTP and netboot options are not supported.
 
-IPv6 addresses and the IPv6 lines of the lease file are NOT dnsmasq compatible;
-dnsmasq's `duid` and IPv6 lines are dropped when the file is rewritten. IPv6
-allocation is going to follow odhcpd and is not yet.
+## IPv6
+
+Addresses and delegated prefixes are chosen as odhcpd chooses them, so devices
+keep their addresses when this replaces odhcpd. A lease remembers the interface
+id (or the subnet number of a delegated prefix), not a full address: every usable
+prefix is offered with that id, and after the upstream prefix changes the id
+stays. A prefix that is gone is announced for up to two hours with preferred
+lifetime 0. Lifetimes follow those of the upstream prefix, capped by
+`lease-time`. Without a default route the router lifetime is 0.
+
+Delegated prefixes get a route (protocol number 212) over the client's link local
+address. It is removed with the lease, and routes left over from a crash are
+removed at the next start. Adding routes needs CAP_NET_ADMIN: when smartdns
+runs as another user the capability has to be kept.
+
+To take over from odhcpd, stop it and set `ipv6.odhcpd-lease-file` to its lease
+file (`/tmp/odhcpd.leases`; OpenWrt 23.05 to 25.12 format). The interface name
+in that file must be the one served. Clients renew with unchanged addresses and
+prefixes.
+
+Differences from odhcpd:
+
+- A prefix hint that is free is honoured.
+- CONFIRM with addresses of this link is answered Success even without a binding
+  (RFC 8415 18.3.3); odhcpd is silent.
+- No rapid commit, no relay, no NDP proxy, one interface.
+- At most 1000 leases.
+
+## Lease file
+
+IPv4 lines are dnsmasq's. IPv6 lines have dnsmasq's shape too, `expiry iaid
+address name duid` with one line per prefix, after a `duid` line with the server
+identifier. A delegated prefix is written as `prefix/len`, which dnsmasq skips
+with a warning.
 
 ## DNS names
 

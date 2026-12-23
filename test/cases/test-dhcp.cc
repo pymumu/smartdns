@@ -31,8 +31,8 @@
 
 #include <algorithm>
 #include <fstream>
-#include <sys/mman.h>
 #include <random>
+#include <sys/mman.h>
 
 using namespace dhcptest;
 
@@ -539,7 +539,7 @@ TEST_F(DHCP, v6_lease_name_release_and_advertisement)
 	ASSERT_EQ(address.size(), 24u);
 	EXPECT_EQ(address[0], 0xfd);
 	EXPECT_EQ(Find6(reply, 4, 23).size(), 16u) << "no DNS server with the address";
-	EXPECT_TRUE(LeaseFileHas(" phone iaid:00000001")) << LeaseFile();
+	EXPECT_TRUE(LeaseFileHas(" phone 00:03:00:01:02:66:00:00:00:02")) << LeaseFile();
 
 	Bytes release = client.Exchange(8, options);
 	ASSERT_GT(release.size(), 4u);
@@ -686,8 +686,8 @@ TEST_F(DHCP, follows_the_interface_when_it_changes)
 	}
 
 	/* another address and mask of the router */
-	ASSERT_TRUE(Sh("ip addr del 10.66.0.1/24 dev " + lan.server_if + " && ip addr add 10.66.0.2/16 dev " +
-				   lan.server_if));
+	ASSERT_TRUE(
+		Sh("ip addr del 10.66.0.1/24 dev " + lan.server_if + " && ip addr add 10.66.0.2/16 dev " + lan.server_if));
 	{
 		DhcpClient client(lan);
 		EXPECT_TRUE(WaitFor([&] {
@@ -714,8 +714,8 @@ TEST_F(DHCP, leases_survive_a_jump_of_the_wall_clock)
 {
 	clock_offset = (time_t *)mmap(nullptr, sizeof(time_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	ASSERT_NE(clock_offset, MAP_FAILED);
-	ASSERT_TRUE(server.Start(Config("dhcp_server.ipv4.conflict-detect no\ndhcp_server.lease-time 600\n",
-									"10.66.0.100-10.66.0.101")));
+	ASSERT_TRUE(server.Start(
+		Config("dhcp_server.ipv4.conflict-detect no\ndhcp_server.lease-time 600\n", "10.66.0.100-10.66.0.101")));
 	DhcpClient client(lan);
 	std::string first = client.Lease(Client(1));
 	std::string second = client.Lease(Client(2));
@@ -734,4 +734,362 @@ TEST_F(DHCP, leases_survive_a_jump_of_the_wall_clock)
 
 	munmap(clock_offset, sizeof(time_t));
 	clock_offset = nullptr;
+}
+
+namespace
+{
+
+/* what one IA of a reply holds */
+struct Binding {
+	bool answered{false};
+	int status{0};
+	/* address or prefix, and its lifetimes */
+	std::map<std::string, std::pair<uint32_t, uint32_t>> items;
+
+	/* the only item still valid */
+	std::string Current() const
+	{
+		for (const auto &item : items) {
+			if (item.second.second != 0) {
+				return item.first;
+			}
+		}
+		return "";
+	}
+};
+
+uint32_t Get32(const Bytes &data, size_t at)
+{
+	return (uint32_t)data[at] << 24 | data[at + 1] << 16 | data[at + 2] << 8 | data[at + 3];
+}
+
+void Put32(Bytes &out, uint32_t value)
+{
+	for (int shift = 24; shift >= 0; shift -= 8) {
+		out.push_back(value >> shift);
+	}
+}
+
+Binding Ask(Dhcp6Client &client, uint8_t type, const Bytes &duid, bool pd = false, const std::string &item = "",
+			int timeout_ms = 1500)
+{
+	Bytes ia;
+	Put32(ia, 1);
+	Put32(ia, 0);
+	Put32(ia, 0);
+	if (!item.empty()) {
+		struct in6_addr addr = {};
+		inet_pton(AF_INET6, item.substr(0, item.find('/')).c_str(), &addr);
+		Bytes data;
+		if (pd) {
+			data = {0, 0, 0, 0, 0, 0, 0, 0, (uint8_t)std::stoi(item.substr(item.find('/') + 1))};
+		}
+		data.insert(data.end(), addr.s6_addr, addr.s6_addr + 16);
+		if (!pd) {
+			data.resize(24);
+		}
+		AddOption6(ia, pd ? 26 : 5, data);
+	}
+
+	Bytes options;
+	AddOption6(options, 1, duid);
+	if (type == 3 || type == 5 || type == 8 || type == 9) {
+		AddOption6(options, 2, SERVER_DUID);
+	}
+	AddOption6(options, pd ? 25 : 3, ia);
+
+	Binding result;
+	Bytes reply = client.Exchange(type, options, timeout_ms);
+	if (reply.size() < 4) {
+		return result;
+	}
+	result.answered = true;
+	Bytes status = Find6(reply, 4, 13);
+	Bytes answer = Find6(reply, 4, pd ? 25 : 3);
+	if (answer.size() >= 12) {
+		Bytes inner = Find6(answer, 12, 13);
+		status = inner.empty() ? status : inner;
+		for (size_t i = 12; i + 4 <= answer.size(); i += 4 + (answer[i + 2] << 8 | answer[i + 3])) {
+			Bytes data(answer.begin() + i + 4, answer.begin() + i + 4 + (answer[i + 2] << 8 | answer[i + 3]));
+			char text[INET6_ADDRSTRLEN] = {0};
+			if (answer[i + 1] == 5) {
+				inet_ntop(AF_INET6, data.data(), text, sizeof(text));
+				result.items[text] = {Get32(data, 16), Get32(data, 20)};
+			} else if (answer[i + 1] == 26) {
+				inet_ntop(AF_INET6, data.data() + 9, text, sizeof(text));
+				result.items[std::string(text) + "/" + std::to_string(data[8])] = {Get32(data, 0), Get32(data, 4)};
+			}
+		}
+	}
+	result.status = status.size() >= 2 ? status[0] << 8 | status[1] : 0;
+	return result;
+}
+
+/* solicits and returns the router advertisement */
+Bytes Advertisement(Lan &lan, int hops = 255)
+{
+	Bytes advert;
+	lan.InClient([&] {
+		int fd = socket(AF_INET6, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMPV6);
+		setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, lan.client_if.c_str(), lan.client_if.size() + 1);
+		setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+		struct sockaddr_in6 to = {};
+		to.sin6_family = AF_INET6;
+		to.sin6_scope_id = lan.client_index;
+		inet_pton(AF_INET6, "ff02::2", &to.sin6_addr);
+		const uint8_t solicit[8] = {133, 0, 0, 0, 0, 0, 0, 0};
+		sendto(fd, solicit, sizeof(solicit), 0, (struct sockaddr *)&to, sizeof(to));
+		struct pollfd wait = {fd, POLLIN, 0};
+		while (advert.empty() && poll(&wait, 1, 2000) > 0) {
+			Bytes data(1500);
+			ssize_t len = recv(fd, data.data(), data.size(), 0);
+			if (len >= 16 && data[0] == 134) {
+				data.resize(len);
+				advert = data;
+			}
+		}
+		close(fd);
+		return true;
+	});
+	return advert;
+}
+
+/* prefix -> preferred and valid lifetime of the prefix options */
+std::map<std::string, std::pair<uint32_t, uint32_t>> Prefixes(const Bytes &advert)
+{
+	std::map<std::string, std::pair<uint32_t, uint32_t>> found;
+	for (size_t i = 16; i + 8 <= advert.size() && advert[i + 1] != 0; i += advert[i + 1] * 8) {
+		if (advert[i] == 3 && i + 32 <= advert.size()) {
+			char text[INET6_ADDRSTRLEN] = {0};
+			inet_ntop(AF_INET6, &advert[i + 16], text, sizeof(text));
+			found[text] = {Get32(advert, i + 8), Get32(advert, i + 4)};
+		}
+	}
+	return found;
+}
+
+/* The interface id odhcpd 25.12 gives these client identifiers, with its default pool. */
+const struct {
+	const char *duid;
+	const char *suffix;
+} ODHCPD_VECTORS[] = {
+#include "odhcpd-vectors.inc"
+};
+
+Bytes Hex(const std::string &text)
+{
+	Bytes data;
+	for (size_t i = 0; i + 1 < text.size(); i += 2) {
+		data.push_back(std::stoi(text.substr(i, 2), nullptr, 16));
+	}
+	return data;
+}
+
+const char *const MANAGED = "dhcp_server.ipv6.enable yes\ndhcp_server.ipv6.mode managed,pd\n";
+
+/* the client has a link local address once duplicate detection is over */
+void WaitForLink(Lan &lan)
+{
+	lan.InClient([] { return Sh("sleep 2"); });
+}
+
+} // namespace
+
+TEST_F(DHCP, v6_offers_the_interface_ids_odhcpd_offers)
+{
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	for (const auto &vector : ODHCPD_VECTORS) {
+		EXPECT_EQ(Ask(client, 1, Hex(vector.duid)).Current(), std::string("fd66::") + vector.suffix) << vector.duid;
+	}
+}
+
+TEST_F(DHCP, v6_keeps_the_interface_id_over_a_prefix_change)
+{
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	std::string address = Ask(client, 3, DUID).Current();
+	ASSERT_EQ(address.rfind("fd66::", 0), 0u) << address;
+	std::string suffix = address.substr(6);
+
+	ASSERT_TRUE(Sh("ip -6 addr add fd68::1/64 dev " + lan.server_if + " nodad && ip -6 addr del fd66::1/64 dev " +
+				   lan.server_if));
+	usleep(500000);
+	Binding renewed = Ask(client, 5, DUID, false, address);
+	EXPECT_EQ(renewed.Current(), "fd68::" + suffix);
+	ASSERT_EQ(renewed.items.count(address), 1u) << "the old address is not taken back";
+	EXPECT_EQ(renewed.items[address].second, 0u);
+	EXPECT_TRUE(LeaseFileHas(" fd68::" + suffix + " ")) << LeaseFile();
+
+	/* hosts that configured themselves stop using the old prefix too */
+	auto prefixes = Prefixes(Advertisement(lan));
+	ASSERT_EQ(prefixes.count("fd66::"), 1u);
+	EXPECT_EQ(prefixes["fd66::"].first, 0u);
+	EXPECT_GT(prefixes["fd66::"].second, 0u);
+	EXPECT_GT(prefixes["fd68::"].first, 0u);
+}
+
+TEST_F(DHCP, v6_lifetimes_and_router_lifetime_follow_the_upstream)
+{
+	ASSERT_TRUE(Sh("ip -6 addr change fd66::1/64 dev " + lan.server_if + " preferred_lft 1000 valid_lft 2000"));
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+
+	Binding binding = Ask(client, 3, DUID);
+	ASSERT_EQ(binding.items.size(), 1u);
+	auto lifetimes = binding.items.begin()->second;
+	EXPECT_NEAR(lifetimes.first, 1000, 10);
+	EXPECT_NEAR(lifetimes.second, 2000, 10);
+
+	Bytes advert = Advertisement(lan);
+	ASSERT_GT(advert.size(), 16u);
+	EXPECT_EQ(advert[6] << 8 | advert[7], 1800);
+	EXPECT_NEAR(Prefixes(advert)["fd66::"].first, 1000, 10);
+
+	/* without a default route this router leads nowhere */
+	ASSERT_TRUE(Sh("ip -6 route del default"));
+	usleep(1500000);
+	advert = Advertisement(lan);
+	Sh("ip -6 route add default dev sdtest0");
+	ASSERT_GT(advert.size(), 16u);
+	EXPECT_EQ(advert[6] << 8 | advert[7], 0);
+}
+
+TEST_F(DHCP, v6_delegated_prefixes_have_routes)
+{
+	ASSERT_TRUE(Sh("ip -6 addr add fd69::1/56 dev " + lan.server_if + " nodad"));
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	const std::string routes = "ip -6 route show dev " + lan.server_if + " proto 212 | grep -q ";
+
+	std::string prefix = Ask(client, 3, DUID, true).Current();
+	ASSERT_EQ(prefix, "fd69:0:0:4::/62") << "not the first free block";
+	EXPECT_TRUE(Sh(routes + prefix + " && " + routes + "via"));
+
+	/* a free hint is honoured */
+	Bytes other = DUID;
+	other.back() = 9;
+	EXPECT_EQ(Ask(client, 3, other, true, "fd69:0:0:40::/62").Current(), "fd69:0:0:40::/62");
+
+	Ask(client, 8, other, true, "fd69:0:0:40::/62");
+	EXPECT_TRUE(WaitFor([&] { return !Sh(routes + "fd69:0:0:40::/62"); }));
+
+	/* the route is found again after a crash, and removed when its lease is gone meanwhile */
+	server.Stop(false);
+	EXPECT_TRUE(Sh(routes + prefix));
+	std::ofstream(lease_file) << "";
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	EXPECT_TRUE(WaitFor([&] { return !Sh(routes + prefix); }));
+}
+
+TEST_F(DHCP, v6_renew_of_an_unknown_binding_and_confirm)
+{
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+
+	Binding unknown = Ask(client, 5, DUID, false, "fd66::100");
+	EXPECT_EQ(unknown.status, 3) << "not NoBinding";
+	EXPECT_TRUE(unknown.items.empty());
+	EXPECT_EQ(LeaseFile().find("fd66::"), std::string::npos);
+
+	EXPECT_FALSE(Ask(client, 4, DUID, false, "", 500).answered) << "nothing to confirm";
+	EXPECT_EQ(Ask(client, 4, DUID, false, "fd66::100").status, 0);
+	EXPECT_TRUE(Ask(client, 4, DUID, false, "fd66::100").answered);
+	EXPECT_EQ(Ask(client, 4, DUID, false, "fd99::100").status, 4) << "not NotOnLink";
+}
+
+TEST_F(DHCP, v6_declined_address_is_not_given_out_again)
+{
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	std::string address = Ask(client, 3, DUID).Current();
+	ASSERT_NE(address, "");
+
+	/* a client cannot decline for another one */
+	Bytes other = DUID;
+	other.back() = 9;
+	Ask(client, 9, other, false, address);
+	EXPECT_EQ(Ask(client, 5, DUID, false, address).Current(), address);
+
+	Ask(client, 9, DUID, false, address);
+	std::string next = Ask(client, 3, DUID).Current();
+	EXPECT_NE(next, "");
+	EXPECT_NE(next, address);
+}
+
+TEST_F(DHCP, v6_takes_over_odhcpd_and_dnsmasq_leases)
+{
+	smartdns::TempFile odhcpd;
+	std::string later = std::to_string(time(nullptr) + 3600);
+	std::ofstream(odhcpd.GetPath()) << "# " << lan.server_if << " 00030001026600000002 1 laptop " << later
+									<< " 7ab 128 fd00::7ab/128\n"
+									<< "# " << lan.server_if << " 00030001026600000009 1 - " << later
+									<< " 8 62 fd00:0:0:8::/62\n"
+									<< "# " << lan.server_if << " 00030001026600000003 1 - 0 123 128\n"
+									<< "# other 00030001026600000004 1 - " << later << " 456 128\n"
+									<< "# br-lan 02:00:00:00:00:01 ipv4 x -1 a420032 32 10.66.0.50/32\n"
+									<< "# " << lan.server_if << " zz 1 - x y\ngarbage\n";
+	ASSERT_TRUE(Sh("ip -6 addr add fd69::1/56 dev " + lan.server_if + " nodad"));
+	ASSERT_TRUE(
+		server.Start(Config(std::string(MANAGED) + "dhcp_server.ipv6.odhcpd-lease-file " + odhcpd.GetPath() + "\n")));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	EXPECT_EQ(Ask(client, 5, DUID).items.count("fd66::7ab"), 1u);
+	Bytes router = DUID;
+	router.back() = 9;
+	EXPECT_EQ(Ask(client, 5, router, true).items.count("fd69:0:0:8::/62"), 1u);
+	Bytes expired = DUID;
+	expired.back() = 3;
+	EXPECT_EQ(Ask(client, 5, expired).status, 3);
+	EXPECT_TRUE(LeaseFileHas("1 fd66::7ab laptop 00:03:00:01:02:66:00:00:00:02")) << LeaseFile();
+	server.Stop(false);
+
+	/* dnsmasq's lines: its server identity and leases stay */
+	std::ofstream(lease_file) << "duid 00:01:00:01:aa:bb:cc:dd:02:00:00:00:00:77\n"
+							  << later << " 1 fd66::4242 phone 00:03:00:01:02:66:00:00:00:02\n";
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	Bytes options;
+	AddOption6(options, 1, DUID);
+	AddOption6(options, 3, {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0});
+	Bytes advertise = client.Exchange(1, options);
+	EXPECT_EQ(Find6(advertise, 4, 2), Hex("00010001aabbccdd020000000077"));
+	Bytes ia = Find6(advertise, 4, 3);
+	ASSERT_GE(ia.size(), 12u + 4 + 24);
+	EXPECT_EQ(ia[12 + 4 + 14] << 8 | ia[12 + 4 + 15], 0x4242);
+	EXPECT_TRUE(LeaseFileHas("duid 00:01:00:01:aa:bb:cc:dd:02:00:00:00:00:77\n")) << LeaseFile();
+	EXPECT_TRUE(LeaseFileHas(" 1 fd66::4242 phone ")) << LeaseFile();
+}
+
+TEST_F(DHCP, long_lists_come_from_a_file)
+{
+	smartdns::TempFile list;
+	std::ofstream out(list.GetPath());
+	out << "# reservations\n";
+	for (int i = 1; i <= 200; i++) {
+		char line[128];
+		snprintf(line, sizeof(line), "dhcp_server.ipv4.static-lease 02:00:00:00:01:%02x,10.66.0.%d\n", i, 20 + i);
+		out << line;
+	}
+	out.close();
+	ASSERT_TRUE(server.Start(Config("dhcp_server.conf-file " + list.GetPath() + "\n")));
+	DhcpClient client(lan);
+	Request request = Client(0);
+	request.mac[4] = 1;
+	request.mac[5] = 200;
+	EXPECT_EQ(client.Exchange(request).Address(), "10.66.0.220");
+}
+
+TEST_F(DHCP, v6_router_solicitations_from_off_link_are_ignored)
+{
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	/* a hop limit below 255 means the packet went through a router */
+	EXPECT_TRUE(Advertisement(lan, 64).empty());
+	EXPECT_FALSE(Advertisement(lan).empty());
 }

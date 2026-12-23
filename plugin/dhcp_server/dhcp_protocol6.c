@@ -33,6 +33,7 @@
 #define DHCPV6_REBIND 6
 #define DHCPV6_REPLY 7
 #define DHCPV6_RELEASE 8
+#define DHCPV6_DECLINE 9
 #define DHCPV6_INFORMATION_REQUEST 11
 
 #define DHCPV6_OPT_CLIENTID 1
@@ -46,6 +47,15 @@
 #define DHCPV6_OPT_IA_PD 25
 #define DHCPV6_OPT_IA_PREFIX 26
 #define DHCPV6_OPT_CLIENT_FQDN 39
+
+#define DHCPV6_STATUS_SUCCESS 0
+#define DHCPV6_STATUS_NO_ADDRS 2
+#define DHCPV6_STATUS_NO_BINDING 3
+#define DHCPV6_STATUS_NOT_ON_LINK 4
+#define DHCPV6_STATUS_NO_PREFIX 6
+
+/* IA options of one message that are answered */
+#define DHCPV6_MAX_IAS 8
 
 #define DHCP_ND_RA_FLAG_MANAGED 0x80
 #define DHCP_ND_RA_FLAG_OTHER 0x40
@@ -73,8 +83,6 @@ static uint16_t _get16(const uint8_t *ptr)
 	return (uint16_t)((ptr[0] << 8) | ptr[1]);
 }
 
-static void _set_client_name(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t options_len,
-							 const uint8_t *duid, int duid_len, uint32_t iaid);
 static const uint8_t *dhcpv6_find_option(const uint8_t *options, size_t len, uint16_t code, uint16_t *opt_len);
 static size_t dhcpv6_encode_domain_list(uint8_t *buf, size_t buf_len, const char *domain_search);
 
@@ -91,6 +99,7 @@ static void dhcp_send_v6_packet(struct dhcp_server *srv, const void *buf, size_t
 
 static int _dns_servers6(struct dhcp_server *srv, struct in6_addr *dns6, int max_dns)
 {
+	static const uint8_t zero[8] = {0};
 	const struct dhcp_conf *conf = &srv->conf;
 	int count = 0;
 
@@ -104,22 +113,12 @@ static int _dns_servers6(struct dhcp_server *srv, struct in6_addr *dns6, int max
 
 	for (int i = 0; i < conf->dns_server6_count && count < max_dns; i++) {
 		const struct in6_addr *configured = &conf->dns_servers6[i];
-		static const uint8_t zero[8] = {0};
-		int expanded = 0;
 
 		/* an interface id is combined with every prefix */
 		if (memcmp(configured->s6_addr, zero, sizeof(zero)) == 0 && !IN6_IS_ADDR_UNSPECIFIED(configured)) {
-			for (int j = 0; j < conf->ipv6_prefix_count && count < max_dns; j++) {
-				if (dhcpv6_build_addr_from_prefix(&dns6[count], &conf->ipv6_prefixes[j].prefix,
-												  conf->ipv6_prefixes[j].prefix_len, configured) == 0) {
-					count++;
-					expanded = 1;
-				}
-			}
-			for (int j = 0; !expanded && j < conf->ipv6_range_count && count < max_dns; j++) {
-				if (dhcpv6_build_addr_from_prefix(&dns6[count], &conf->ipv6_ranges[j].prefix,
-												  conf->ipv6_ranges[j].prefix_len, configured) == 0) {
-					count++;
+			for (int j = 0; j < srv->prefix_count && count < max_dns; j++) {
+				if (dhcp_prefix_preferred(srv, &srv->prefixes[j]) != 0) {
+					dhcpv6_address(&dns6[count++], &srv->prefixes[j].prefix, dhcpv6_suffix(configured));
 				}
 			}
 			continue;
@@ -185,115 +184,6 @@ static int dhcpv6_option_requested(const uint8_t *options, size_t len, uint16_t 
 		}
 	}
 
-	return 0;
-}
-
-static int dhcpv6_addr_on_link(struct dhcp_server *srv, const struct in6_addr *addr)
-{
-	for (int i = 0; i < srv->conf.ipv6_prefix_count; i++) {
-		struct dhcp_ipv6_range *prefix = &srv->conf.ipv6_prefixes[i];
-		if (prefix->valid && dhcpv6_addr_in_prefix(addr, &prefix->prefix, prefix->prefix_len)) {
-			return 1;
-		}
-	}
-
-	for (int i = 0; i < srv->conf.ipv6_range_count; i++) {
-		struct dhcp_ipv6_range *range = &srv->conf.ipv6_ranges[i];
-		if (range->valid && dhcpv6_addr_in_prefix(addr, &range->prefix, range->prefix_len)) {
-			return 1;
-		}
-	}
-
-	return srv->conf.ipv6_range_count == 0 && dhcpv6_addr_cmp(addr, &srv->conf.start_ip6) >= 0 &&
-		   dhcpv6_addr_cmp(addr, &srv->conf.end_ip6) <= 0;
-}
-
-static int dhcpv6_confirm_addresses_on_link(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t len)
-{
-	size_t options_len = len - sizeof(struct dhcpv6_packet);
-	size_t offset = 0;
-	int found = 0;
-
-	while (offset + 4 <= options_len) {
-		uint16_t code = 0;
-		uint16_t opt_len = 0;
-		const uint8_t *opt = packet->options + offset;
-
-		memcpy(&code, opt, sizeof(code));
-		memcpy(&opt_len, opt + 2, sizeof(opt_len));
-		code = ntohs(code);
-		opt_len = ntohs(opt_len);
-		if (offset + 4 + opt_len > options_len) {
-			return 0;
-		}
-
-		if (code == DHCPV6_OPT_IA_NA && opt_len >= 12) {
-			size_t ia_offset = 12;
-			while (ia_offset + 4 <= opt_len) {
-				uint16_t sub_code = 0;
-				uint16_t sub_len = 0;
-				const uint8_t *sub = opt + 4 + ia_offset;
-
-				memcpy(&sub_code, sub, sizeof(sub_code));
-				memcpy(&sub_len, sub + 2, sizeof(sub_len));
-				sub_code = ntohs(sub_code);
-				sub_len = ntohs(sub_len);
-				if (ia_offset + 4 + sub_len > opt_len) {
-					return 0;
-				}
-
-				if (sub_code == DHCPV6_OPT_IAADDR && sub_len >= 16) {
-					struct in6_addr addr;
-					memcpy(&addr, sub + 4, sizeof(addr));
-					found = 1;
-					if (!dhcpv6_addr_on_link(srv, &addr)) {
-						return 0;
-					}
-				}
-
-				ia_offset += 4 + sub_len;
-			}
-		}
-
-		offset += 4 + opt_len;
-	}
-
-	return found;
-}
-
-static int dhcpv6_send_status_reply(struct dhcp_server *srv, const struct dhcpv6_packet *packet,
-									const struct sockaddr_in6 *from, const uint8_t *client_id, uint16_t client_id_len,
-									uint16_t status_code, const char *status_msg)
-{
-	char reply_buf[1024];
-	struct dhcpv6_packet *reply = (struct dhcpv6_packet *)reply_buf;
-	uint8_t status_data[128];
-	uint8_t *opt = NULL;
-	uint8_t *end = (uint8_t *)reply_buf + sizeof(reply_buf);
-	size_t msg_len = status_msg != NULL ? strlen(status_msg) : 0;
-
-	if (msg_len > sizeof(status_data) - 2) {
-		msg_len = sizeof(status_data) - 2;
-	}
-
-	memset(reply, 0, sizeof(*reply));
-	reply->msg_type = DHCPV6_REPLY;
-	memcpy(reply->transaction_id, packet->transaction_id, 3);
-	opt = reply->options;
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_SERVERID, (uint16_t)srv->conf.server_duid_len, srv->conf.server_duid);
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_CLIENTID, client_id_len, client_id);
-
-	_put16(status_data, status_code);
-	if (msg_len > 0) {
-		memcpy(status_data + 2, status_msg, msg_len);
-	}
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_STATUS_CODE, (uint16_t)(2 + msg_len), status_data);
-	if (opt == NULL) {
-		tlog(TLOG_WARN, "Drop DHCPv6 status reply because reply options exceed the buffer");
-		return -1;
-	}
-
-	dhcp_send_v6_packet(srv, reply_buf, (size_t)(opt - (uint8_t *)reply), from);
 	return 0;
 }
 
@@ -409,12 +299,12 @@ static uint8_t *dhcpv6_add_requested_options(uint8_t *opt, uint8_t *end, struct 
 	return opt;
 }
 
-static uint8_t *dhcp_ra_add_prefix_option(uint8_t *ptr, struct dhcp_ipv6_range *prefix, uint32_t valid_lifetime,
+static uint8_t *dhcp_ra_add_prefix_option(uint8_t *ptr, const struct dhcp_prefix *prefix, uint32_t valid_lifetime,
 										  uint32_t preferred_lifetime, int autonomous)
 {
 	*ptr++ = DHCP_ND_OPT_PI;
 	*ptr++ = 4;
-	*ptr++ = (uint8_t)prefix->prefix_len;
+	*ptr++ = (uint8_t)prefix->len;
 	*ptr++ = DHCP_ND_OPT_PI_FLAG_ONLINK | (autonomous ? DHCP_ND_OPT_PI_FLAG_AUTO : 0);
 	_put32(ptr, valid_lifetime);
 	ptr += 4;
@@ -518,15 +408,20 @@ static size_t dhcp_build_ra_packet(struct dhcp_server *srv, uint8_t *buf, size_t
 		srv->conf.domain_search[0] != '\0') {
 		ra->nd_ra_flags_reserved |= DHCP_ND_RA_FLAG_OTHER;
 	}
-	ra->nd_ra_router_lifetime = htons(1800);
+	/* without a way out this is not a router to use */
+	ra->nd_ra_router_lifetime = htons(srv->has_default_route ? 1800 : 0);
 	ra->nd_ra_reachable = 0;
 	ra->nd_ra_retransmit = 0;
 
-	for (int i = 0; i < srv->conf.ipv6_prefix_count; i++) {
-		if (!srv->conf.ipv6_prefixes[i].valid || ptr + 32 > buf + buf_len) {
-			continue;
+	for (int i = 0; i < srv->prefix_count; i++) {
+		const struct dhcp_prefix *prefix = &srv->prefixes[i];
+		/* a deprecated prefix has preferred lifetime 0, hosts stop using its addresses */
+		uint32_t valid = dhcp_prefix_valid(srv, prefix);
+
+		if (valid != 0 && ptr + 32 <= buf + buf_len) {
+			ptr = dhcp_ra_add_prefix_option(ptr, prefix, valid, dhcp_prefix_preferred(srv, prefix),
+											autonomous && prefix->len == 64);
 		}
-		ptr = dhcp_ra_add_prefix_option(ptr, &srv->conf.ipv6_prefixes[i], lifetime, lifetime, autonomous);
 	}
 
 	if (srv->conf.ra_mtu > 0 && ptr + 8 <= buf + buf_len) {
@@ -543,405 +438,6 @@ static size_t dhcp_build_ra_packet(struct dhcp_server *srv, uint8_t *buf, size_t
 	}
 
 	return (size_t)(ptr - buf);
-}
-
-static uint8_t *dhcpv6_build_ia_na_multi(uint8_t *ptr, uint8_t *end, uint32_t iaid, struct in6_addr *addrs,
-										 int addr_count, uint32_t lease_time)
-{
-	uint8_t ia_na_opts[512];
-	uint8_t *ia_ptr = ia_na_opts;
-
-	if (addr_count <= 0) {
-		return ptr;
-	}
-	if ((size_t)addr_count > (sizeof(ia_na_opts) - 12) / 28) {
-		return NULL;
-	}
-
-	// IAID
-	_put32(ia_ptr, iaid);
-	ia_ptr += 4;
-	// T1, T2
-	_put32(ia_ptr, lease_time / 2);
-	ia_ptr += 4;
-	_put32(ia_ptr, lease_time / 8 * 7);
-	ia_ptr += 4;
-
-	for (int i = 0; i < addr_count; i++) {
-		// IAADDR option inside IA_NA
-		_put16(ia_ptr, DHCPV6_OPT_IAADDR);
-		ia_ptr += 2;
-		_put16(ia_ptr, 24); // Length of IAADDR data
-		ia_ptr += 2;
-		memcpy(ia_ptr, &addrs[i], 16); // IPv6 address
-		ia_ptr += 16;
-		_put32(ia_ptr, lease_time); // Preferred lifetime
-		ia_ptr += 4;
-		_put32(ia_ptr, lease_time); // Valid lifetime
-		ia_ptr += 4;
-	}
-
-	return dhcpv6_add_option(ptr, end, DHCPV6_OPT_IA_NA, (uint16_t)(ia_ptr - ia_na_opts), ia_na_opts);
-}
-
-static uint8_t *dhcpv6_build_ia_pd(uint8_t *ptr, uint8_t *end, uint32_t iaid, struct in6_addr *prefix, int prefix_len,
-								   uint32_t lease_time)
-{
-	uint8_t ia_pd_opts[128];
-	uint8_t *ia_ptr = ia_pd_opts;
-
-	// IAID
-	_put32(ia_ptr, iaid);
-	ia_ptr += 4;
-	// T1, T2
-	_put32(ia_ptr, lease_time / 2);
-	ia_ptr += 4;
-	_put32(ia_ptr, lease_time / 8 * 7);
-	ia_ptr += 4;
-
-	// IAPREFIX option inside IA_PD
-	_put16(ia_ptr, DHCPV6_OPT_IA_PREFIX);
-	ia_ptr += 2;
-	_put16(ia_ptr, 25); // Length of IAPREFIX data (4 + 4 + 1 + 16)
-	ia_ptr += 2;
-	_put32(ia_ptr, lease_time); // Preferred lifetime
-	ia_ptr += 4;
-	_put32(ia_ptr, lease_time); // Valid lifetime
-	ia_ptr += 4;
-	*(uint8_t *)ia_ptr = prefix_len; // Prefix length
-	ia_ptr += 1;
-	memcpy(ia_ptr, prefix, 16); // Prefix
-	ia_ptr += 16;
-
-	return dhcpv6_add_option(ptr, end, DHCPV6_OPT_IA_PD, (uint16_t)(ia_ptr - ia_pd_opts), ia_pd_opts);
-}
-
-static uint32_t dhcpv6_get_iaid(const struct dhcpv6_packet *packet, size_t len)
-{
-	uint16_t ia_na_len = 0;
-	const uint8_t *ia_na =
-		dhcpv6_find_option(packet->options, len - sizeof(struct dhcpv6_packet), DHCPV6_OPT_IA_NA, &ia_na_len);
-
-	if (ia_na == NULL) {
-		ia_na = dhcpv6_find_option(packet->options, len - sizeof(struct dhcpv6_packet), DHCPV6_OPT_IA_PD, &ia_na_len);
-	}
-
-	if (ia_na == NULL || ia_na_len < 12) {
-		return 0;
-	}
-
-	uint32_t iaid = 0;
-	memcpy(&iaid, ia_na, sizeof(iaid));
-	return ntohl(iaid);
-}
-
-static int dhcpv6_get_requested_pd_prefix(const struct dhcpv6_packet *packet, size_t len, struct in6_addr *prefix,
-										  int *prefix_len)
-{
-	uint16_t ia_pd_len = 0;
-	const uint8_t *ia_pd =
-		dhcpv6_find_option(packet->options, len - sizeof(struct dhcpv6_packet), DHCPV6_OPT_IA_PD, &ia_pd_len);
-
-	if (ia_pd == NULL || ia_pd_len < 12) {
-		return -1;
-	}
-
-	for (size_t offset = 12; offset + 4 <= ia_pd_len;) {
-		uint16_t code = 0;
-		uint16_t opt_len = 0;
-		const uint8_t *opt = ia_pd + offset;
-
-		memcpy(&code, opt, sizeof(code));
-		memcpy(&opt_len, opt + 2, sizeof(opt_len));
-		code = ntohs(code);
-		opt_len = ntohs(opt_len);
-		if (offset + 4 + opt_len > ia_pd_len) {
-			return -1;
-		}
-
-		if (code == DHCPV6_OPT_IA_PREFIX && opt_len >= 25) {
-			*prefix_len = opt[12];
-			if (*prefix_len <= 0 || *prefix_len > 128) {
-				return -1;
-			}
-			memcpy(prefix, opt + 13, sizeof(*prefix));
-			dhcpv6_clear_host_bits(prefix, *prefix_len);
-			return 0;
-		}
-
-		offset += 4 + opt_len;
-	}
-
-	return -1;
-}
-
-static int dhcpv6_server_id_matches(struct dhcp_server *srv, const uint8_t *server_id, uint16_t server_id_len)
-{
-	return server_id_len == srv->conf.server_duid_len &&
-		   memcmp(server_id, srv->conf.server_duid, (size_t)srv->conf.server_duid_len) == 0;
-}
-
-static int dhcp_handle_v6_solicit(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t len,
-								  const struct sockaddr_in6 *from, const uint8_t *client_id, uint16_t client_id_len)
-{
-	struct in6_addr addrs[DHCP_MAX_IPV6_PREFIXES];
-	struct in6_addr pd_prefix;
-	int addr_count = 0;
-	int pd_prefix_len = 0;
-	int pd_only = (srv->conf.ipv6_flags & DHCP_IPV6_F_PD) != 0 && (srv->conf.ipv6_flags & DHCP_IPV6_F_MANAGED) == 0;
-	uint32_t iaid = dhcpv6_get_iaid(packet, len);
-	struct in6_addr requested_pd_prefix;
-	int requested_pd_prefix_len = 0;
-	struct in6_addr *requested_pd = NULL;
-
-	if (dhcpv6_get_requested_pd_prefix(packet, len, &requested_pd_prefix, &requested_pd_prefix_len) == 0) {
-		requested_pd = &requested_pd_prefix;
-	}
-
-	if ((srv->conf.ipv6_flags & DHCP_IPV6_F_MANAGED) == 0 && !pd_only) {
-		tlog(TLOG_DEBUG, "Ignore DHCPv6 SOLICIT in SLAAC/stateless mode");
-		return 0;
-	}
-
-	if (srv->conf.ipv6_constructor && !srv->conf.ipv6_constructor_ready) {
-		tlog(TLOG_DEBUG, "Ignore DHCPv6 SOLICIT because constructor prefix is not ready");
-		return 0;
-	}
-
-	if (pd_only) {
-		if (dhcp_allocate_ipv6_pd(srv, client_id, client_id_len, iaid, requested_pd, requested_pd_prefix_len,
-								  &pd_prefix, &pd_prefix_len, 0) != 0) {
-			return 0;
-		}
-	} else {
-		addr_count = dhcp_allocate_ipv6_all(srv, client_id, client_id_len, iaid, addrs, DHCP_MAX_IPV6_PREFIXES, 0);
-	}
-
-	if (!pd_only && addr_count <= 0) {
-		return 0; // No IP available
-	}
-
-	char reply_buf[1024];
-	struct dhcpv6_packet *reply = (struct dhcpv6_packet *)reply_buf;
-	reply->msg_type = DHCPV6_ADVERTISE;
-	memcpy(reply->transaction_id, packet->transaction_id, 3);
-
-	uint8_t *opt = reply->options;
-	uint8_t *end = (uint8_t *)reply_buf + sizeof(reply_buf);
-
-	// Server ID (use MAC as DUID-LL)
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_SERVERID, (uint16_t)srv->conf.server_duid_len, srv->conf.server_duid);
-
-	// Client ID
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_CLIENTID, client_id_len, client_id);
-	opt = dhcpv6_add_requested_options(opt, end, srv, packet, len);
-
-	// Build response based on IPv6 mode
-	if (pd_only) {
-		opt = dhcpv6_build_ia_pd(opt, end, iaid, &pd_prefix, pd_prefix_len, srv->conf.lease_time);
-
-		char ip_str[INET6_ADDRSTRLEN];
-		inet_ntop(AF_INET6, &pd_prefix, ip_str, sizeof(ip_str));
-		tlog(TLOG_INFO, "Sent DHCPv6 ADVERTISE (PD) to client with prefix %s/%d", ip_str, pd_prefix_len);
-	} else {
-		// CENTRALIZED mode: send full address
-		opt = dhcpv6_build_ia_na_multi(opt, end, iaid, addrs, addr_count, srv->conf.lease_time);
-
-		char ip_str[INET6_ADDRSTRLEN];
-		inet_ntop(AF_INET6, &addrs[0], ip_str, sizeof(ip_str));
-		tlog(TLOG_INFO, "Sent DHCPv6 ADVERTISE (Centralized) to client for %d IP(s), primary %s", addr_count, ip_str);
-	}
-
-	if (opt == NULL) {
-		tlog(TLOG_WARN, "Drop DHCPv6 ADVERTISE because reply options exceed the buffer");
-		return -1;
-	}
-
-	size_t reply_len = opt - (uint8_t *)reply;
-	dhcp_send_v6_packet(srv, reply_buf, reply_len, from);
-
-	return 0;
-}
-
-static int dhcp_handle_v6_request(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t len,
-								  const struct sockaddr_in6 *from, const uint8_t *client_id, uint16_t client_id_len)
-{
-	struct in6_addr addrs[DHCP_MAX_IPV6_PREFIXES];
-	struct in6_addr pd_prefix;
-	int addr_count = 0;
-	int pd_prefix_len = 0;
-	int pd_only = (srv->conf.ipv6_flags & DHCP_IPV6_F_PD) != 0 && (srv->conf.ipv6_flags & DHCP_IPV6_F_MANAGED) == 0;
-	uint32_t iaid = dhcpv6_get_iaid(packet, len);
-	struct in6_addr requested_pd_prefix;
-	int requested_pd_prefix_len = 0;
-	struct in6_addr *requested_pd = NULL;
-
-	if (dhcpv6_get_requested_pd_prefix(packet, len, &requested_pd_prefix, &requested_pd_prefix_len) == 0) {
-		requested_pd = &requested_pd_prefix;
-	}
-
-	if ((srv->conf.ipv6_flags & DHCP_IPV6_F_MANAGED) == 0 && !pd_only) {
-		tlog(TLOG_DEBUG, "Ignore DHCPv6 address request in SLAAC/stateless mode");
-		return 0;
-	}
-
-	if (srv->conf.ipv6_constructor && !srv->conf.ipv6_constructor_ready) {
-		tlog(TLOG_DEBUG, "Ignore DHCPv6 REQUEST because constructor prefix is not ready");
-		return 0;
-	}
-
-	if (pd_only) {
-		if (dhcp_allocate_ipv6_pd(srv, client_id, client_id_len, iaid, requested_pd, requested_pd_prefix_len,
-								  &pd_prefix, &pd_prefix_len, 1) != 0) {
-			return 0;
-		}
-	} else {
-		addr_count = dhcp_allocate_ipv6_all(srv, client_id, client_id_len, iaid, addrs, DHCP_MAX_IPV6_PREFIXES, 1);
-	}
-
-	if (!pd_only && addr_count <= 0) {
-		return 0; // No IP available
-	}
-
-	char reply_buf[1024];
-	struct dhcpv6_packet *reply = (struct dhcpv6_packet *)reply_buf;
-	reply->msg_type = DHCPV6_REPLY;
-	memcpy(reply->transaction_id, packet->transaction_id, 3);
-
-	uint8_t *opt = reply->options;
-	uint8_t *end = (uint8_t *)reply_buf + sizeof(reply_buf);
-
-	// Server ID
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_SERVERID, (uint16_t)srv->conf.server_duid_len, srv->conf.server_duid);
-
-	// Client ID
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_CLIENTID, client_id_len, client_id);
-	opt = dhcpv6_add_requested_options(opt, end, srv, packet, len);
-
-	if (!pd_only) {
-		_set_client_name(srv, packet, len - sizeof(*packet), client_id, client_id_len, iaid);
-	}
-	/* the leases are on disk before the client is told to use them */
-	dhcp_leases_flush(srv);
-
-	if (pd_only) {
-		opt = dhcpv6_build_ia_pd(opt, end, iaid, &pd_prefix, pd_prefix_len, srv->conf.lease_time);
-		if (opt == NULL) {
-			tlog(TLOG_WARN, "Drop DHCPv6 REPLY because reply options exceed the buffer");
-			return -1;
-		}
-
-		size_t reply_len = opt - (uint8_t *)reply;
-		dhcp_send_v6_packet(srv, reply_buf, reply_len, from);
-
-		char prefix_str[INET6_ADDRSTRLEN];
-		inet_ntop(AF_INET6, &pd_prefix, prefix_str, sizeof(prefix_str));
-		tlog(TLOG_INFO, "Sent DHCPv6 REPLY (PD) to client with prefix %s/%d", prefix_str, pd_prefix_len);
-		return 0;
-	}
-
-	opt = dhcpv6_build_ia_na_multi(opt, end, iaid, addrs, addr_count, srv->conf.lease_time);
-	if (opt == NULL) {
-		tlog(TLOG_WARN, "Drop DHCPv6 REPLY because reply options exceed the buffer");
-		return -1;
-	}
-
-	size_t reply_len = opt - (uint8_t *)reply;
-	dhcp_send_v6_packet(srv, reply_buf, reply_len, from);
-
-	char ip_str[INET6_ADDRSTRLEN];
-	inet_ntop(AF_INET6, &addrs[0], ip_str, sizeof(ip_str));
-	tlog(TLOG_INFO, "Sent DHCPv6 REPLY to client for %d IP(s), primary %s", addr_count, ip_str);
-
-	return 0;
-}
-
-static int dhcp_handle_v6_confirm(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t len,
-								  const struct sockaddr_in6 *from, const uint8_t *client_id, uint16_t client_id_len)
-{
-	if (dhcpv6_confirm_addresses_on_link(srv, packet, len)) {
-		tlog(TLOG_INFO, "Sent DHCPv6 CONFIRM success reply");
-		return dhcpv6_send_status_reply(srv, packet, from, client_id, client_id_len, 0, "Success");
-	}
-
-	tlog(TLOG_INFO, "Sent DHCPv6 CONFIRM NotOnLink reply");
-	return dhcpv6_send_status_reply(srv, packet, from, client_id, client_id_len, 4, "Not on link");
-}
-
-static int dhcp_handle_v6_release(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t len,
-								  const struct sockaddr_in6 *from, const uint8_t *client_id, uint16_t client_id_len)
-{
-	// Find lease and remove it
-	uint32_t iaid = dhcpv6_get_iaid(packet, len);
-	struct dhcp_lease *lease = NULL;
-	int release_pd =
-		dhcpv6_find_option(packet->options, len - sizeof(struct dhcpv6_packet), DHCPV6_OPT_IA_PD, NULL) != NULL;
-
-	while ((lease = release_pd ? dhcp_find_v6_pd_lease(srv, client_id, client_id_len, iaid)
-							   : dhcp_find_v6_lease(srv, client_id, client_id_len, iaid)) != NULL) {
-		char ip_str[INET6_ADDRSTRLEN];
-		inet_ntop(AF_INET6, &lease->ipv6, ip_str, sizeof(ip_str));
-		tlog(TLOG_INFO, "Client released IPv6 %s%s", ip_str, lease->is_pd ? " prefix" : "");
-		dhcp_remove_lease(srv, lease);
-	}
-
-	char reply_buf[1024];
-	struct dhcpv6_packet *reply = (struct dhcpv6_packet *)reply_buf;
-	reply->msg_type = DHCPV6_REPLY;
-	memcpy(reply->transaction_id, packet->transaction_id, 3);
-
-	uint8_t *opt = reply->options;
-	uint8_t *end = (uint8_t *)reply_buf + sizeof(reply_buf);
-
-	// Server ID
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_SERVERID, (uint16_t)srv->conf.server_duid_len, srv->conf.server_duid);
-
-	// Client ID
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_CLIENTID, client_id_len, client_id);
-
-	// Status Code Success
-	uint16_t status_code = 0; // Success
-	char *status_msg = "Release success";
-	uint8_t status_data[64];
-	_put16(status_data, status_code);
-	strcpy((char *)(status_data + 2), status_msg);
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_STATUS_CODE, (uint16_t)(2 + strlen(status_msg)), status_data);
-	if (opt == NULL) {
-		tlog(TLOG_WARN, "Drop DHCPv6 RELEASE reply because reply options exceed the buffer");
-		return -1;
-	}
-
-	size_t reply_len = opt - (uint8_t *)reply;
-	dhcp_send_v6_packet(srv, reply_buf, reply_len, from);
-
-	return 0;
-}
-
-static int dhcp_handle_v6_information_request(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t len,
-											  const struct sockaddr_in6 *from, const uint8_t *client_id,
-											  uint16_t client_id_len)
-{
-	char reply_buf[1024];
-	struct dhcpv6_packet *reply = (struct dhcpv6_packet *)reply_buf;
-	reply->msg_type = DHCPV6_REPLY;
-	memcpy(reply->transaction_id, packet->transaction_id, 3);
-
-	uint8_t *opt = reply->options;
-	uint8_t *end = (uint8_t *)reply_buf + sizeof(reply_buf);
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_SERVERID, (uint16_t)srv->conf.server_duid_len, srv->conf.server_duid);
-	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_CLIENTID, client_id_len, client_id);
-
-	opt = dhcpv6_add_requested_options(opt, end, srv, packet, len);
-
-	if (opt == NULL) {
-		tlog(TLOG_WARN, "Drop DHCPv6 INFORMATION-REQUEST reply because reply options exceed the buffer");
-		return -1;
-	}
-
-	size_t reply_len = opt - (uint8_t *)reply;
-	dhcp_send_v6_packet(srv, reply_buf, reply_len, from);
-	tlog(TLOG_INFO, "Sent DHCPv6 INFORMATION-REQUEST reply to client");
-	return 0;
 }
 
 void dhcp_send_ra(struct dhcp_server *srv, const struct sockaddr_in6 *to)
@@ -970,12 +466,21 @@ void dhcp_send_ra(struct dhcp_server *srv, const struct sockaddr_in6 *to)
 
 /* RFC 4704: the first label of the name the client wants. */
 static void _set_client_name(struct dhcp_server *srv, const struct dhcpv6_packet *packet, size_t options_len,
-							 const uint8_t *duid, int duid_len, uint32_t iaid)
+							 const uint8_t *duid, int duid_len)
 {
 	uint16_t len = 0;
+	const uint8_t *ia = NULL;
+	uint16_t ia_len = 0;
+	uint32_t iaid = 0;
 	const uint8_t *fqdn = dhcpv6_find_option(packet->options, options_len, DHCPV6_OPT_CLIENT_FQDN, &len);
-	struct dhcp_lease *lease = dhcp_find_v6_lease(srv, duid, duid_len, iaid);
+	struct dhcp_lease *lease = NULL;
 	char name[DHCP_NAME_LEN] = {0};
+
+	ia = dhcpv6_find_option(packet->options, options_len, DHCPV6_OPT_IA_NA, &ia_len);
+	if (ia != NULL && ia_len >= 12) {
+		memcpy(&iaid, ia, sizeof(iaid));
+		lease = dhcpv6_find_lease(srv, 0, duid, duid_len, ntohl(iaid));
+	}
 
 	if (fqdn == NULL || len < 3 || lease == NULL || fqdn[1] > len - 2) {
 		return;
@@ -1005,6 +510,314 @@ static void _set_client_name(struct dhcp_server *srv, const struct dhcpv6_packet
 	dhcp_lease_set_name(srv, lease, name);
 }
 
+/* A request being answered. */
+struct dhcpv6_exchange {
+	struct dhcp_server *srv;
+	uint8_t type;
+	const uint8_t *duid;
+	int duid_len;
+	const struct sockaddr_in6 *from;
+};
+
+static uint8_t *_add_status(uint8_t *opt, uint8_t *end, uint16_t status)
+{
+	uint8_t data[2];
+
+	_put16(data, status);
+	return dhcpv6_add_option(opt, end, DHCPV6_OPT_STATUS_CODE, sizeof(data), data);
+}
+
+/* The next address or prefix the client put into its IA, 0 when there is none left. */
+static int _next_item(const uint8_t *ia, size_t ia_len, size_t *offset, int is_pd, struct in6_addr *addr,
+					  int *prefix_len)
+{
+	while (*offset + 4 <= ia_len) {
+		uint16_t code = _get16(ia + *offset);
+		size_t len = _get16(ia + *offset + 2);
+		const uint8_t *data = ia + *offset + 4;
+
+		if (len > ia_len - *offset - 4) {
+			return 0;
+		}
+		*offset += 4 + len;
+
+		if (!is_pd && code == DHCPV6_OPT_IAADDR && len >= 24) {
+			memcpy(addr, data, sizeof(*addr));
+			*prefix_len = 128;
+			return 1;
+		}
+		if (is_pd && code == DHCPV6_OPT_IA_PREFIX && len >= 25 && data[8] <= 128) {
+			*prefix_len = data[8];
+			memcpy(addr, data + 9, sizeof(*addr));
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+static uint8_t *_add_item(uint8_t *ptr, uint8_t *end, int is_pd, const struct in6_addr *addr, int prefix_len,
+						  uint32_t preferred, uint32_t valid)
+{
+	uint8_t data[25];
+
+	if (!is_pd) {
+		memcpy(data, addr, 16);
+		_put32(data + 16, preferred);
+		_put32(data + 20, valid);
+		return dhcpv6_add_option(ptr, end, DHCPV6_OPT_IAADDR, 24, data);
+	}
+
+	_put32(data, preferred);
+	_put32(data + 4, valid);
+	data[8] = (uint8_t)prefix_len;
+	memcpy(data + 9, addr, 16);
+	return dhcpv6_add_option(ptr, end, DHCPV6_OPT_IA_PREFIX, 25, data);
+}
+
+/*
+ * One IA of the reply: what the binding is worth on every prefix, or why there
+ * is none. Returns the new end of the reply.
+ */
+static uint8_t *_answer_ia(struct dhcpv6_exchange *x, uint8_t *opt, uint8_t *end, int is_pd, const uint8_t *ia,
+						   size_t ia_len)
+{
+	struct dhcp_server *srv = x->srv;
+	struct in6_addr current[DHCP_MAX_PREFIXES];
+	struct in6_addr item;
+	uint8_t body[1024];
+	uint8_t *ptr = body + 12;
+	uint8_t *body_end = body + sizeof(body);
+	struct dhcp_lease *lease = NULL;
+	uint32_t iaid = 0;
+	uint32_t shortest = UINT32_MAX;
+	size_t offset = 12;
+	int prefix_len = 0;
+	int count = 0;
+	uint16_t status = is_pd ? DHCPV6_STATUS_NO_PREFIX : DHCPV6_STATUS_NO_ADDRS;
+	int served = (srv->conf.ipv6_flags & (is_pd ? DHCP_IPV6_F_PD : DHCP_IPV6_F_MANAGED)) != 0;
+
+	memcpy(&iaid, ia, sizeof(iaid));
+	iaid = ntohl(iaid);
+	memset(body, 0, 12);
+	_put32(body, iaid);
+
+	lease = dhcpv6_find_lease(srv, is_pd, x->duid, x->duid_len, iaid);
+	if (x->type == DHCPV6_RELEASE || x->type == DHCPV6_DECLINE) {
+		if (lease != NULL) {
+			if (x->type == DHCPV6_RELEASE || is_pd) {
+				dhcp_remove_lease(srv, lease);
+			} else {
+				dhcpv6_decline(srv, lease);
+			}
+			return opt;
+		}
+		status = DHCPV6_STATUS_NO_BINDING;
+		goto errout;
+	}
+
+	/* RFC 8415 18.3.4: a renewal does not create a binding */
+	if (x->type == DHCPV6_RENEW && lease == NULL) {
+		status = DHCPV6_STATUS_NO_BINDING;
+		goto errout;
+	}
+
+	if (x->type == DHCPV6_REQUEST) {
+		while (_next_item(ia, ia_len, &offset, is_pd, &item, &prefix_len)) {
+			if (!IN6_IS_ADDR_UNSPECIFIED(&item) && !dhcpv6_on_link(srv, &item) && !is_pd) {
+				status = DHCPV6_STATUS_NOT_ON_LINK;
+				goto errout;
+			}
+		}
+	}
+
+	if (served) {
+		struct in6_addr hint = {0};
+		int hint_len = 0;
+		offset = 12;
+		if (is_pd && !_next_item(ia, ia_len, &offset, is_pd, &hint, &hint_len)) {
+			hint_len = 0;
+		}
+		lease = dhcpv6_assign(srv, is_pd, x->duid, x->duid_len, iaid, &hint, hint_len, x->type != DHCPV6_SOLICIT);
+	}
+	if (lease == NULL || !served) {
+		goto errout;
+	}
+
+	for (int i = 0; i < srv->prefix_count; i++) {
+		struct dhcp_prefix *prefix = &srv->prefixes[i];
+		uint32_t preferred = dhcp_prefix_preferred(srv, prefix);
+
+		if (preferred == 0) {
+			continue;
+		}
+		if (!is_pd) {
+			dhcpv6_address(&current[count], &prefix->prefix, lease->suffix);
+		} else if (dhcpv6_delegated(&current[count], prefix, lease) != 0) {
+			continue;
+		}
+		ptr = _add_item(ptr, body_end, is_pd, &current[count], lease->prefix_len, preferred,
+						dhcp_prefix_valid(srv, prefix));
+		shortest = preferred < shortest ? preferred : shortest;
+		count++;
+	}
+
+	if (count == 0) {
+		ptr = body + 12;
+		goto errout;
+	}
+
+	if (is_pd && x->type != DHCPV6_SOLICIT) {
+		lease->router = x->from->sin6_addr;
+		srv->routes_dirty = 1;
+	}
+
+	/* what the client still holds and no longer fits gets lifetime 0, as after a prefix change */
+	offset = 12;
+	while ((x->type == DHCPV6_RENEW || x->type == DHCPV6_REBIND) &&
+		   _next_item(ia, ia_len, &offset, is_pd, &item, &prefix_len)) {
+		int i = 0;
+		while (i < count && !IN6_ARE_ADDR_EQUAL(&current[i], &item)) {
+			i++;
+		}
+		if (i == count) {
+			ptr = _add_item(ptr, body_end, is_pd, &item, prefix_len, 0, 0);
+		}
+	}
+
+	_put32(body + 4, shortest / 2 > 0 ? shortest / 2 : 1);
+	_put32(body + 8, shortest / 10 * 8 > 0 ? shortest / 10 * 8 : 1);
+	goto out;
+
+errout:
+	ptr = _add_status(ptr, body_end, status);
+
+out:
+	if (ptr == NULL) {
+		return NULL;
+	}
+	return dhcpv6_add_option(opt, end, is_pd ? DHCPV6_OPT_IA_PD : DHCPV6_OPT_IA_NA, (uint16_t)(ptr - body), body);
+}
+
+/* RFC 8415 18.3.3: -1 when there is nothing to judge, else 1 when every address fits the link. */
+static int _confirm(struct dhcp_server *srv, const uint8_t *options, size_t len)
+{
+	int result = -1;
+	int prefixes = 0;
+
+	for (int i = 0; i < srv->prefix_count; i++) {
+		prefixes += dhcp_prefix_preferred(srv, &srv->prefixes[i]) != 0;
+	}
+	if (prefixes == 0) {
+		return -1;
+	}
+
+	for (size_t offset = 0; offset + 4 <= len;) {
+		uint16_t code = _get16(options + offset);
+		size_t opt_len = _get16(options + offset + 2);
+		const uint8_t *data = options + offset + 4;
+		struct in6_addr addr;
+		size_t item = 12;
+		int prefix_len = 0;
+
+		if (opt_len > len - offset - 4) {
+			break;
+		}
+		offset += 4 + opt_len;
+
+		while (code == DHCPV6_OPT_IA_NA && _next_item(data, opt_len, &item, 0, &addr, &prefix_len)) {
+			if (!dhcpv6_on_link(srv, &addr)) {
+				return 0;
+			}
+			result = 1;
+		}
+	}
+
+	return result;
+}
+
+static void _answer(struct dhcpv6_exchange *x, const struct dhcpv6_packet *packet, size_t len)
+{
+	struct dhcp_server *srv = x->srv;
+	const uint8_t *options = packet->options;
+	size_t options_len = len - sizeof(*packet);
+	uint8_t buf[1232];
+	struct dhcpv6_packet *reply = (struct dhcpv6_packet *)buf;
+	uint8_t *end = buf + sizeof(buf);
+	uint8_t *opt = reply->options;
+	int ias = 0;
+
+	reply->msg_type = x->type == DHCPV6_SOLICIT ? DHCPV6_ADVERTISE : DHCPV6_REPLY;
+	memcpy(reply->transaction_id, packet->transaction_id, sizeof(reply->transaction_id));
+	opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_SERVERID, (uint16_t)srv->conf.server_duid_len, srv->conf.server_duid);
+	if (x->duid != NULL) {
+		opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_CLIENTID, (uint16_t)x->duid_len, x->duid);
+	}
+
+	if (x->type == DHCPV6_CONFIRM) {
+		int on_link = _confirm(srv, options, options_len);
+		if (on_link < 0) {
+			return;
+		}
+		opt = _add_status(opt, end, on_link ? DHCPV6_STATUS_SUCCESS : DHCPV6_STATUS_NOT_ON_LINK);
+	} else if (x->type == DHCPV6_INFORMATION_REQUEST) {
+		opt = dhcpv6_add_requested_options(opt, end, srv, packet, len);
+	} else {
+		/* without DHCPv6 addresses or delegation the advertisements alone configure hosts */
+		if ((srv->conf.ipv6_flags & (DHCP_IPV6_F_MANAGED | DHCP_IPV6_F_PD)) == 0) {
+			return;
+		}
+
+		for (size_t offset = 0; offset + 4 <= options_len && ias < DHCPV6_MAX_IAS;) {
+			uint16_t code = _get16(options + offset);
+			size_t opt_len = _get16(options + offset + 2);
+			const uint8_t *data = options + offset + 4;
+
+			if (opt_len > options_len - offset - 4) {
+				break;
+			}
+			offset += 4 + opt_len;
+			if ((code == DHCPV6_OPT_IA_NA || code == DHCPV6_OPT_IA_PD) && opt_len >= 12) {
+				opt = _answer_ia(x, opt, end, code == DHCPV6_OPT_IA_PD, data, opt_len);
+				ias++;
+			}
+		}
+
+		if (ias == 0) {
+			return;
+		}
+
+		if (x->type == DHCPV6_RELEASE || x->type == DHCPV6_DECLINE) {
+			opt = _add_status(opt, end, DHCPV6_STATUS_SUCCESS);
+		} else {
+			if (x->type != DHCPV6_SOLICIT) {
+				_set_client_name(srv, packet, options_len, x->duid, x->duid_len);
+			}
+			opt = dhcpv6_add_requested_options(opt, end, srv, packet, len);
+		}
+	}
+
+	if (opt == NULL) {
+		tlog(TLOG_WARN, "dhcp: DHCPv6 reply does not fit, dropped");
+		return;
+	}
+
+	/* the leases are on disk and their routes set before the client is told to use them */
+	if (x->type != DHCPV6_SOLICIT) {
+		dhcp_leases_flush(srv);
+		if (srv->routes_dirty) {
+			dhcp_routes_sync(srv);
+		}
+	}
+	dhcp_send_v6_packet(srv, buf, (size_t)(opt - buf), x->from);
+}
+
+static int dhcpv6_server_id_matches(struct dhcp_server *srv, const uint8_t *server_id, uint16_t server_id_len)
+{
+	return server_id_len == srv->conf.server_duid_len &&
+		   memcmp(server_id, srv->conf.server_duid, (size_t)srv->conf.server_duid_len) == 0;
+}
+
 void dhcp_handle_v6_packet(struct dhcp_server *srv, const void *buf, size_t len, const struct sockaddr_in6 *from)
 {
 	const struct dhcpv6_packet *packet = buf;
@@ -1013,6 +826,7 @@ void dhcp_handle_v6_packet(struct dhcp_server *srv, const void *buf, size_t len,
 	uint16_t client_id_len = 0;
 	uint16_t server_id_len = 0;
 	size_t options_len = 0;
+	struct dhcpv6_exchange x = {0};
 
 	/* only clients on this link, relays are not supported */
 	if (len < sizeof(*packet) || !IN6_IS_ADDR_LINKLOCAL(&from->sin6_addr)) {
@@ -1022,7 +836,9 @@ void dhcp_handle_v6_packet(struct dhcp_server *srv, const void *buf, size_t len,
 
 	client_id = dhcpv6_find_option(packet->options, options_len, DHCPV6_OPT_CLIENTID, &client_id_len);
 	server_id = dhcpv6_find_option(packet->options, options_len, DHCPV6_OPT_SERVERID, &server_id_len);
-	if (client_id == NULL || client_id_len == 0 || client_id_len > DHCP_DUID_LEN) {
+	/* only an information request may come without a client identifier */
+	if (client_id_len > DHCP_DUID_LEN ||
+		((client_id == NULL || client_id_len == 0) && packet->msg_type != DHCPV6_INFORMATION_REQUEST)) {
 		return;
 	}
 
@@ -1048,23 +864,22 @@ void dhcp_handle_v6_packet(struct dhcp_server *srv, const void *buf, size_t len,
 
 	switch (packet->msg_type) {
 	case DHCPV6_SOLICIT:
-		dhcp_handle_v6_solicit(srv, packet, len, from, client_id, client_id_len);
-		break;
-	case DHCPV6_CONFIRM:
-		dhcp_handle_v6_confirm(srv, packet, len, from, client_id, client_id_len);
-		break;
 	case DHCPV6_REQUEST:
+	case DHCPV6_CONFIRM:
 	case DHCPV6_RENEW:
 	case DHCPV6_REBIND:
-		dhcp_handle_v6_request(srv, packet, len, from, client_id, client_id_len);
-		break;
-	case DHCPV6_INFORMATION_REQUEST:
-		dhcp_handle_v6_information_request(srv, packet, len, from, client_id, client_id_len);
-		break;
 	case DHCPV6_RELEASE:
-		dhcp_handle_v6_release(srv, packet, len, from, client_id, client_id_len);
+	case DHCPV6_DECLINE:
+	case DHCPV6_INFORMATION_REQUEST:
 		break;
 	default:
-		break;
+		return;
 	}
+
+	x.srv = srv;
+	x.type = packet->msg_type;
+	x.duid = client_id;
+	x.duid_len = client_id_len;
+	x.from = from;
+	_answer(&x, packet, len);
 }

@@ -40,7 +40,7 @@
 
 #define DHCP_RA_INTERVAL 300
 #define DHCP_OPEN_RETRY 5
-#define DHCP_CONSTRUCTOR_REFRESH 60
+#define DHCP_PREFIX_REFRESH 10
 
 static struct dhcp_server server;
 static struct dhcp_settings settings;
@@ -328,15 +328,13 @@ static int _open(struct dhcp_server *srv, char *err, size_t err_len)
 			goto errout;
 		}
 
-		if (srv->conf.ipv6_constructor) {
-			struct sockaddr_nl groups = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV6_IFADDR};
-			what = "netlink socket";
-			srv->netlink_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
-			if (srv->netlink_fd < 0 || bind(srv->netlink_fd, (struct sockaddr *)&groups, sizeof(groups)) != 0) {
-				goto errout;
-			}
-			dhcp_refresh_ipv6_constructor(srv);
+		struct sockaddr_nl groups = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE};
+		what = "netlink socket";
+		srv->netlink_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+		if (srv->netlink_fd < 0 || bind(srv->netlink_fd, (struct sockaddr *)&groups, sizeof(groups)) != 0) {
+			goto errout;
 		}
+		dhcp_prefixes_refresh(srv);
 	}
 
 	tlog(TLOG_INFO, "dhcp: serving %s%s%s", srv->conf.ifname, srv->conf.enable_ip4 ? " DHCPv4" : "",
@@ -431,10 +429,12 @@ static void _receive_netlink(struct dhcp_server *srv)
 {
 	char buf[4096];
 
-	/* any address change: read the prefixes again */
+	/* any address or route change: read the prefixes again */
 	while (recv(srv->netlink_fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
 	}
-	dhcp_ipv6_prefix_changed(srv);
+	if (dhcp_prefixes_refresh(srv)) {
+		dhcp_send_ra(srv, NULL);
+	}
 }
 
 /*
@@ -549,9 +549,13 @@ static void *_thread(void *arg)
 		}
 
 		dhcp_leases_prune(srv, now);
-		if (srv->netlink_fd >= 0 && llabs((long long)(now - last_refresh)) >= DHCP_CONSTRUCTOR_REFRESH) {
+		/* deprecated prefixes run out without an event */
+		if (srv->netlink_fd >= 0 && llabs((long long)(now - last_refresh)) >= DHCP_PREFIX_REFRESH) {
 			last_refresh = now;
-			dhcp_ipv6_prefix_changed(srv);
+			_receive_netlink(srv);
+		}
+		if (srv->routes_dirty && srv->netlink_fd >= 0) {
+			dhcp_routes_sync(srv);
 		}
 		if (srv->ra_sock >= 0 && llabs((long long)(now - srv->last_ra_time)) >= DHCP_RA_INTERVAL) {
 			dhcp_send_ra(srv, NULL);
@@ -562,7 +566,7 @@ static void *_thread(void *arg)
 	return NULL;
 }
 
-static void _stop(void)
+static void _stop(int drop_routes)
 {
 	uint64_t wake = 1;
 
@@ -575,6 +579,11 @@ static void _stop(void)
 
 		if (server.leases_changed || server.leases_touched) {
 			dhcp_leases_save(&server);
+		}
+		/* without prefixes no delegation is wanted: its routes go */
+		if (drop_routes && server.netlink_fd >= 0) {
+			server.prefix_count = 0;
+			dhcp_routes_sync(&server);
 		}
 		close(server.event_fd);
 		_close_sockets(&server);
@@ -609,7 +618,10 @@ static int _start(struct dhcp_conf *conf)
 	server.clock_offset = _clock_offset();
 	/* after the constructor prefixes are known, which decide whether a v6 lease still fits */
 	dhcp_leases_load(&server);
-	server.leases_changed = 0;
+	server.leases_loaded = 1;
+	if (server.netlink_fd >= 0) {
+		dhcp_routes_sync(&server);
+	}
 
 	if (pthread_create(&thread, NULL, _thread, &server) != 0) {
 		goto errout;
@@ -653,7 +665,8 @@ int dhcp_service_apply(const struct dhcp_settings *wanted, char *err, size_t err
 		return -1;
 	}
 
-	_stop();
+	_stop(!conf.enable || !conf.enable_ip6 || (conf.ipv6_flags & DHCP_IPV6_F_PD) == 0 ||
+		  strcmp(conf.ifname, server.conf.ifname) != 0);
 	dhcp_settings_free(&settings);
 	settings = copy;
 
@@ -691,7 +704,8 @@ int dns_plugin_init(struct dns_plugin *plugin)
 
 int dns_plugin_exit(struct dns_plugin *plugin)
 {
-	_stop();
+	/* routes stay, the leases they belong to are kept */
+	_stop(0);
 	dhcp_settings_free(&settings);
 	return 0;
 }
