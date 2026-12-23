@@ -726,7 +726,8 @@ static int _set_ipv6_static_pd(struct dhcp_conf *conf, char *value)
 	struct dhcp_static_pd *pd = NULL;
 
 	if (num != 3 || conf->static6_count >= DHCP_MAX_STATIC || _parse_iaid(fields[1], &item.iaid) != 0 ||
-		_parse_prefix6(fields[2], &item.prefix, &item.prefix_len) != 0) {
+		_parse_prefix6(fields[2], &item.prefix, &item.prefix_len) != 0 || item.prefix_len <= 32 ||
+		item.prefix_len > 64) {
 		return -1;
 	}
 

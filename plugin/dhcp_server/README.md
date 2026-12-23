@@ -68,7 +68,7 @@ in smartdns.conf are ignored.
 | ipv6.domain-search | domain,... | none |
 | ipv6.static-lease | mac,address[,name]; ... | none |
 | ipv6.static-lease-duid | duid,iaid in hex,address[,name]; ... | none |
-| ipv6.static-pd | duid,iaid in hex,prefix/len; ... | none |
+| ipv6.static-pd | duid,iaid in hex,prefix/len (/33 to /64); ... | none |
 | ipv6.pd-prefix-len | 33-64, the longest prefix delegated and the default | 62 |
 | ipv6.ra-mtu | 1280-65535 | none |
 | ipv6.server-duid | hex with colons | that of the lease file, else DUID-LL of the interface |

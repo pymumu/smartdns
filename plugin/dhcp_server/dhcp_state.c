@@ -314,6 +314,20 @@ static void _load_v4(struct dhcp_server *srv, time_t expires, const char *mac, u
 	dhcp_clean_name(lease->hostname, sizeof(lease->hostname), name, strcmp(name, "*") == 0 ? 0 : strlen(name));
 }
 
+/* Only while there is no IPv6 lease of our own. */
+static void _import_odhcpd(struct dhcp_server *srv)
+{
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		if (lease->is_ipv6) {
+			return;
+		}
+	}
+
+	if (srv->conf.enable_ip6 && srv->conf.odhcpd_lease_file[0] != '\0') {
+		dhcpv6_import_odhcpd(srv, srv->conf.odhcpd_lease_file);
+	}
+}
+
 void dhcp_leases_load(struct dhcp_server *srv)
 {
 	char line[1600];
@@ -324,7 +338,7 @@ void dhcp_leases_load(struct dhcp_server *srv)
 		if (errno != ENOENT) {
 			tlog(TLOG_ERROR, "dhcp: read lease file %s failed: %s", srv->conf.lease_file, strerror(errno));
 		}
-		goto import;
+		goto takeover;
 	}
 
 	while (fgets(line, sizeof(line), fp) != NULL) {
@@ -379,17 +393,8 @@ void dhcp_leases_load(struct dhcp_server *srv)
 
 	fclose(fp);
 
-import:
-	for (struct dhcp_lease *lease = srv->leases;
-lease != NULL; lease = lease->next)
-{
-	if (lease->is_ipv6) {
-		return;
-	}
-}
-if (srv->conf.enable_ip6 && srv->conf.odhcpd_lease_file[0] != '\0') {
-	dhcpv6_import_odhcpd(srv, srv->conf.odhcpd_lease_file);
-}
+takeover:
+	_import_odhcpd(srv);
 }
 
 static int _same_hwaddr(const struct dhcp_lease *lease, const struct dhcp_client *client)

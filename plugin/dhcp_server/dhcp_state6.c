@@ -591,36 +591,8 @@ static int _pick_suffix(struct dhcp_server *srv, const uint8_t *duid, int duid_l
 	return -1;
 }
 
-static int _subnet_free(struct dhcp_server *srv, uint32_t subnet, uint32_t size, const struct dhcp_lease *self)
-{
-	time_t now = time(NULL);
-
-	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
-		if (lease != self && lease->is_pd && lease->prefix_len > 32 && (lease->expires == 0 || lease->expires > now)) {
-			uint64_t other = 1ULL << (64 - lease->prefix_len);
-			if (subnet < lease->subnet + other && lease->subnet < (uint64_t)subnet + size) {
-				return 0;
-			}
-		}
-	}
-
-	for (struct dhcp_static_pd *fixed = srv->conf.static_pds; fixed != NULL; fixed = fixed->next) {
-		uint64_t other = 1ULL << (64 - fixed->prefix_len);
-		uint32_t id = _subnet_of(&fixed->prefix) & (uint32_t)(srv->pd_space - 1);
-		if (subnet < id + other && id < (uint64_t)subnet + size) {
-			return 0;
-		}
-	}
-
-	return 1;
-}
-
-/*
- * Subnet id and length of a new delegation: the hint of the client when it is
- * free, else the first free block of the requested size, else of a smaller one.
- * The first block is left for the link itself.
- */
-static int _pick_subnet(struct dhcp_server *srv, struct dhcp_lease *lease, const struct in6_addr *hint, int length)
+/* Length of the longest usable parent of delegations, 0 when there is none. */
+static int _pd_parent(struct dhcp_server *srv)
 {
 	int parent = 0;
 
@@ -631,9 +603,67 @@ static int _pick_subnet(struct dhcp_server *srv, struct dhcp_lease *lease, const
 		}
 	}
 	if (parent <= 32) {
+		return 0;
+	}
+
+	srv->pd_space = 1ULL << (64 - parent);
+	return parent;
+}
+
+/* subnet is an id within pd_space; the ids of leases and reservations carry the bits above it. */
+static int _subnet_free(struct dhcp_server *srv, uint32_t subnet, uint32_t size, const struct dhcp_lease *self)
+{
+	uint32_t mask = (uint32_t)(srv->pd_space - 1);
+	time_t now = time(NULL);
+
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		if (lease != self && lease->is_pd && lease->prefix_len > 32 && (lease->expires == 0 || lease->expires > now)) {
+			uint64_t other = 1ULL << (64 - lease->prefix_len);
+			uint32_t id = lease->subnet & mask;
+			if (subnet < id + other && id < (uint64_t)subnet + size) {
+				return 0;
+			}
+		}
+	}
+
+	for (struct dhcp_static_pd *fixed = srv->conf.static_pds; fixed != NULL; fixed = fixed->next) {
+		uint64_t other = 1ULL << (64 - fixed->prefix_len);
+		uint32_t id = _subnet_of(&fixed->prefix) & mask;
+		if (subnet < id + other && id < (uint64_t)subnet + size) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+/* A smaller parent prefix can fold two delegations into one block, or one into the link itself. */
+static int _delegation_fits(struct dhcp_server *srv, const struct dhcp_lease *lease)
+{
+	int parent = _pd_parent(srv);
+	uint32_t subnet = 0;
+
+	if (parent == 0) {
+		return 1;
+	}
+
+	subnet = lease->subnet & (uint32_t)(srv->pd_space - 1);
+	return lease->prefix_len > parent && subnet != 0 &&
+		   _subnet_free(srv, subnet, 1U << (64 - lease->prefix_len), lease);
+}
+
+/*
+ * Subnet id and length of a new delegation: the hint of the client when it is
+ * free, else the first free block of the requested size, else of a smaller one.
+ * The first block is left for the link itself.
+ */
+static int _pick_subnet(struct dhcp_server *srv, struct dhcp_lease *lease, const struct in6_addr *hint, int length)
+{
+	int parent = _pd_parent(srv);
+
+	if (parent == 0) {
 		return -1;
 	}
-	srv->pd_space = 1ULL << (64 - parent);
 
 	if (length <= 0 || length < srv->conf.ipv6_pd_prefix_len) {
 		length = srv->conf.ipv6_pd_prefix_len;
@@ -672,22 +702,22 @@ struct dhcp_lease *dhcpv6_assign(struct dhcp_server *srv, int is_pd, const uint8
 {
 	struct dhcp_lease *lease = dhcpv6_find_lease(srv, is_pd, duid, duid_len, iaid);
 	struct dhcp_static_lease6 *fixed = is_pd ? NULL : _static_of_client(srv, duid, duid_len, iaid);
+	struct dhcp_static_pd *fixed_pd = is_pd ? srv->conf.static_pds : NULL;
 
-	if (lease != NULL && fixed != NULL && lease->suffix != dhcpv6_suffix(&fixed->addr)) {
+	while (fixed_pd != NULL && (fixed_pd->duid_len != duid_len || fixed_pd->iaid != iaid ||
+								memcmp(fixed_pd->duid, duid, (size_t)duid_len) != 0)) {
+		fixed_pd = fixed_pd->next;
+	}
+
+	if (lease != NULL && ((fixed != NULL && lease->suffix != dhcpv6_suffix(&fixed->addr)) ||
+						  (fixed_pd != NULL && (lease->subnet != _subnet_of(&fixed_pd->prefix) ||
+												lease->prefix_len != fixed_pd->prefix_len)) ||
+						  (is_pd && fixed_pd == NULL && !_delegation_fits(srv, lease)))) {
 		dhcp_remove_lease(srv, lease);
 		lease = NULL;
 	}
 
 	if (lease == NULL) {
-		struct dhcp_static_pd *fixed_pd = NULL;
-
-		for (fixed_pd = is_pd ? srv->conf.static_pds : NULL; fixed_pd != NULL; fixed_pd = fixed_pd->next) {
-			if (fixed_pd->duid_len == duid_len && fixed_pd->iaid == iaid &&
-				memcmp(fixed_pd->duid, duid, (size_t)duid_len) == 0) {
-				break;
-			}
-		}
-
 		if (fixed != NULL) {
 			struct dhcp_lease *holder = _lease_of_suffix(srv, dhcpv6_suffix(&fixed->addr));
 			/* the same machine with another interface takes its reservation along */

@@ -986,6 +986,33 @@ TEST_F(DHCP, v6_delegated_prefixes_have_routes)
 	EXPECT_TRUE(WaitFor([&] { return !Sh(routes + prefix); }));
 }
 
+TEST_F(DHCP, v6_delegated_prefixes_never_overlap)
+{
+	ASSERT_TRUE(Sh("ip -6 addr add fd69:0:12:ff00::1/56 dev " + lan.server_if + " nodad"));
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	Bytes other = DUID;
+	other.back() = 9;
+
+	/* a lease read from the file keeps its block */
+	EXPECT_EQ(Ask(client, 3, DUID, true, "fd69:0:12:ff14::/62").Current(), "fd69:0:12:ff14::/62");
+	server.Stop(false);
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	EXPECT_EQ(Ask(client, 3, other, true, "fd69:0:12:ff14::/62").Current(), "fd69:0:12:ff04::/62");
+	EXPECT_EQ(Ask(client, 5, other, true, "fd69:0:12:ff04::/62").Current(), "fd69:0:12:ff04::/62");
+
+	/* both ids are the same block of a smaller parent */
+	ASSERT_TRUE(Sh("ip -6 addr add fd6a::1/60 dev " + lan.server_if +
+				   " nodad && ip -6 addr del fd69:0:12:ff00::1/56 dev " + lan.server_if));
+	usleep(500000);
+	std::string first = Ask(client, 5, DUID, true, "fd69:0:12:ff14::/62").Current();
+	std::string second = Ask(client, 5, other, true, "fd69:0:12:ff04::/62").Current();
+	EXPECT_EQ(first.rfind("fd6a:", 0), 0u) << first;
+	EXPECT_EQ(second.rfind("fd6a:", 0), 0u) << second;
+	EXPECT_NE(first, second);
+}
+
 TEST_F(DHCP, v6_renew_of_an_unknown_binding_and_confirm)
 {
 	ASSERT_TRUE(server.Start(Config(MANAGED)));
