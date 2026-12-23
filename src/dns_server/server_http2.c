@@ -85,9 +85,17 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 	uint8_t buf[DNS_IN_PACKSIZE];
 	int len = 0;
 
-	const char *method = http2_stream_get_method(stream);
-	if (method == NULL || !http2_stream_is_remote_end(stream)) {
+	if (!http2_stream_is_remote_end(stream)) {
 		return;
+	}
+
+	const char *method = http2_stream_get_method(stream);
+	if (method == NULL) {
+		/* Drain any buffered body to mark stream as read-handled before closing. */
+		while (http2_stream_read_body(stream, buf, sizeof(buf)) > 0) {
+		}
+		_dns_server_http2_send_response(stream, 400, "text/plain", "Bad Request", 11);
+		goto close_out;
 	}
 
 	if (strcasecmp(method, "POST") == 0) {
@@ -166,6 +174,8 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 			goto close_out;
 		}
 	} else {
+		while (http2_stream_read_body(stream, buf, sizeof(buf)) > 0) {
+		}
 		_dns_server_http2_send_response(stream, 405, "text/plain", "Method Not Allowed", 18);
 		goto close_out;
 	}

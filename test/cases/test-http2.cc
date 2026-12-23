@@ -1534,6 +1534,71 @@ log-level error
 	EXPECT_FALSE(response.empty());
 }
 
+TEST(HTTP2, DownstreamDohServerMissingMethodEndStreamDoesNotSpin)
+{
+	Defer
+	{
+		unlink("/tmp/smartdns-cert.pem");
+		unlink("/tmp/smartdns-key.pem");
+	};
+
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
+address /example.com/1.2.3.4
+log-level error
+)"""));
+
+	usleep(200000);
+
+	SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
+	ASSERT_NE(ssl_ctx, nullptr);
+	static const unsigned char alpn[] = {2, 'h', '2'};
+	ASSERT_EQ(SSL_CTX_set_alpn_protos(ssl_ctx, alpn, sizeof(alpn)), 0);
+
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	ASSERT_GE(fd, 0);
+	struct sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(60053);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	ASSERT_EQ(connect(fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
+
+	SSL *ssl = SSL_new(ssl_ctx);
+	ASSERT_NE(ssl, nullptr);
+	ASSERT_EQ(SSL_set_fd(ssl, fd), 1);
+	ASSERT_EQ(SSL_connect(ssl), 1);
+
+	/* 52 bytes: HTTP/2 preface + empty SETTINGS + HEADERS(END_STREAM|END_HEADERS, stream 1, x-test: 1, no :method) */
+	static const uint8_t trigger[] = {
+		'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2', '.', '0', '\r', '\n', '\r', '\n', 'S', 'M', '\r', '\n', '\r', '\n',
+		0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x0a, 0x01, 0x05, 0x00, 0x00, 0x00, 0x01,
+		0x00, 0x06, 'x', '-', 't', 'e', 's', 't', 0x01, '1',
+	};
+	ASSERT_EQ(SSL_write(ssl, trigger, sizeof(trigger)), (int)sizeof(trigger));
+
+	SSL_shutdown(ssl);
+	SSL_free(ssl);
+	close(fd);
+	SSL_CTX_free(ssl_ctx);
+
+	struct timespec cpu_start = {}, cpu_end = {};
+	ASSERT_EQ(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_start), 0);
+	usleep(300000);
+	ASSERT_EQ(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_end), 0);
+
+	double cpu_ms = (cpu_end.tv_sec - cpu_start.tv_sec) * 1000.0 +
+					(cpu_end.tv_nsec - cpu_start.tv_nsec) / 1000000.0;
+	EXPECT_LT(cpu_ms, 100.0);
+
+	HTTP2DoHClient client;
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60053)) << client.LastError();
+	std::vector<uint8_t> good_query = BuildDnsQuery("example.com", 0x2003);
+	std::vector<uint8_t> good_response;
+	ASSERT_TRUE(client.Query(good_query, &good_response)) << client.LastError();
+	EXPECT_TRUE(DnsResponseIsReply(good_response));
+}
+
 TEST(HTTP2, DownstreamDohServerBoundsReceivedAndDecompressedBody)
 {
 	smartdns::Server server;
