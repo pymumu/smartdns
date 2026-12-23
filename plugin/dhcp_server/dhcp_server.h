@@ -51,6 +51,8 @@
 #define DHCP_PING_CACHE_TIME 30
 #define DHCP_PING_MAX 6
 #define DHCP_PING_WAIT_MS 1000
+/* a change of the wall clock by more than this many seconds is a jump */
+#define DHCP_CLOCK_JUMP 5
 
 #define DHCP_PORT_SERVER 67
 #define DHCP_PORT_CLIENT 68
@@ -221,6 +223,7 @@ struct dhcp_lease {
 	uint8_t duid[DHCP_DUID_LEN];
 	int duid_len;
 	time_t expires; /* 0: never */
+	int loaded;     /* expires is the stamp of an earlier run, read from the lease file */
 	char hostname[DHCP_NAME_LEN];
 	struct dhcp_lease *next;
 };
@@ -247,6 +250,8 @@ struct dhcp_server {
 	int netlink_fd;
 	int event_fd;
 	int ifindex;
+	uint32_t server_mask;
+	int64_t clock_offset; /* wall clock minus monotonic clock */
 	time_t last_ra_time;
 };
 
@@ -256,6 +261,8 @@ void dhcp_leases_save(struct dhcp_server *srv);
 void dhcp_leases_flush(struct dhcp_server *srv);
 void dhcp_leases_prune(struct dhcp_server *srv, time_t now);
 void dhcp_leases_free(struct dhcp_server *srv);
+/* Keeps the remaining time of what this process granted when the wall clock is set. */
+void dhcp_leases_clock_jump(struct dhcp_server *srv, time_t delta);
 struct dhcp_lease *dhcp_lease_new(struct dhcp_server *srv, int is_ipv6);
 void dhcp_remove_lease(struct dhcp_server *srv, struct dhcp_lease *lease);
 void dhcp_lease_set_name(struct dhcp_server *srv, struct dhcp_lease *lease, const char *name);

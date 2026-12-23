@@ -108,6 +108,30 @@ void dhcp_leases_prune(struct dhcp_server *srv, time_t now)
 	}
 }
 
+/*
+ * The wall clock was set while running, typically by NTP on a router without
+ * RTC. Leases granted by this process keep their remaining time. Stamps read
+ * from the lease file are wall time of an earlier run: they are not measured
+ * against this clock, shifting them by years would keep them forever.
+ */
+void dhcp_leases_clock_jump(struct dhcp_server *srv, time_t delta)
+{
+	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		if (lease->expires != 0 && !lease->loaded) {
+			lease->expires += delta;
+			srv->leases_changed = 1;
+		}
+	}
+	for (int i = 0; i < DHCP_PING_MAX; i++) {
+		srv->pings[i].time += srv->pings[i].time != 0 ? delta : 0;
+	}
+	for (int i = 0; i < srv->conf.static_count; i++) {
+		srv->conf.statics[i].declined += srv->conf.statics[i].declined != 0 ? delta : 0;
+	}
+	srv->leases_saved += delta;
+	srv->last_ra_time += delta;
+}
+
 void dhcp_lease_set_name(struct dhcp_server *srv, struct dhcp_lease *lease, const char *name)
 {
 	if (name == NULL || name[0] == '\0' || strcasecmp(lease->hostname, name) == 0) {
@@ -283,6 +307,7 @@ static void _load_v4(struct dhcp_server *srv, time_t expires, const char *mac, u
 
 	lease->ip = ip;
 	lease->expires = expires;
+	lease->loaded = 1;
 	lease->htype = (uint8_t)htype;
 	lease->hlen = (uint8_t)hlen;
 	memcpy(lease->hwaddr, hwaddr, (size_t)hlen);
@@ -674,6 +699,7 @@ const char *dhcp4_commit(struct dhcp_server *srv, const struct dhcp_client *clie
 	dhcp_lease_set_name(srv, lease, name);
 
 	lease->expires = time(NULL) + lease_time;
+	lease->loaded = 0;
 	srv->leases_changed |= created;
 	srv->leases_touched = 1;
 	*result = lease;

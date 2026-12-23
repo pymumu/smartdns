@@ -31,9 +31,27 @@
 
 #include <algorithm>
 #include <fstream>
+#include <sys/mman.h>
 #include <random>
 
 using namespace dhcptest;
+
+/*
+ * The plugin takes time() from this binary (-rdynamic), so a test can move the
+ * wall clock of a running server. The page is shared with the forked server.
+ */
+static time_t *clock_offset;
+
+extern "C" time_t time(time_t *now) noexcept
+{
+	struct timespec spec = {};
+	clock_gettime(CLOCK_REALTIME, &spec);
+	time_t value = spec.tv_sec + (clock_offset != nullptr ? *clock_offset : 0);
+	if (now != nullptr) {
+		*now = value;
+	}
+	return value;
+}
 
 namespace
 {
@@ -655,4 +673,65 @@ TEST_F(DHCP, other_interfaces_are_not_answered)
 
 	DhcpClient inside(lan);
 	EXPECT_NE(inside.Lease(Client(2)), "");
+}
+
+TEST_F(DHCP, follows_the_interface_when_it_changes)
+{
+	ASSERT_TRUE(server.Start(Config("dhcp_server.ipv4.conflict-detect no\n")));
+	std::string address;
+	{
+		DhcpClient client(lan);
+		address = client.Lease(Client(1));
+		ASSERT_NE(address, "");
+	}
+
+	/* another address and mask of the router */
+	ASSERT_TRUE(Sh("ip addr del 10.66.0.1/24 dev " + lan.server_if + " && ip addr add 10.66.0.2/16 dev " +
+				   lan.server_if));
+	{
+		DhcpClient client(lan);
+		EXPECT_TRUE(WaitFor([&] {
+			Message offer = client.Exchange(Client(1));
+			return offer.type == 2 && offer.Option(54) == "10.66.0.2" && offer.Option(1) == "255.255.0.0" &&
+				   offer.Option(3) == "10.66.0.2" && offer.Address() == address;
+		}));
+	}
+
+	/* the interface is deleted and comes back later, as when the network restarts */
+	lan.Remove();
+	sleep(2);
+	ASSERT_TRUE(lan.Start());
+	DhcpClient client(lan);
+	bool offered = false;
+	for (int i = 0; i < 12 && !offered; i++) {
+		Message offer = client.Exchange(Client(1));
+		offered = offer.type == 2 && offer.Address() == address;
+	}
+	EXPECT_TRUE(offered);
+}
+
+TEST_F(DHCP, leases_survive_a_jump_of_the_wall_clock)
+{
+	clock_offset = (time_t *)mmap(nullptr, sizeof(time_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(clock_offset, MAP_FAILED);
+	ASSERT_TRUE(server.Start(Config("dhcp_server.ipv4.conflict-detect no\ndhcp_server.lease-time 600\n",
+									"10.66.0.100-10.66.0.101")));
+	DhcpClient client(lan);
+	std::string first = client.Lease(Client(1));
+	std::string second = client.Lease(Client(2));
+	ASSERT_NE(first, "");
+	ASSERT_NE(second, "");
+
+	/* NTP sets the clock of a router without RTC */
+	time_t before = std::stoll(LeaseFile());
+	*clock_offset = 100000000;
+	usleep(2500000);
+	EXPECT_NE(LeaseFile().find(first), std::string::npos) << LeaseFile();
+	EXPECT_EQ(client.Exchange(Client(3)).type, 0) << "an address in use was offered again";
+	EXPECT_EQ(client.Exchange(Client(1)).Address(), first);
+	ASSERT_TRUE(LeaseFile().size() > 0);
+	EXPECT_NEAR((double)(std::stoll(LeaseFile()) - before), 100000000, 30);
+
+	munmap(clock_offset, sizeof(time_t));
+	clock_offset = nullptr;
 }

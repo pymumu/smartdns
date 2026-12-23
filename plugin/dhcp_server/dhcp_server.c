@@ -131,45 +131,66 @@ out:
 	return in_use;
 }
 
-/* Addresses and hardware address of the served interface. */
-static int _read_interface(struct dhcp_server *srv, uint32_t *addr, uint32_t *mask, char *err, size_t err_len)
+/* what the sockets and the advertised addresses depend on */
+struct dhcp_interface {
+	int ifindex;
+	uint32_t addr;
+	uint32_t mask;
+	struct in6_addr link_local;
+};
+
+static int _scan_interface(const struct dhcp_conf *conf, struct dhcp_interface *found)
 {
 	struct ifaddrs *list = NULL;
-	struct ifreq request = {0};
-	int fd = -1;
 
-	*addr = 0;
-	srv->ifindex = (int)if_nametoindex(srv->conf.ifname);
-	if (srv->ifindex <= 0 || getifaddrs(&list) != 0) {
-		snprintf(err, err_len, "interface %s is not available", srv->conf.ifname);
+	memset(found, 0, sizeof(*found));
+	found->ifindex = (int)if_nametoindex(conf->ifname);
+	if (found->ifindex <= 0 || getifaddrs(&list) != 0) {
 		return -1;
 	}
 
-	memset(&srv->server_ip6, 0, sizeof(srv->server_ip6));
 	for (struct ifaddrs *ifa = list; ifa != NULL; ifa = ifa->ifa_next) {
-		if (ifa->ifa_addr == NULL || strcmp(ifa->ifa_name, srv->conf.ifname) != 0) {
+		if (ifa->ifa_addr == NULL || strcmp(ifa->ifa_name, conf->ifname) != 0) {
 			continue;
 		}
 
 		if (ifa->ifa_addr->sa_family == AF_INET6) {
 			const struct in6_addr *ip6 = &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
 			if (IN6_IS_ADDR_LINKLOCAL(ip6)) {
-				srv->server_ip6 = *ip6;
+				found->link_local = *ip6;
 			}
 		} else if (ifa->ifa_addr->sa_family == AF_INET && ifa->ifa_netmask != NULL) {
 			uint32_t ip = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr;
 			uint32_t netmask = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
 			/* with several addresses, the one of the network the ranges are in */
-			if (*addr == 0 || (srv->conf.range_count > 0 &&
-							   (ntohl(ip) & ntohl(netmask)) == (srv->conf.ranges[0].start & ntohl(netmask)))) {
-				*addr = ip;
-				*mask = netmask;
+			if (found->addr == 0 ||
+				(conf->range_count > 0 && (ntohl(ip) & ntohl(netmask)) == (conf->ranges[0].start & ntohl(netmask)))) {
+				found->addr = ip;
+				found->mask = netmask;
 			}
 		}
 	}
 	freeifaddrs(list);
+	return 0;
+}
 
-	if (srv->conf.enable_ip4 && *addr == 0) {
+/* Addresses and hardware address of the served interface. */
+static int _read_interface(struct dhcp_server *srv, char *err, size_t err_len)
+{
+	struct dhcp_interface found;
+	struct ifreq request = {0};
+	int fd = -1;
+
+	if (_scan_interface(&srv->conf, &found) != 0) {
+		snprintf(err, err_len, "interface %s is not available", srv->conf.ifname);
+		return -1;
+	}
+	srv->ifindex = found.ifindex;
+	srv->server_ip = found.addr;
+	srv->server_mask = found.mask;
+	srv->server_ip6 = found.link_local;
+
+	if (srv->conf.enable_ip4 && found.addr == 0) {
 		snprintf(err, err_len, "interface %s has no IPv4 address", srv->conf.ifname);
 		return -1;
 	}
@@ -276,17 +297,14 @@ static int _open_ra(struct dhcp_server *srv)
 
 static int _open(struct dhcp_server *srv, char *err, size_t err_len)
 {
-	uint32_t addr = 0;
-	uint32_t mask = 0;
 	const char *what = "";
 
-	if (_read_interface(srv, &addr, &mask, err, err_len) != 0) {
+	if (_read_interface(srv, err, err_len) != 0) {
 		return -1;
 	}
 
 	if (srv->conf.enable_ip4) {
-		srv->server_ip = addr;
-		if (dhcp_conf_apply_interface(&srv->conf, addr, mask, err, err_len) != 0) {
+		if (dhcp_conf_apply_interface(&srv->conf, srv->server_ip, srv->server_mask, err, err_len) != 0) {
 			return -1;
 		}
 
@@ -419,6 +437,50 @@ static void _receive_netlink(struct dhcp_server *srv)
 	dhcp_ipv6_prefix_changed(srv);
 }
 
+/*
+ * A network restart deletes the interface and creates it again, or gives it
+ * another address. Sockets and defaults then belong to what is gone.
+ */
+static void _follow_interface(struct dhcp_server *srv)
+{
+	struct dhcp_interface found;
+	struct dhcp_conf conf;
+	char err[256] = {0};
+
+	if (_scan_interface(&srv->conf, &found) == 0 && found.ifindex == srv->ifindex && found.addr == srv->server_ip &&
+		found.mask == srv->server_mask && IN6_ARE_ADDR_EQUAL(&found.link_local, &srv->server_ip6)) {
+		return;
+	}
+
+	tlog(TLOG_INFO, "dhcp: %s changed", srv->conf.ifname);
+	_close_sockets(srv);
+	/* the settings give the configuration without what came from the old interface */
+	if (dhcp_conf_parse(&conf, &settings, err, sizeof(err)) != 0) {
+		tlog(TLOG_ERROR, "dhcp: %s", err);
+		return;
+	}
+	memcpy(conf.server_duid, srv->conf.server_duid, sizeof(conf.server_duid));
+	conf.server_duid_len = srv->conf.server_duid_len;
+	dhcp_conf_free(&srv->conf);
+	srv->conf = conf;
+}
+
+static int64_t _clock_offset(void)
+{
+	return (int64_t)time(NULL) - _now_ms() / 1000;
+}
+
+static void _follow_clock(struct dhcp_server *srv)
+{
+	int64_t offset = _clock_offset();
+
+	if (llabs((long long)(offset - srv->clock_offset)) > DHCP_CLOCK_JUMP) {
+		tlog(TLOG_INFO, "dhcp: clock set by %lld seconds", (long long)(offset - srv->clock_offset));
+		dhcp_leases_clock_jump(srv, (time_t)(offset - srv->clock_offset));
+		srv->clock_offset = offset;
+	}
+}
+
 static void *_thread(void *arg)
 {
 	struct dhcp_server *srv = arg;
@@ -443,6 +505,8 @@ static void *_thread(void *arg)
 		if (fds[0].revents != 0) {
 			break;
 		}
+		/* before anything looks at an expiry time */
+		_follow_clock(srv);
 		if (fds[1].revents != 0) {
 			_receive_v4(srv);
 		}
@@ -462,13 +526,22 @@ static void *_thread(void *arg)
 		}
 		last_second = now;
 
+		if (_is_open(srv)) {
+			_follow_interface(srv);
+			if (!_is_open(srv)) {
+				last_open = now - DHCP_OPEN_RETRY;
+			}
+		}
+
 		if (!_is_open(srv)) {
 			char err[256] = {0};
 			if (llabs((long long)(now - last_open)) < DHCP_OPEN_RETRY) {
 				continue;
 			}
 			last_open = now;
-			if (_open(srv, err, sizeof(err)) != 0 && strcmp(err, logged) != 0) {
+			if (_open(srv, err, sizeof(err)) == 0) {
+				dhcp_send_ra(srv, NULL);
+			} else if (strcmp(err, logged) != 0) {
 				tlog(TLOG_ERROR, "dhcp: %s", err);
 				safe_strncpy(logged, err, sizeof(logged));
 			}
@@ -533,6 +606,7 @@ static int _start(struct dhcp_conf *conf)
 	if (_open(&server, err, sizeof(err)) != 0) {
 		tlog(TLOG_ERROR, "dhcp: %s", err);
 	}
+	server.clock_offset = _clock_offset();
 	/* after the constructor prefixes are known, which decide whether a v6 lease still fits */
 	dhcp_leases_load(&server);
 	server.leases_changed = 0;

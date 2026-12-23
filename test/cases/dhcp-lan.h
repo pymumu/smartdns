@@ -138,9 +138,16 @@ class Lan
 
 	~Lan()
 	{
-		for (int fd : {v4, v6, netns_}) {
-			if (fd >= 0) {
-				close(fd);
+		Remove();
+	}
+
+	/* deletes the pair with its client sockets, Start() makes a new one */
+	void Remove()
+	{
+		for (int *fd : {&v4, &v6, &netns_}) {
+			if (*fd >= 0) {
+				close(*fd);
+				*fd = -1;
 			}
 		}
 		Sh("ip link del " + server_if + " 2>/dev/null");
