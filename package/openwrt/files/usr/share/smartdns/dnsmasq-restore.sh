@@ -117,4 +117,6 @@ write_boot_restore()
 		rm -f "$SMARTDNS_BOOT_RESTORE"
 		return 1
 	}
+	# a power cut may follow at once: an empty script would be run and removed
+	sync
 }
