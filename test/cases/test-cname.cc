@@ -193,3 +193,57 @@ server 127.0.0.1:61053
 	EXPECT_EQ(client.GetAnswer()[0].GetName(), "s.a.com");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "4.5.6.7");
 }
+
+TEST_F(Cname, mutual_loop_servfail)
+{
+	smartdns::TempFile file_a;
+	smartdns::TempFile file_b;
+	file_a.Write("a.abc.com\n");
+	file_b.Write("b.abc.com\n");
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start("domain-set -name loop-a -file " + file_a.GetPath() + "\n" +
+							 "domain-set -name loop-b -file " + file_b.GetPath() + "\n" + R"""(bind [::]:60053
+cname /domain-set:loop-a/b.abc.com
+cname /domain-set:loop-b/a.abc.com
+server 127.0.0.1:61053
+)"""));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.abc.com", 60053));
+	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+}
+
+TEST_F(Cname, suffix_loop_servfail)
+{
+	smartdns::TempFile file_a;
+	smartdns::TempFile file_def;
+	file_a.Write("a.abc.com\n");
+	file_def.Write("def.com\n");
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start("domain-set -name loop-a -file " + file_a.GetPath() + "\n" +
+							 "domain-set -name loop-def -file " + file_def.GetPath() + "\n" + R"""(bind [::]:60053
+cname /domain-set:loop-a/b.def.com
+cname /domain-set:loop-def/a.abc.com
+server 127.0.0.1:61053
+)"""));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.abc.com", 60053));
+	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+}
+
+TEST_F(Cname, suffix_loop_two_rules_servfail)
+{
+	smartdns::TempFile file_abc;
+	smartdns::TempFile file_def;
+	file_abc.Write("abc.com\n");
+	file_def.Write("def.com\n");
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start("domain-set -name loop-abc -file " + file_abc.GetPath() + "\n" +
+							 "domain-set -name loop-def -file " + file_def.GetPath() + "\n" + R"""(bind [::]:60053
+cname /domain-set:loop-abc/b.def.com
+cname /domain-set:loop-def/a.abc.com
+server 127.0.0.1:61053
+)"""));
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("abc.com", 60053));
+	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+}

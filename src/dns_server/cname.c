@@ -212,6 +212,21 @@ int _dns_server_process_cname_pre(struct dns_request *request)
 	return 0;
 }
 
+static int _dns_server_cname_domain_match(const char *domain, const char *parent)
+{
+	int domain_len = strlen(domain);
+	int parent_len = strlen(parent);
+
+	if (parent_len <= 0 || parent_len > domain_len) {
+		return 0;
+	}
+	if (domain_len > parent_len && domain[domain_len - parent_len - 1] != '.') {
+		return 0;
+	}
+
+	return strcasecmp(domain + domain_len - parent_len, parent) == 0;
+}
+
 int _dns_server_process_cname(struct dns_request *request)
 {
 	struct dns_cname_rule *cname = NULL;
@@ -274,6 +289,18 @@ int _dns_server_process_cname(struct dns_request *request)
 		}
 
 		check_request = check_request->parent_request;
+	}
+
+	/* mutual cname loop: CNAME jumps out of the domain and the next hop points back */
+	if (child_request->has_cname_loop == 0 && child_cname != NULL &&
+		_dns_server_cname_domain_match(child_cname->cname, request->domain) &&
+		!_dns_server_cname_domain_match(child_request->domain, request->domain)) {
+		tlog(TLOG_WARN, "cname loop detected, %s -> %s -> %s", request->domain, child_request->domain,
+			 child_cname->cname);
+		request->rcode = DNS_RC_SERVFAIL;
+		request->no_cache = 1;
+		child_request->no_cache = 1;
+		goto out;
 	}
 
 	/* query cname domain  */
