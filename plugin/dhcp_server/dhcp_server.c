@@ -554,6 +554,7 @@ static void *_thread(void *arg)
 			last_refresh = now;
 			_receive_netlink(srv);
 		}
+		dhcpv6_reconf_run(srv);
 		if (srv->routes_dirty && srv->netlink_fd >= 0) {
 			dhcp_routes_sync(srv);
 		}
@@ -588,6 +589,7 @@ static void _stop(int drop_routes)
 		close(server.event_fd);
 		_close_sockets(&server);
 		dhcp_leases_free(&server);
+		dhcpv6_reconf_free(&server);
 	}
 
 	dhcp_conf_free(&server.conf);

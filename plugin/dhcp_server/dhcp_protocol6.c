@@ -41,7 +41,9 @@
 #define DHCPV6_OPT_IA_NA 3
 #define DHCPV6_OPT_IAADDR 5
 #define DHCPV6_OPT_ORO 6
+#define DHCPV6_OPT_AUTH 11
 #define DHCPV6_OPT_STATUS_CODE 13
+#define DHCPV6_OPT_RECONF_ACCEPT 20
 #define DHCPV6_OPT_DNS_SERVERS 23
 #define DHCPV6_OPT_DOMAIN_LIST 24
 #define DHCPV6_OPT_IA_PD 25
@@ -663,12 +665,7 @@ static uint8_t *_answer_ia(struct dhcpv6_exchange *x, uint8_t *opt, uint8_t *end
 		count++;
 	}
 
-	if (count == 0) {
-		ptr = body + 12;
-		goto errout;
-	}
-
-	if (is_pd && x->type != DHCPV6_SOLICIT) {
+	if (is_pd && count > 0 && x->type != DHCPV6_SOLICIT) {
 		lease->router = x->from->sin6_addr;
 		srv->routes_dirty = 1;
 	}
@@ -685,9 +682,14 @@ static uint8_t *_answer_ia(struct dhcpv6_exchange *x, uint8_t *opt, uint8_t *end
 			ptr = _add_item(ptr, body_end, is_pd, &item, prefix_len, 0, 0);
 		}
 	}
+	if (ptr == body + 12) {
+		goto errout;
+	}
 
-	_put32(body + 4, shortest / 2 > 0 ? shortest / 2 : 1);
-	_put32(body + 8, shortest / 10 * 8 > 0 ? shortest / 10 * 8 : 1);
+	if (count > 0) {
+		_put32(body + 4, shortest / 2 > 0 ? shortest / 2 : 1);
+		_put32(body + 8, shortest / 10 * 8 > 0 ? shortest / 10 * 8 : 1);
+	}
 	goto out;
 
 errout:
@@ -735,6 +737,21 @@ static int _confirm(struct dhcp_server *srv, const uint8_t *options, size_t len)
 	}
 
 	return result;
+}
+
+/* Lets a client that accepts it be told to renew, with the key that proves it was this server. */
+static uint8_t *_add_reconfigure(struct dhcpv6_exchange *x, uint8_t *opt, uint8_t *end, const uint8_t *options,
+								 size_t options_len)
+{
+	uint8_t auth[DHCPV6_RECONF_AUTH_LEN];
+	int accept = dhcpv6_find_option(options, options_len, DHCPV6_OPT_RECONF_ACCEPT, NULL) != NULL;
+
+	if (x->type != DHCPV6_SOLICIT &&
+		dhcpv6_reconf_answered(x->srv, x->duid, x->duid_len, &x->from->sin6_addr, accept, auth) == 0) {
+		opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_AUTH, sizeof(auth), auth);
+	}
+
+	return accept ? dhcpv6_add_option(opt, end, DHCPV6_OPT_RECONF_ACCEPT, 0, NULL) : opt;
 }
 
 static void _answer(struct dhcpv6_exchange *x, const struct dhcpv6_packet *packet, size_t len)
@@ -795,6 +812,7 @@ static void _answer(struct dhcpv6_exchange *x, const struct dhcpv6_packet *packe
 				_set_client_name(srv, packet, options_len, x->duid, x->duid_len);
 			}
 			opt = dhcpv6_add_requested_options(opt, end, srv, packet, len);
+			opt = _add_reconfigure(x, opt, end, options, options_len);
 		}
 	}
 

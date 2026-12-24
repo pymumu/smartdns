@@ -31,6 +31,8 @@
 
 #include <algorithm>
 #include <fstream>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <random>
 #include <sys/mman.h>
 
@@ -933,10 +935,15 @@ Bytes Hex(const std::string &text)
 
 const char *const MANAGED = "dhcp_server.ipv6.enable yes\ndhcp_server.ipv6.mode managed,pd\n";
 
-/* the client has a link local address once duplicate detection is over */
+/* both sides can send once duplicate detection of their link local addresses is over */
 void WaitForLink(Lan &lan)
 {
-	lan.InClient([] { return Sh("sleep 2"); });
+	auto usable = [](const std::string &ifname) {
+		const std::string show = "ip -6 addr show dev " + ifname + " scope link";
+		return Sh(show + " | grep -q inet6 && ! " + show + " tentative | grep -q inet6");
+	};
+	EXPECT_TRUE(WaitFor([&] { return usable(lan.server_if) && lan.InClient([&] { return usable(lan.client_if); }); }))
+		<< "no link local address";
 }
 
 } // namespace
@@ -975,6 +982,101 @@ TEST_F(DHCP, v6_keeps_the_interface_id_over_a_prefix_change)
 	EXPECT_EQ(prefixes["fd66::"].first, 0u);
 	EXPECT_GT(prefixes["fd66::"].second, 0u);
 	EXPECT_GT(prefixes["fd68::"].first, 0u);
+}
+
+/* RFC 8415 18.3.11: clients that accept it are told at once that a prefix is gone */
+TEST_F(DHCP, v6_tells_clients_to_renew_after_a_prefix_change)
+{
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	Bytes ia;
+	Put32(ia, 1);
+	Put32(ia, 0);
+	Put32(ia, 0);
+
+	/* the digest of the longer message needs a block of padding more */
+	Bytes long_duid = {0, 2};
+	long_duid.resize(62, 7);
+	std::map<Bytes, Bytes> keys;
+	auto request = [&](uint8_t type, const Bytes &duid, bool accept) {
+		Bytes options;
+		AddOption6(options, 1, duid);
+		AddOption6(options, 2, SERVER_DUID);
+		AddOption6(options, 3, ia);
+		if (accept) {
+			AddOption6(options, 20, {});
+		}
+		return Find6(client.Exchange(type, options), 4, 11);
+	};
+	for (const Bytes &duid : {DUID, long_duid}) {
+		Bytes auth = request(3, duid, true);
+		ASSERT_EQ(auth.size(), 28u);
+		EXPECT_EQ(auth[0], 3);
+		EXPECT_EQ(auth[11], 1);
+		keys[duid] = Bytes(auth.begin() + 12, auth.end());
+	}
+	ASSERT_NE(keys[DUID], keys[long_duid]);
+	Bytes silent = DUID;
+	silent.back() = 9;
+	EXPECT_TRUE(request(3, silent, false).empty()) << "a key for a client that does not accept it";
+
+	auto reconfigured = [&](int timeout_ms) {
+		std::map<Bytes, int> seen;
+		struct pollfd wait = {lan.v6, POLLIN, 0};
+		while (poll(&wait, 1, timeout_ms) > 0) {
+			Bytes data(1500);
+			ssize_t len = recv(lan.v6, data.data(), data.size(), 0);
+			if (len < 4 || data[0] != 10) {
+				continue;
+			}
+			data.resize(len);
+			Bytes duid = Find6(data, 4, 1);
+			seen[duid]++;
+			EXPECT_EQ(Find6(data, 4, 2), SERVER_DUID);
+			EXPECT_EQ(Find6(data, 4, 19), Bytes({5}));
+			if (Find6(data, 4, 11).size() != 28 || keys.count(duid) == 0) {
+				ADD_FAILURE() << "no authentication, or not a client that accepts it";
+				continue;
+			}
+			Bytes digest(data.end() - 16, data.end());
+			std::fill(data.end() - 16, data.end(), 0);
+			Bytes expected(16);
+			unsigned int size = 0;
+			HMAC(EVP_md5(), keys[duid].data(), 16, data.data(), data.size(), expected.data(), &size);
+			EXPECT_EQ(digest, expected);
+		}
+		return seen;
+	};
+
+	ASSERT_TRUE(Sh("ip -6 addr add fd68::1/64 dev " + lan.server_if + " nodad && ip -6 addr del fd66::1/64 dev " +
+				   lan.server_if));
+	auto seen = reconfigured(1500);
+	EXPECT_EQ(seen.size(), 2u);
+	EXPECT_EQ(seen.count(DUID), 1u);
+	EXPECT_EQ(seen.count(long_duid), 1u);
+
+	/* one renews and is left alone, the other is told again */
+	EXPECT_EQ(request(5, DUID, true).size(), 28u);
+	seen = reconfigured(4500);
+	EXPECT_EQ(seen.count(DUID), 0u);
+	EXPECT_GE(seen[long_duid], 1);
+}
+
+TEST_F(DHCP, v6_takes_addresses_back_when_no_prefix_is_left)
+{
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+	std::string address = Ask(client, 3, DUID).Current();
+	ASSERT_EQ(address.rfind("fd66::", 0), 0u) << address;
+
+	ASSERT_TRUE(Sh("ip -6 addr del fd66::1/64 dev " + lan.server_if));
+	usleep(500000);
+	Binding renewed = Ask(client, 5, DUID, false, address);
+	ASSERT_EQ(renewed.items.count(address), 1u) << "the old address is not taken back";
+	EXPECT_EQ(renewed.items[address].first, 0u);
+	EXPECT_EQ(renewed.items[address].second, 0u);
 }
 
 TEST_F(DHCP, v6_lifetimes_and_router_lifetime_follow_the_upstream)

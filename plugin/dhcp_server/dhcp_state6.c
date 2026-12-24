@@ -446,6 +446,7 @@ int dhcp_prefixes_refresh(struct dhcp_server *srv)
 	if (changed) {
 		/* the lease file names the addresses */
 		srv->leases_changed = 1;
+		dhcpv6_reconf_start(srv);
 	}
 
 	return changed || default_route != srv->has_default_route;

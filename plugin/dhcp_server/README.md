@@ -92,6 +92,9 @@ stays. A prefix that is gone is announced for up to two hours with preferred
 lifetime 0. Lifetimes follow those of the upstream prefix, capped by
 `lease-time`. Without a default route the router lifetime is 0.
 
+Clients that accept Reconfigure (RFC 8415) are told to renew as soon as a prefix is
+gone or new, as odhcpd does. Others learn it with their next renewal.
+
 Hosts are told the /64 of the LAN, the first one of a larger prefix; the rest is
 for delegation.
 
