@@ -22,6 +22,8 @@
 #   starting   running for less than 60 seconds and not answering yet
 #   unchecked  running and bound to a device, loopback is not served so no answer can be expected
 #   silent     not running or not answering
+# Then the downloaded lists of subscription.sh, "updating" while one is downloaded:
+#   list <section id> <domains> <time of the last good download> <failure of the last one or ->
 
 STATE_FILE="/var/run/smartdns.state"
 CONF_FILE="/var/etc/smartdns/smartdns.conf"
@@ -45,8 +47,19 @@ ui_address() {
 		BEGIN { scan(ARGV[1]); print address }' "$CONF_FILE"
 }
 
+list_status() {
+	[ ! -f /var/run/smartdns.updating ] || echo updating
+	for file in /etc/smartdns/subscription/*.status; do
+		[ -f "$file" ] || continue
+		read -r count time error _ < "$file"
+		id="${file##*/}"
+		echo "list ${id%.status} $count $time $error"
+	done
+}
+
 report() {
 	echo "$1 $port $(ui_address)"
+	list_status
 	exit 0
 }
 

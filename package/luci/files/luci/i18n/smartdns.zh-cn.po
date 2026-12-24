@@ -40,9 +40,6 @@ msgstr "查询性能优化，有请求时尝试回应 TTL 为 0 的过期记录�
 msgid "Automatically Set dnsmasq"
 msgstr "自动设置 dnsmasq"
 
-msgid "Basic Settings"
-msgstr "基本设置"
-
 msgid "Blacklist IP"
 msgstr "黑名单"
 
@@ -70,17 +67,11 @@ msgstr "持久化缓存"
 msgid "Cache Size"
 msgstr "缓存大小"
 
-msgid "Client Rules"
-msgstr "客户端规则"
-
 msgid "Client Address"
 msgstr "客户端地址"
 
 msgid "Client Address File"
 msgstr "客户端地址文件"
-
-msgid "Client rules, can be used for parental control."
-msgstr "客户端规则设置，可以实现家长控制功能。"
 
 msgid "Collecting data ..."
 msgstr "正在收集数据..."
@@ -88,17 +79,8 @@ msgstr "正在收集数据..."
 msgid "Configure IP blacklists that will be filtered from the results of specific DNS server."
 msgstr "配置需要从指定域名服务器结果过滤的 IP 黑名单。"
 
-msgid "Configure block domain list."
-msgstr "配置屏蔽域名列表"
-
-msgid "Configure domain rule list."
-msgstr "配置域名规则列表"
-
 msgid "Configure forwarding domain name list."
 msgstr "配置分流域名列表"
-
-msgid "Configure IP rule list."
-msgstr "配置 IP 规则列表"
 
 msgid "Custom Settings"
 msgstr "自定义设置"
@@ -133,12 +115,6 @@ msgstr "DoT 服务器"
 msgid "DoT Server Port"
 msgstr "DoT 服务器端口"
 
-msgid "DNS Block Settings"
-msgstr "域名屏蔽设置"
-
-msgid "DNS Forwarding Settings"
-msgstr "域名分流设置"
-
 msgid "DNS server group to use, such as office, home."
 msgstr "设置服务器组，例如 office，home。"
 
@@ -160,26 +136,17 @@ msgstr "不校验证书的合法性。"
 msgid "Do not check speed."
 msgstr "禁用测速。"
 
-msgid "Domain Address"
-msgstr "域名地址"
-
 msgid "Domain List"
 msgstr "域名列表"
 
 msgid "Domain List File"
 msgstr "域名列表文件"
 
-msgid "Domain Rule List"
-msgstr "域名规则列表"
-
 msgid "Domain Rule Name"
 msgstr "域名规则名称"
 
 msgid "Domain Rules"
 msgstr "域名规则"
-
-msgid "Domain Rules Settings"
-msgstr "域名规则设置"
 
 msgid "Domain TTL"
 msgstr "域名 TTL"
@@ -367,9 +334,6 @@ msgstr "忽略 IP"
 msgid "IP Rules"
 msgstr "IP 规则"
 
-msgid "IP Rules Settings"
-msgstr "IP 规则设置"
-
 msgid "IP Rule List"
 msgstr "IP 规则列表"
 
@@ -393,9 +357,6 @@ msgstr "如果指定了客户端，那么对应的客户端会应用相应的规
 
 msgid "If you like this software, please buy me a cup of coffee."
 msgstr "如果本软件对你有帮助，请给作者加个蛋。"
-
-msgid "Include Config Files<br>/etc/smartdns/conf.d"
-msgstr "包含配置文件<br>/etc/smartdns/conf.d"
 
 msgid "Include hosts file."
 msgstr "包含 hosts 文件。"
@@ -453,12 +414,6 @@ msgstr "NFTset 名称，格式：[#[4|6]:[family#table#set]]"
 
 msgid "Open Web UI"
 msgstr "打开 Web 界面"
-
-msgid "Enable the Web UI in SmartDNS settings."
-msgstr "请在 SmartDNS 设置中启用 Web 界面。"
-
-msgid "Install the smartdns-ui package to use the Web UI."
-msgstr "请安装 smartdns-ui 软件包以使用 Web 界面。"
 
 msgid "Name of the device to listen on."
 msgstr "绑定的设备名称。"
@@ -565,15 +520,6 @@ msgstr "服务器证书私钥"
 msgid "Server Cert Key Pass"
 msgstr "服务器证书私钥密码"
 
-msgid "Set the IP address of specific domains."
-msgstr "设置指定域名的 IP 地址。"
-
-msgid "Set rules for specific domains."
-msgstr "设置指定域名的规则列表。"
-
-msgid "Set the IP blacklist."
-msgstr "设置指定的 IP 黑名单列表。"
-
 msgid "Set rules for specific IP addresses."
 msgstr "设置对应 IP 的规则。"
 
@@ -664,9 +610,6 @@ msgstr "SmartDNS 的服务器名称，默认为 smartdns，留空为主机名。
 msgid "SmartDNS speed check mode."
 msgstr "SmartDNS 测速模式。"
 
-msgid "Specify an IP address to return for any host in the given domains, Queries in the domains are never forwarded and always replied to with the specified IP address which may be IPv4 or IPv6."
-msgstr "配置特定域名返回特定的 IP 地址，域名查询将不到上游服务器请求，直接返回配置的 IP 地址，可用于广告屏蔽。"
-
 msgid "Speed Check Mode"
 msgstr "测速模式"
 
@@ -735,9 +678,6 @@ msgstr "上传配置文件到 /etc/smartdns/conf.d"
 
 msgid "Upstream Servers"
 msgstr "上游服务器"
-
-msgid "Upstream DNS servers. UDP, TCP, DoT, DoH, DoQ and DoH3 are supported. Please configure several servers, including foreign ones."
-msgstr "上游 DNS 服务器，支持 UDP、TCP、DoT、DoH、DoQ 和 DoH3。请配置多个上游 DNS 服务器，包括多个国内外服务器。"
 
 msgid "Use Proxy"
 msgstr "使用代理"
@@ -861,3 +801,255 @@ msgstr "客户端地址格式错误，请输入 IP 地址或 MAC 地址。"
 
 msgid "Automatic by address"
 msgstr "按地址自动"
+
+msgid "Download failed"
+msgstr "下载失败"
+
+msgid "An HTML page instead of a list"
+msgstr "得到的是网页而不是列表"
+
+msgid "No domains in the file"
+msgstr "文件中没有域名"
+
+msgid "The address is not http or https"
+msgstr "网址不是 http 或 https"
+
+msgid "Not downloaded yet"
+msgstr "尚未下载"
+
+msgid "OK"
+msgstr "正常"
+
+msgid "Include Config Files"
+msgstr "包含配置文件"
+
+msgid "also used for other domains"
+msgstr "也用于其他域名"
+
+msgid "Domain"
+msgstr "域名"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Show as table"
+msgstr "用表格编辑"
+
+msgid "Edit as text"
+msgstr "按文本编辑"
+
+msgid "Add"
+msgstr "添加"
+
+msgid "Fixed addresses: every row needs a domain and an IP address."
+msgstr "固定地址：每一行都需要域名和 IP 地址。"
+
+msgid "Domains: %s"
+msgstr "域名：%s"
+
+msgid "No devices, the group has no effect"
+msgstr "没有设备，本组不生效"
+
+msgid "Devices: %s"
+msgstr "设备：%s"
+
+msgid "No domains, the group has no effect"
+msgstr "没有域名，本组不生效"
+
+msgid "Domains outside the list: %s"
+msgstr "域名：列表外，%s"
+
+msgid "Domains in the list: %s"
+msgstr "域名：列表内，%s"
+
+msgid "%d servers, via proxy"
+msgstr "%d 个，走代理"
+
+msgid "%d servers"
+msgstr "%d 个"
+
+msgid "No speed test"
+msgstr "不测速"
+
+msgid "Speed test %s"
+msgstr "测速 %s"
+
+msgid "No IPv6"
+msgstr "停用 IPv6"
+
+msgid "Extra blocking"
+msgstr "额外屏蔽"
+
+msgid "Servers added here are only used by this group. Without servers the default ones are used."
+msgstr "这里添加的服务器只给本组使用。不添加时使用默认上游。"
+
+msgid "The proxy server is set in Advanced, Files and Proxy."
+msgstr "代理服务器在“高级设置 › 文件与代理”中填写。"
+
+msgid "Follow global"
+msgstr "跟随全局"
+
+msgid "Disable IPv6 Addresses"
+msgstr "停用 IPv6 地址解析"
+
+msgid "Disable HTTPS Records"
+msgstr "停用 HTTPS 记录"
+
+msgid "Match By"
+msgstr "匹配方式"
+
+msgid "Device"
+msgstr "按设备"
+
+msgid "Range"
+msgstr "范围"
+
+msgid "Outside the list: the listed domains use the default settings, every other domain uses this group. Groups by device then have no effect."
+msgstr "“列表外的域名”表示：列表里的域名用默认设置，其余全部用本组；此时按设备匹配的组不再起作用。"
+
+msgid "Domains in the list"
+msgstr "列表内的域名"
+
+msgid "Domains outside the list"
+msgstr "列表外的域名"
+
+msgid "Domains"
+msgstr "域名"
+
+msgid "Domain Count"
+msgstr "域名数"
+
+msgid "One domain per line, subdomains are included."
+msgstr "每行一个域名，包含它的子域名。"
+
+msgid "Invalid domain."
+msgstr "域名无效。"
+
+msgid "Subscription URL"
+msgstr "订阅网址"
+
+msgid "Updated at the update time on the Ad Blocking tab."
+msgstr "按“广告屏蔽”页中的更新时间自动更新。"
+
+msgid "Give some domains or devices their own upstream servers and settings. Everything else uses the default settings. When several groups match: of two groups with the same domain or device the lower one in the list wins, but a longer domain or a smaller subnet wins over a shorter or larger one; between a group by domain and a group by device the upper one wins."
+msgstr "让一部分域名或设备使用单独的上游服务器和解析设置，其余请求使用默认设置。同时匹配多个组时：域名或设备相同的两个组，列表中靠下的生效，但更长的域名、更小的网段优先；按域名的组与按设备的组之间，靠上的生效。"
+
+msgid "Add Group"
+msgstr "添加解析组"
+
+msgid "Resolution Groups"
+msgstr "分组解析"
+
+msgid "DNS Forwarding"
+msgstr "DNS 分流"
+
+msgid "Match"
+msgstr "匹配条件"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Resolution Options"
+msgstr "解析选项"
+
+msgid "Blocking"
+msgstr "屏蔽"
+
+msgid "Extra Block List File"
+msgstr "额外屏蔽域名文件"
+
+msgid "Only for this group."
+msgstr "只对本组生效。"
+
+msgid "Subscriptions"
+msgstr "订阅列表"
+
+msgid "Domain lists, hosts files and AdGuard rules are recognised. Only rules for whole domains are used. Downloaded after saving and applying."
+msgstr "支持域名列表、hosts 和 AdGuard 格式，自动识别。只使用针对整个域名的规则。保存并应用后下载。"
+
+msgid "Last Update"
+msgstr "上次更新"
+
+msgid "Update Lists"
+msgstr "更新列表"
+
+msgid "Update now"
+msgstr "立即更新"
+
+msgid "Used by the downloaded files, the subscriptions and the groups."
+msgstr "下载文件、订阅列表和分组解析共用。"
+
+msgid "Server Group %s"
+msgstr "服务器组 %s"
+
+msgid "Dual-stack %s"
+msgstr "双栈优选 %s"
+
+msgid "Set blocking, speed test and other rules for a list of domains. For own upstream servers use a resolution group."
+msgstr "对一个域名列表设置屏蔽、测速等规则。要使用单独的上游，请用“分组解析”。"
+
+msgid "No file selected, the rule has no effect"
+msgstr "没有选择文件，规则不生效"
+
+msgid "Rules"
+msgstr "规则"
+
+msgid "Block %s"
+msgstr "屏蔽 %s"
+
+msgid "No action, the rule has no effect"
+msgstr "没有任何动作，规则不生效"
+
+msgid "No addresses, the rule has no effect"
+msgstr "没有地址，规则不生效"
+
+msgid "Updating ..."
+msgstr "正在更新……"
+
+msgid "Ad Blocking"
+msgstr "广告屏蔽"
+
+msgid "Upstream DNS servers. UDP, TCP, DoT, DoH, DoQ and DoH3 are supported. Please configure several servers."
+msgstr "上游 DNS 服务器，支持 UDP、TCP、DoT、DoH、DoQ 和 DoH3。建议配置多个服务器。"
+
+msgid "Own Lists"
+msgstr "自己的名单"
+
+msgid "Blocked Domains"
+msgstr "屏蔽的域名"
+
+msgid "Blocked Domains File"
+msgstr "屏蔽域名文件"
+
+msgid "Allowed Domains"
+msgstr "放行的域名"
+
+msgid "Never blocked by the subscriptions and lists above, with their subdomains."
+msgstr "这些域名及其子域名不会被上面的订阅和名单屏蔽。"
+
+msgid "Fixed Addresses"
+msgstr "自定义解析"
+
+msgid "Domains that always resolve to the given addresses, such as a NAS at home. Subdomains are included."
+msgstr "让域名固定解析到指定的地址，例如家里的 NAS。包含它的子域名。"
+
+msgid "Rule List"
+msgstr "规则列表"
+
+msgid "Speed Test"
+msgstr "测速"
+
+msgid "Test speed and choose the fastest IP"
+msgstr "测速选择最快 IP"
+
+msgid "Off: the result of the upstream server is returned as it is."
+msgstr "关闭后不再探测，直接使用上游返回的结果。"
+
+msgid "Cache"
+msgstr "缓存"
+
+msgid "Record Types"
+msgstr "记录类型"
+
+msgid "(the old list is kept)"
+msgstr "（仍使用旧列表）"
