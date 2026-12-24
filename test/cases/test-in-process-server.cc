@@ -21,6 +21,14 @@
 #include "server.h"
 #include "smartdns/dns.h"
 #include "gtest/gtest.h"
+#include <chrono>
+#include <fcntl.h>
+#include <future>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+#include "smartdns/smartdns.h"
 
 static void RunInProcessServer(void)
 {
@@ -83,4 +91,40 @@ dualstack-ip-selection no
 	std::cout << client.GetResult() << std::endl;
 	ASSERT_EQ(client.GetAnswerNum(), 1);
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "2001:db8::2");
+}
+
+/* The configuration is a FIFO: the server is held in its start until the stop request has been made. */
+TEST(InProcessServer, StopDuringStartIsKept)
+{
+	std::string fifo = "/tmp/smartdns-test-stop." + std::to_string(getpid());
+	unlink(fifo.c_str());
+	ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
+
+	std::promise<int> result;
+	auto ended = result.get_future();
+	std::thread server([&]() { result.set_value(smartdns_server_run(fifo.c_str())); });
+
+	/* the open succeeds once the server is reading the configuration */
+	int fd = -1;
+	for (int i = 0; i < 500 && fd < 0; i++) {
+		fd = open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+		if (fd < 0) {
+			usleep(10 * 1000);
+		}
+	}
+	EXPECT_GE(fd, 0);
+
+	smartdns_server_stop();
+	const std::string conf = "bind 127.0.0.1:60053\nserver 127.0.0.1:61053\nspeed-check-mode none\ncache-persist no\n";
+	EXPECT_EQ(write(fd, conf.data(), conf.size()), (ssize_t)conf.size());
+	close(fd);
+
+	bool stopped = ended.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+	EXPECT_TRUE(stopped);
+	if (stopped == false) {
+		smartdns_server_stop();
+	}
+	server.join();
+	EXPECT_EQ(ended.get(), 0);
+	unlink(fifo.c_str());
 }

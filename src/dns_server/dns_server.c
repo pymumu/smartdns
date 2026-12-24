@@ -68,12 +68,19 @@
 #include <sys/eventfd.h>
 
 static int is_server_init;
+/* A stop during the start must outlast dns_server_init, which resets the server state. */
+static int server_stop_requested;
 struct dns_server server;
 
 static void _dns_server_wakeup_thread(void)
 {
 	uint64_t u = 1;
 	int unused __attribute__((unused));
+
+	if (server.event_fd <= 0) {
+		/* stopped before the wakeup event exists */
+		return;
+	}
 	unused = write(server.event_fd, &u, sizeof(u));
 }
 
@@ -961,6 +968,10 @@ int dns_server_init(void)
 
 	server.epoll_fd = epollfd;
 	atomic_set(&server.run, 1);
+	/* checked after run is set: a stop between the two lines is not lost either */
+	if (__atomic_load_n(&server_stop_requested, __ATOMIC_SEQ_CST)) {
+		atomic_set(&server.run, 0);
+	}
 
 	if (dns_server_start() != 0) {
 		tlog(TLOG_ERROR, "start service failed.\n");
@@ -1008,8 +1019,15 @@ errout:
 	return -1;
 }
 
+void dns_server_prepare_start(void)
+{
+	/* a stop of the previous run in this process does not apply to the next one */
+	__atomic_store_n(&server_stop_requested, 0, __ATOMIC_SEQ_CST);
+}
+
 void dns_server_stop(void)
 {
+	__atomic_store_n(&server_stop_requested, 1, __ATOMIC_SEQ_CST);
 	atomic_set(&server.run, 0);
 	_dns_server_wakeup_thread();
 }

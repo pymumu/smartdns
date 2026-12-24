@@ -1235,6 +1235,7 @@ int smartdns_main(int argc, char *argv[])
 	tlog_set_early_printf(1, 1, 1);
 	tlog_reg_early_printf_output_callback(_smartdns_tlog_output_syslog_callback, 1, NULL);
 
+	dns_server_prepare_start();
 	ret = dns_server_load_conf(config_file);
 	if (ret != 0) {
 		fprintf(stderr, "load config failed.\n");
@@ -1351,6 +1352,7 @@ int smartdns_server_run(const char *config_file)
 {
 	int ret = -1;
 
+	dns_server_prepare_start();
 	ret = dns_server_load_conf(config_file);
 	if (ret != 0) {
 		fprintf(stderr, "load config failed.\n");

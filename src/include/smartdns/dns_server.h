@@ -41,6 +41,8 @@ void dns_server_check_ipv6_ready(void);
 
 int dns_server_init(void);
 
+void dns_server_prepare_start(void);
+
 int dns_server_run(void);
 
 int dns_server_start(void);
