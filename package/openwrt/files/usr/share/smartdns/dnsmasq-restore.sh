@@ -19,6 +19,15 @@ orig_uci()
 	uci -c "$SMARTDNS_CONF_DIR" -q "$@"
 }
 
+# Commit the restored options, then remove the saved ones ($1). Each step is on the disk before the next: after a
+# power cut in between, the next stop or boot restores again.
+commit_restored()
+{
+	uci commit dhcp
+	sync
+	rm -f "$1"
+}
+
 # Put a dnsmasq option back, unless it no longer has the value we set ($2).
 # Without saved options the takeover is from an older version: use its defaults ($3).
 restore_dnsmasq()
@@ -55,8 +64,7 @@ stop_forward_dnsmasq()
 	restore_dnsmasq noresolv 1
 	restore_dnsmasq rebind_protection 0 1
 	restore_dnsmasq domainneeded 0 1
-	rm -f "$SMARTDNS_ORIG"
-	uci commit dhcp
+	commit_restored "$SMARTDNS_ORIG"
 	[ "$norestart" != "1" ] && restart_dnsmasq "$defer_restart"
 }
 
@@ -82,8 +90,7 @@ stop_main_dns()
 	[ -z "$dhcp_option" ] || uci_batch="$uci_batch del_list dhcp.lan.dhcp_option=\"$dhcp_option\"\n"
 	echo -e "$uci_batch" | uci batch -q -
 	restore_dnsmasq port 0
-	rm -f "$SMARTDNS_ORIG"
-	uci commit dhcp
+	commit_restored "$SMARTDNS_ORIG"
 	[ "$norestart" != "1" ] && /etc/init.d/dnsmasq restart
 }
 

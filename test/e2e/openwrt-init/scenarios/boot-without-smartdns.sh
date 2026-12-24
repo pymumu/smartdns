@@ -21,6 +21,17 @@ boot_router() {
 	wait_until 10 up 53
 }
 
+# record_syncs: from here on, every sync notes which saved options are still there and copies /etc/config/dhcp
+record_syncs() {
+	rm -f /bin/sync /tmp/syncs
+	cat > /bin/sync <<'SYNC'
+#!/bin/sh
+echo $(cd /etc/smartdns && ls | grep _original) >> /tmp/syncs
+cp /etc/config/dhcp /tmp/dhcp.synced
+SYNC
+	chmod 755 /bin/sync
+}
+
 # dnsmasq_serves <what>: after a boot without SmartDNS
 dnsmasq_serves() {
 	check "$1: SmartDNS is not running" test -z "$(sd_pid)"
@@ -68,9 +79,14 @@ for port in 53 5353; do
 	$INIT enable
 	start_working
 	$INIT disable
+	record_syncs
 	$INIT stop
 	check "port $port, disabled and stopped: /etc/config/dhcp is as it was" dhcp_same
 	check "port $port, disabled and stopped: no one-time script is left" test ! -e "$SCRIPT"
+	# a power cut now or a moment ago: the saved options go only once the restored ones are on the disk
+	same "port $port, stop: the saved options outlast the write to the disk" \
+		"dnsmasq_original" "$(tr '\n' ',' < /tmp/syncs | sed 's/,$//')"
+	check "port $port, stop: the restored options are on the disk" cmp -s /etc/config/dhcp /tmp/dhcp.synced
 done
 
 # the user runs SmartDNS beside dnsmasq and has settings of his own that look like ours
