@@ -75,6 +75,7 @@ define Package/smartdns/install
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/package/openwrt/files/etc/config/smartdns $(1)/etc/config/smartdns
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d $(1)/usr/share/smartdns
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/package/openwrt/files/usr/share/smartdns/dnsmasq-restore.sh $(1)/usr/share/smartdns/dnsmasq-restore.sh
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/package/openwrt/files/usr/share/smartdns/subscription.sh $(1)/usr/share/smartdns/subscription.sh
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/package/openwrt/files/lib/upgrade/smartdns.sh $(1)/lib/upgrade/smartdns.sh
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/package/openwrt/files/lib/upgrade/keep.d/smartdns $(1)/lib/upgrade/keep.d/smartdns
 endef

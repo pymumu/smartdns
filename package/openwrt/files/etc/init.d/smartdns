@@ -23,6 +23,9 @@ fi
 SMARTDNS_DOWNLOAD_TMP_DIR="/tmp/smartdns-download"
 SMARTDNS_DEFAULT_FORWARDING_FILE="/etc/smartdns/domain-forwarding.list"
 SMARTDNS_DEFAULT_DOMAIN_BLOCK_FILE="/etc/smartdns/domain-block.list"
+SMARTDNS_DOMAIN_ALLOW_FILE="/etc/smartdns/domain-allow.list"
+SMARTDNS_SUBSCRIPTION="/usr/share/smartdns/subscription.sh"
+SMARTDNS_SUBSCRIPTION_DIR="/etc/smartdns/subscription"
 SMARTDNS_CRONTAB="/etc/crontabs/root"
 SMARTDNS_CRON_ENTRY_FILE="$SMARTDNS_CONF_DIR/.auto-update-cron"
 SMARTDNS_CONF_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/conf.d"
@@ -403,15 +406,115 @@ client_rule_addr_append()
 	conf_append "client-rules" "$1"
 }
 
+append_line()
+{
+	echo "$1" >> "$2"
+}
+
+# The settings of a resolution group, between group-begin and group-end. A group inherits the global settings and
+# rules written before it, so only what differs is written here.
+load_group_settings()
+{
+	local section="$1"
+	local match="$2"
+	local soa=""
+
+	config_get server_group "$section" "server_group" ""
+	[ ! -z "$server_group" ] && conf_append "nameserver $server_group"
+
+	config_get speed_check_mode "$section" "speed_check_mode" ""
+	[ ! -z "$speed_check_mode" ] && conf_append "speed-check-mode" "$speed_check_mode"
+
+	# A client group without the option has dual-stack selection off; "default" follows the global setting.
+	config_get dualstack_ip_selection "$section" "dualstack_ip_selection" ""
+	[ -z "$dualstack_ip_selection" ] && [ "$match" = "client" ] && dualstack_ip_selection="0"
+	[ "$dualstack_ip_selection" = "0" ] && conf_append "dualstack-ip-selection" "no"
+	[ "$dualstack_ip_selection" = "1" ] && conf_append "dualstack-ip-selection" "yes"
+
+	config_get force_aaaa_soa "$section" "force_aaaa_soa" "0"
+	[ "$force_aaaa_soa" = "1" ] && soa="$soa 28"
+
+	config_get force_https_soa "$section" "force_https_soa" "1"
+	[ "$force_https_soa" = "1" ] && soa="$soa 65"
+
+	config_get ipset_name "$section" "ipset_name" ""
+	[ -z "$ipset_name" ] || conf_append "ipset" "$ipset_name"
+
+	config_get nftset_name "$section" "nftset_name" ""
+	[ -z "$nftset_name" ] || conf_append "nftset" "$nftset_name"
+
+	config_list_foreach "$section" "conf_files" conf_append_conf_files
+
+	config_get group_flags "$section" "group_flags" ""
+	[ -z "$group_flags" ] || conf_append "domain-rules" "/./ $group_flags"
+
+	# "-" clears what the group inherited: its own choice counts, also when it blocks nothing
+	[ -z "$soa$qtype_soa_list" ] || conf_append "force-qtype-SOA" "-"
+	[ -z "$soa" ] || conf_append "force-qtype-SOA" "$soa"
+
+	config_get block_domain_set_file "$section" "block_domain_set_file" ""
+	[ -e "$block_domain_set_file" ] && {
+		conf_append "domain-set" "-name client-block-file-${section} -file '$block_domain_set_file'"
+		conf_append "domain-rules" "/domain-set:client-block-file-${section}/ -address #"
+	}
+}
+
+# A resolution group matched by domain. "outside": every other domain, the listed ones stay with the default group.
+load_domain_group()
+{
+	local section="$1"
+	local scope="$2"
+	local typed="$SMARTDNS_VAR_CONF_DIR/group-$section.list"
+	local file url list n="0" match_args=""
+
+	rm -f "$typed"
+	config_list_foreach "$section" "domain" append_line "$typed"
+	config_get file "$section" "domain_file" ""
+	config_get url "$section" "domain_url" ""
+	[ -z "$url" ] || url="$SMARTDNS_SUBSCRIPTION_DIR/$section.list"
+
+	set --
+	for list in "$typed" "$file" "$url"; do
+		[ -n "$list" ] && [ -s "$list" ] && set -- "$@" "$list"
+	done
+	# without a domain the group has no effect, "outside" would take every domain
+	[ "$#" -gt 0 ] || return
+
+	conf_append "group-begin" "domain-group-${section}"
+	[ "$scope" = "outside" ] && {
+		conf_append "group-match" "-domain ."
+		match_args="-g default "
+	}
+	for list; do
+		n=$((n + 1))
+		conf_append "domain-set" "-name domain-group-${section}-$n -file '$list'"
+		conf_append "group-match" "${match_args}-domain domain-set:domain-group-${section}-$n"
+	done
+	load_group_settings "$section" "domain"
+	conf_append "group-end"
+}
+
+# $2 = outside: only the groups for domains outside their list, they are written first so that every other group
+# that names a domain wins over them. Empty: all other groups.
 load_client_rules()
 {
 	local section="$1"
-	local client_set_args=""
+	local pass="$2"
 	local client_set_name="$section"
-	local block_domain_set_file=""
+	local match scope this_pass=""
 
 	config_get_bool enabled "$section" "enabled" "0"
 	[ "$enabled" != "1" ] && return
+
+	config_get match "$section" "match" "client"
+	config_get scope "$section" "domain_scope" "inside"
+	[ "$match" = "domain" ] && [ "$scope" = "outside" ] && this_pass="outside"
+	[ "$this_pass" = "$pass" ] || return
+
+	[ "$match" = "domain" ] && {
+		load_domain_group "$section" "$scope"
+		return
+	}
 
 	conf_append "group-begin" "client-group-${section}"
 
@@ -424,41 +527,27 @@ load_client_rules()
 		conf_append "client-rules" "ip-set:client-rule-list-${client_set_name}"
 	}
 
-	config_get server_group "$section" "server_group" ""
-	[ ! -z "$server_group" ] && conf_append "nameserver $server_group"
-
-	config_get speed_check_mode "$section" "speed_check_mode" ""
-	[ ! -z "$speed_check_mode" ] && conf_append "speed-check-mode" "$speed_check_mode"
-
-	config_get dualstack_ip_selection "$section" "dualstack_ip_selection" "0"
-	[ "$dualstack_ip_selection" = "0" ] && conf_append "dualstack-ip-selection" "no"
-
-	config_get force_aaaa_soa "$section" "force_aaaa_soa" "0"
-	[ "$force_aaaa_soa" = "1" ] && qtype_soa_list="$qtype_soa_list 28"
-
-	config_get force_https_soa "$section" "force_https_soa" "1"
-	[ "$force_https_soa" = "1" ] && qtype_soa_list="$qtype_soa_list 65"
-
-	config_get ipset_name "$section" "ipset_name" ""
-	[ -z "$ipset_name" ] || conf_append "ipset" "$ipset_name"
-
-	config_get nftset_name "$section" "nftset_name" ""
-	[ -z "$nftset_name" ] || conf_append "nftset" "$nftset_name"
-
-	config_list_foreach "$section" "conf_files" conf_append_conf_files
-
-	[ ! -z "$qtype_soa_list" ] && {
-		conf_append "force-qtype-SOA" "-"
-		conf_append "force-qtype-SOA" "$qtype_soa_list"
-	}
-
-	config_get block_domain_set_file "$section" "block_domain_set_file" ""
-	[ -e "$block_domain_set_file" ] && {
-		conf_append "domain-set" "-name client-block-file-${client_set_name} -file '$block_domain_set_file'"
-		conf_append "domain-rules" "/domain-set:client-block-file-${client_set_name}/ -address #"
-	}
+	load_group_settings "$section" "client"
 
 	conf_append "group-end"
+}
+
+# The lists of subscription.sh: block, and allow what the list excepts
+load_block_subscription()
+{
+	local section="$1"
+
+	config_get_bool enabled "$section" "enabled" "1"
+	[ "$enabled" = "1" ] || return
+
+	[ -s "$SMARTDNS_SUBSCRIPTION_DIR/$section.list" ] && {
+		conf_append "domain-set" "-name block-subscription-$section -file '$SMARTDNS_SUBSCRIPTION_DIR/$section.list'"
+		conf_append "domain-rules" "/domain-set:block-subscription-$section/ -address #"
+	}
+	[ -s "$SMARTDNS_SUBSCRIPTION_DIR/$section.allow" ] && {
+		conf_append "domain-set" "-name allow-subscription-$section -file '$SMARTDNS_SUBSCRIPTION_DIR/$section.allow'"
+		conf_append "domain-rules" "/domain-set:allow-subscription-$section/ -address -"
+	}
 }
 
 load_domain_rule_list()
@@ -978,6 +1067,7 @@ load_service()
 
 	config_list_foreach "$section" "hosts_files" conf_append_hosts_files
 
+	config_foreach load_client_rules "client-rule" "outside"
 	config_foreach load_client_rules "client-rule"
 
 	config_foreach load_domain_rules "domain-rule"
@@ -987,6 +1077,14 @@ load_service()
 	config_foreach load_IP_rule_list "ip-rule"
 
 	config_foreach load_IP_rule_list "ip-rule-list"
+
+	config_foreach load_block_subscription "block-subscription"
+
+	# an allowed domain wins over every block list, with its subdomains
+	[ -s "$SMARTDNS_DOMAIN_ALLOW_FILE" ] && {
+		conf_append "domain-set" "-name domain-allow-list -file $SMARTDNS_DOMAIN_ALLOW_FILE"
+		conf_append "domain-rules" "/domain-set:domain-allow-list/ -address -"
+	}
 
 	{
 		echo "conf-file $ADDRESS_CONF"
@@ -1119,10 +1217,14 @@ check_and_add_entry() {
 }
 
 updatefiles() {
+	# downloads do not hold the service lock
+	flock -u 1000
 	config_load "smartdns"
 	[ ! -d "$SMARTDNS_DOWNLOAD_TMP_DIR" ] && mkdir -p "$SMARTDNS_DOWNLOAD_TMP_DIR"
 	config_foreach download_file "download-file"
 	rm -rf "$SMARTDNS_DOWNLOAD_TMP_DIR" >/dev/null 2>&1
+	"$SMARTDNS_SUBSCRIPTION" fetch
+	flock 1000
 	reload_service
 }
 
@@ -1220,6 +1322,8 @@ start_service()
 	check_and_add_entry
 	config_load "smartdns"
 	config_foreach load_service "smartdns"
+	# downloads new lists and removes those of removed subscriptions; without the service lock
+	"$SMARTDNS_SUBSCRIPTION" apply new >/dev/null 2>&1 1000>&- &
 }
 
 reload_service()
