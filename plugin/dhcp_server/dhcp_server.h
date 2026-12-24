@@ -337,6 +337,8 @@ void dhcpv6_import_odhcpd(struct dhcp_server *srv, const char *path);
  * authentication option with its key for the reply, else -1. */
 int dhcpv6_reconf_answered(struct dhcp_server *srv, const uint8_t *duid, int duid_len, const struct in6_addr *addr,
 						   int accept, uint8_t auth[DHCPV6_RECONF_AUTH_LEN]);
+/* The client has renewed without saying whether it accepts: what it said before stays, it has been told. */
+void dhcpv6_reconf_renewed(struct dhcp_server *srv, const uint8_t *duid, int duid_len, const struct in6_addr *addr);
 /* The prefixes have changed: tells the clients to renew, until they do. */
 void dhcpv6_reconf_start(struct dhcp_server *srv);
 /* Sends what is due, called every second. */

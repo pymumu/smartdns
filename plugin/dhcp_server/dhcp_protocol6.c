@@ -746,6 +746,12 @@ static uint8_t *_add_reconfigure(struct dhcpv6_exchange *x, uint8_t *opt, uint8_
 	uint8_t auth[DHCPV6_RECONF_AUTH_LEN];
 	int accept = dhcpv6_find_option(options, options_len, DHCPV6_OPT_RECONF_ACCEPT, NULL) != NULL;
 
+	/* clients say it when they ask for a binding, not every one repeats it when renewing */
+	if (!accept && (x->type == DHCPV6_RENEW || x->type == DHCPV6_REBIND)) {
+		dhcpv6_reconf_renewed(x->srv, x->duid, x->duid_len, &x->from->sin6_addr);
+		return opt;
+	}
+
 	if (x->type != DHCPV6_SOLICIT &&
 		dhcpv6_reconf_answered(x->srv, x->duid, x->duid_len, &x->from->sin6_addr, accept, auth) == 0) {
 		opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_AUTH, sizeof(auth), auth);

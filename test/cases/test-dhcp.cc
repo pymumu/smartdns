@@ -1002,7 +1002,9 @@ TEST_F(DHCP, v6_tells_clients_to_renew_after_a_prefix_change)
 	auto request = [&](uint8_t type, const Bytes &duid, bool accept) {
 		Bytes options;
 		AddOption6(options, 1, duid);
-		AddOption6(options, 2, SERVER_DUID);
+		if (type != 6) {
+			AddOption6(options, 2, SERVER_DUID);
+		}
 		AddOption6(options, 3, ia);
 		if (accept) {
 			AddOption6(options, 20, {});
@@ -1056,11 +1058,21 @@ TEST_F(DHCP, v6_tells_clients_to_renew_after_a_prefix_change)
 	EXPECT_EQ(seen.count(DUID), 1u);
 	EXPECT_EQ(seen.count(long_duid), 1u);
 
-	/* one renews and is left alone, the other is told again */
-	EXPECT_EQ(request(5, DUID, true).size(), 28u);
+	/* one renews, as odhcp6c without repeating that it accepts, and is left alone; the other is told again */
+	EXPECT_TRUE(request(5, DUID, false).empty());
 	seen = reconfigured(4500);
 	EXPECT_EQ(seen.count(DUID), 0u);
 	EXPECT_GE(seen[long_duid], 1);
+
+	/* the next changes reach both again */
+	for (const std::string change : {"add fd66::1/64", "del fd68::1/64"}) {
+		ASSERT_TRUE(Sh("ip -6 addr " + change + " dev " + lan.server_if + (change[0] == 'a' ? " nodad" : "")));
+		seen = reconfigured(1500);
+		EXPECT_EQ(seen.count(DUID), 1u) << change;
+		EXPECT_EQ(seen.count(long_duid), 1u) << change;
+		request(5, DUID, false);
+		request(6, long_duid, false);
+	}
 }
 
 TEST_F(DHCP, v6_takes_addresses_back_when_no_prefix_is_left)

@@ -207,6 +207,16 @@ static int _has_lease(const struct dhcp_server *srv, const uint8_t *duid, int du
 	return 0;
 }
 
+void dhcpv6_reconf_renewed(struct dhcp_server *srv, const uint8_t *duid, int duid_len, const struct in6_addr *addr)
+{
+	for (struct dhcpv6_reconf *client = srv->reconfs; client != NULL; client = client->next) {
+		if (client->duid_len == duid_len && memcmp(client->duid, duid, (size_t)duid_len) == 0) {
+			client->addr = *addr;
+			client->tries_left = 0;
+		}
+	}
+}
+
 int dhcpv6_reconf_answered(struct dhcp_server *srv, const uint8_t *duid, int duid_len, const struct in6_addr *addr,
 						   int accept, uint8_t auth[DHCPV6_RECONF_AUTH_LEN])
 {
