@@ -41,9 +41,7 @@
 #define DHCPV6_OPT_IA_NA 3
 #define DHCPV6_OPT_IAADDR 5
 #define DHCPV6_OPT_ORO 6
-#define DHCPV6_OPT_AUTH 11
 #define DHCPV6_OPT_STATUS_CODE 13
-#define DHCPV6_OPT_RECONF_ACCEPT 20
 #define DHCPV6_OPT_DNS_SERVERS 23
 #define DHCPV6_OPT_DOMAIN_LIST 24
 #define DHCPV6_OPT_IA_PD 25
@@ -419,10 +417,10 @@ static size_t dhcp_build_ra_packet(struct dhcp_server *srv, uint8_t *buf, size_t
 
 	for (int i = 0; i < srv->prefix_count; i++) {
 		const struct dhcp_prefix *prefix = &srv->prefixes[i];
-		/* a deprecated prefix has preferred lifetime 0, hosts stop using its addresses */
+		/* preferred lifetime 0: hosts stop using the addresses; valid lifetime 0: DHCPv6 clients ask again */
 		uint32_t valid = dhcp_prefix_valid(srv, prefix);
 
-		if (valid != 0 && ptr + 32 <= buf + buf_len) {
+		if ((valid != 0 || prefix->gone) && ptr + 32 <= buf + buf_len) {
 			ptr = dhcp_ra_add_prefix_option(ptr, prefix, valid, dhcp_prefix_preferred(srv, prefix), autonomous);
 		}
 	}
@@ -739,27 +737,6 @@ static int _confirm(struct dhcp_server *srv, const uint8_t *options, size_t len)
 	return result;
 }
 
-/* Lets a client that accepts it be told to renew, with the key that proves it was this server. */
-static uint8_t *_add_reconfigure(struct dhcpv6_exchange *x, uint8_t *opt, uint8_t *end, const uint8_t *options,
-								 size_t options_len)
-{
-	uint8_t auth[DHCPV6_RECONF_AUTH_LEN];
-	int accept = dhcpv6_find_option(options, options_len, DHCPV6_OPT_RECONF_ACCEPT, NULL) != NULL;
-
-	/* clients say it when they ask for a binding, not every one repeats it when renewing */
-	if (!accept && (x->type == DHCPV6_RENEW || x->type == DHCPV6_REBIND)) {
-		dhcpv6_reconf_renewed(x->srv, x->duid, x->duid_len, &x->from->sin6_addr);
-		return opt;
-	}
-
-	if (x->type != DHCPV6_SOLICIT &&
-		dhcpv6_reconf_answered(x->srv, x->duid, x->duid_len, &x->from->sin6_addr, accept, auth) == 0) {
-		opt = dhcpv6_add_option(opt, end, DHCPV6_OPT_AUTH, sizeof(auth), auth);
-	}
-
-	return accept ? dhcpv6_add_option(opt, end, DHCPV6_OPT_RECONF_ACCEPT, 0, NULL) : opt;
-}
-
 static void _answer(struct dhcpv6_exchange *x, const struct dhcpv6_packet *packet, size_t len)
 {
 	struct dhcp_server *srv = x->srv;
@@ -818,7 +795,6 @@ static void _answer(struct dhcpv6_exchange *x, const struct dhcpv6_packet *packe
 				_set_client_name(srv, packet, options_len, x->duid, x->duid_len);
 			}
 			opt = dhcpv6_add_requested_options(opt, end, srv, packet, len);
-			opt = _add_reconfigure(x, opt, end, options, options_len);
 		}
 	}
 

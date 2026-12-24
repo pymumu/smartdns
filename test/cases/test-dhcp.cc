@@ -31,8 +31,6 @@
 
 #include <algorithm>
 #include <fstream>
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <random>
 #include <sys/mman.h>
 
@@ -976,103 +974,50 @@ TEST_F(DHCP, v6_keeps_the_interface_id_over_a_prefix_change)
 	EXPECT_EQ(renewed.items[address].second, 0u);
 	EXPECT_TRUE(LeaseFileHas(" fd68::" + suffix + " ")) << LeaseFile();
 
-	/* hosts that configured themselves stop using the old prefix too */
+	/* hosts stop using the old prefix, DHCPv6 clients ask again (RFC 9096 3.5) */
 	auto prefixes = Prefixes(Advertisement(lan));
 	ASSERT_EQ(prefixes.count("fd66::"), 1u);
 	EXPECT_EQ(prefixes["fd66::"].first, 0u);
-	EXPECT_GT(prefixes["fd66::"].second, 0u);
+	EXPECT_EQ(prefixes["fd66::"].second, 0u);
 	EXPECT_GT(prefixes["fd68::"].first, 0u);
 }
 
-/* RFC 8415 18.3.11: clients that accept it are told at once that a prefix is gone */
-TEST_F(DHCP, v6_tells_clients_to_renew_after_a_prefix_change)
+/* a host may miss one advertisement, and with a short lease its address may not run out between two */
+TEST_F(DHCP, v6_repeats_the_advertisement_of_a_change)
 {
-	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	ASSERT_TRUE(server.Start(Config(std::string(MANAGED) + "dhcp_server.lease-time 120\n")));
 	WaitForLink(lan);
-	Dhcp6Client client(lan);
-	Bytes ia;
-	Put32(ia, 1);
-	Put32(ia, 0);
-	Put32(ia, 0);
+	EXPECT_FALSE(Advertisement(lan).empty());
 
-	/* the digest of the longer message needs a block of padding more */
-	Bytes long_duid = {0, 2};
-	long_duid.resize(62, 7);
-	std::map<Bytes, Bytes> keys;
-	auto request = [&](uint8_t type, const Bytes &duid, bool accept) {
-		Bytes options;
-		AddOption6(options, 1, duid);
-		if (type != 6) {
-			AddOption6(options, 2, SERVER_DUID);
+	int fd = -1;
+	ASSERT_TRUE(lan.InClient([&] {
+		int on = 1;
+		fd = socket(AF_INET6, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMPV6);
+		setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
+		return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, lan.client_if.c_str(), lan.client_if.size() + 1) == 0;
+	}));
+	ASSERT_TRUE(Sh("ip -6 addr del fd66::1/64 dev " + lan.server_if));
+
+	/* at once, twice again after 10 seconds each, then every third of the lease */
+	int count = 0;
+	time_t end = time(NULL) + 75;
+	struct pollfd wait = {fd, POLLIN, 0};
+	while (count < 4 && time(NULL) < end) {
+		Bytes data(1500);
+		struct in6_addr to = {};
+		if (poll(&wait, 1, 1000) <= 0) {
+			continue;
 		}
-		AddOption6(options, 3, ia);
-		if (accept) {
-			AddOption6(options, 20, {});
+		ssize_t len = ReceiveTo(fd, data, to);
+		if (len < 16 || data[0] != 134 || !IN6_IS_ADDR_MULTICAST(&to)) {
+			continue;
 		}
-		return Find6(client.Exchange(type, options), 4, 11);
-	};
-	for (const Bytes &duid : {DUID, long_duid}) {
-		Bytes auth = request(3, duid, true);
-		ASSERT_EQ(auth.size(), 28u);
-		EXPECT_EQ(auth[0], 3);
-		EXPECT_EQ(auth[11], 1);
-		keys[duid] = Bytes(auth.begin() + 12, auth.end());
+		data.resize(len);
+		auto prefixes = Prefixes(data);
+		count += prefixes.count("fd66::") == 1 && prefixes["fd66::"].second == 0;
 	}
-	ASSERT_NE(keys[DUID], keys[long_duid]);
-	Bytes silent = DUID;
-	silent.back() = 9;
-	EXPECT_TRUE(request(3, silent, false).empty()) << "a key for a client that does not accept it";
-
-	auto reconfigured = [&](int timeout_ms) {
-		std::map<Bytes, int> seen;
-		struct pollfd wait = {lan.v6, POLLIN, 0};
-		while (poll(&wait, 1, timeout_ms) > 0) {
-			Bytes data(1500);
-			ssize_t len = recv(lan.v6, data.data(), data.size(), 0);
-			if (len < 4 || data[0] != 10) {
-				continue;
-			}
-			data.resize(len);
-			Bytes duid = Find6(data, 4, 1);
-			seen[duid]++;
-			EXPECT_EQ(Find6(data, 4, 2), SERVER_DUID);
-			EXPECT_EQ(Find6(data, 4, 19), Bytes({5}));
-			if (Find6(data, 4, 11).size() != 28 || keys.count(duid) == 0) {
-				ADD_FAILURE() << "no authentication, or not a client that accepts it";
-				continue;
-			}
-			Bytes digest(data.end() - 16, data.end());
-			std::fill(data.end() - 16, data.end(), 0);
-			Bytes expected(16);
-			unsigned int size = 0;
-			HMAC(EVP_md5(), keys[duid].data(), 16, data.data(), data.size(), expected.data(), &size);
-			EXPECT_EQ(digest, expected);
-		}
-		return seen;
-	};
-
-	ASSERT_TRUE(Sh("ip -6 addr add fd68::1/64 dev " + lan.server_if + " nodad && ip -6 addr del fd66::1/64 dev " +
-				   lan.server_if));
-	auto seen = reconfigured(1500);
-	EXPECT_EQ(seen.size(), 2u);
-	EXPECT_EQ(seen.count(DUID), 1u);
-	EXPECT_EQ(seen.count(long_duid), 1u);
-
-	/* one renews, as odhcp6c without repeating that it accepts, and is left alone; the other is told again */
-	EXPECT_TRUE(request(5, DUID, false).empty());
-	seen = reconfigured(4500);
-	EXPECT_EQ(seen.count(DUID), 0u);
-	EXPECT_GE(seen[long_duid], 1);
-
-	/* the next changes reach both again */
-	for (const std::string change : {"add fd66::1/64", "del fd68::1/64"}) {
-		ASSERT_TRUE(Sh("ip -6 addr " + change + " dev " + lan.server_if + (change[0] == 'a' ? " nodad" : "")));
-		seen = reconfigured(1500);
-		EXPECT_EQ(seen.count(DUID), 1u) << change;
-		EXPECT_EQ(seen.count(long_duid), 1u) << change;
-		request(5, DUID, false);
-		request(6, long_duid, false);
-	}
+	close(fd);
+	EXPECT_EQ(count, 4);
 }
 
 TEST_F(DHCP, v6_takes_addresses_back_when_no_prefix_is_left)

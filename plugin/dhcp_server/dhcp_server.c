@@ -38,7 +38,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define DHCP_RA_INTERVAL 300
+#define DHCP_RA_INTERVAL 300 /* at most */
 /* sleeping or wireless hosts miss a single multicast packet */
 #define DHCP_RA_REPEAT 2
 #define DHCP_RA_REPEAT_INTERVAL 10
@@ -484,6 +484,15 @@ static time_t _follow_clock(struct dhcp_server *srv)
 	return now;
 }
 
+/* Addresses live as long as a lease: they are refreshed well before that. */
+static time_t _ra_interval(const struct dhcp_server *srv)
+{
+	if (srv->ra_repeat > 0) {
+		return DHCP_RA_REPEAT_INTERVAL;
+	}
+	return srv->conf.lease_time / 3 < DHCP_RA_INTERVAL ? srv->conf.lease_time / 3 : DHCP_RA_INTERVAL;
+}
+
 static void *_thread(void *arg)
 {
 	struct dhcp_server *srv = arg;
@@ -558,12 +567,10 @@ static void *_thread(void *arg)
 			last_refresh = now;
 			_receive_netlink(srv);
 		}
-		dhcpv6_reconf_run(srv);
 		if (srv->routes_dirty && srv->netlink_fd >= 0) {
 			dhcp_routes_sync(srv);
 		}
-		if (srv->ra_sock >= 0 && llabs((long long)(now - srv->last_ra_time)) >=
-									 (srv->ra_repeat > 0 ? DHCP_RA_REPEAT_INTERVAL : DHCP_RA_INTERVAL)) {
+		if (srv->ra_sock >= 0 && llabs((long long)(now - srv->last_ra_time)) >= _ra_interval(srv)) {
 			srv->ra_repeat -= srv->ra_repeat > 0;
 			dhcp_send_ra(srv, NULL);
 		}
@@ -595,7 +602,6 @@ static void _stop(int drop_routes)
 		close(server.event_fd);
 		_close_sockets(&server);
 		dhcp_leases_free(&server);
-		dhcpv6_reconf_free(&server);
 	}
 
 	dhcp_conf_free(&server.conf);

@@ -128,7 +128,7 @@ uint32_t dhcp_prefix_valid(const struct dhcp_server *srv, const struct dhcp_pref
 {
 	int64_t left = prefix->valid_until - _monotonic();
 
-	if (left <= 0) {
+	if (left <= 0 || prefix->gone) {
 		return 0;
 	}
 	return left < srv->conf.lease_time ? (uint32_t)left : srv->conf.lease_time;
@@ -433,7 +433,7 @@ static uint32_t _delegation_subnet(const struct dhcp_server *srv, const struct i
 
 /*
  * Reads the prefixes of the link again. A prefix that is gone stays for a
- * while with preferred lifetime 0, so that hosts stop using it (RFC 7084).
+ * while with lifetimes 0, so that hosts stop using it (RFC 9096).
  * Returns 1 when hosts have to be told.
  */
 int dhcp_prefixes_refresh(struct dhcp_server *srv)
@@ -466,11 +466,16 @@ int dhcp_prefixes_refresh(struct dhcp_server *srv)
 			}
 		}
 
-		if (!found && old->valid_until > now) {
-			int64_t until =
-				old->valid_until < now + DHCP_DEPRECATED_TIME ? old->valid_until : now + DHCP_DEPRECATED_TIME;
-			changed |= old->preferred_until != 0;
-			_add_prefix(now_list, &old->prefix, old->len, 0, old->preferred_until == 0 ? old->valid_until : until);
+		if (!found && old->valid_until > now && now_list->count < DHCP_MAX_PREFIXES) {
+			struct dhcp_prefix *item = &now_list->items[now_list->count++];
+			*item = *old;
+			if (!old->gone) {
+				item->gone = 1;
+				item->preferred_until = 0;
+				item->valid_until =
+					old->valid_until < now + DHCP_DEPRECATED_TIME ? old->valid_until : now + DHCP_DEPRECATED_TIME;
+				changed = 1;
+			}
 		}
 	}
 	changed |= now_list->count != srv->prefix_count;
@@ -481,7 +486,6 @@ int dhcp_prefixes_refresh(struct dhcp_server *srv)
 	if (changed) {
 		/* the lease file names the addresses */
 		srv->leases_changed = 1;
-		dhcpv6_reconf_start(srv);
 	}
 
 	return changed || default_route != srv->has_default_route;

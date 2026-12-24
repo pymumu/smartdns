@@ -130,7 +130,8 @@ struct dhcp_prefix {
 	struct in6_addr prefix;
 	int len;
 	int64_t preferred_until; /* 0: deprecated */
-	int64_t valid_until;
+	int64_t valid_until;     /* gone: when it is forgotten */
+	int gone;                /* no longer on the interface */
 };
 
 struct dhcp_ipv4_option {
@@ -271,8 +272,6 @@ struct dhcp_server {
 	int64_t clock_offset; /* wall clock minus monotonic clock */
 	time_t last_ra_time;
 	int ra_repeat; /* further advertisements of a change, sent soon */
-	struct dhcpv6_reconf *reconfs;
-	uint64_t reconf_replay;
 };
 
 void dhcp_leases_load(struct dhcp_server *srv);
@@ -328,22 +327,6 @@ void dhcpv6_write_leases(struct dhcp_server *srv, FILE *fp);
 void dhcpv6_load_line(struct dhcp_server *srv, time_t expires, const char *iaid, char *address, const char *name,
 					  const char *duid);
 void dhcpv6_import_odhcpd(struct dhcp_server *srv, const char *path);
-
-/* Reconfigure ------------------------------------------------------------ */
-
-#define DHCPV6_RECONF_AUTH_LEN 28
-
-/* A client gets a reply about its bindings; accept: it can be told to renew. Returns 0 and the data of the
- * authentication option with its key for the reply, else -1. */
-int dhcpv6_reconf_answered(struct dhcp_server *srv, const uint8_t *duid, int duid_len, const struct in6_addr *addr,
-						   int accept, uint8_t auth[DHCPV6_RECONF_AUTH_LEN]);
-/* The client has renewed without saying whether it accepts: what it said before stays, it has been told. */
-void dhcpv6_reconf_renewed(struct dhcp_server *srv, const uint8_t *duid, int duid_len, const struct in6_addr *addr);
-/* The prefixes have changed: tells the clients to renew, until they do. */
-void dhcpv6_reconf_start(struct dhcp_server *srv);
-/* Sends what is due, called every second. */
-void dhcpv6_reconf_run(struct dhcp_server *srv);
-void dhcpv6_reconf_free(struct dhcp_server *srv);
 
 /* protocol --------------------------------------------------------------- */
 
