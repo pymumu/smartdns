@@ -88,10 +88,10 @@ Addresses and delegated prefixes are chosen as odhcpd chooses them, so devices
 keep their addresses when this replaces odhcpd. A lease remembers the interface
 id (or the subnet number of a delegated prefix), not a full address: every usable
 prefix is offered with that id, and after the upstream prefix changes the id
-stays. A prefix that is gone is announced for up to two hours with lifetimes 0
-(RFC 9096), on which DHCPv6 clients ask for new addresses at once. Lifetimes
-follow those of the upstream prefix, capped by `lease-time`. Without a default
-route the router lifetime is 0.
+stays. A prefix that is deprecated or gone is announced for up to two hours with
+lifetimes 0 (RFC 9096), on which DHCPv6 clients ask for new addresses at once.
+Lifetimes follow those of the upstream prefix, capped by `lease-time`. Without a
+default route the router lifetime is 0.
 
 Hosts are told the /64 of the LAN, the first one of a larger prefix; the rest is
 for delegation.

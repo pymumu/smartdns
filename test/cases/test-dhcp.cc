@@ -933,6 +933,9 @@ Bytes Hex(const std::string &text)
 
 const char *const MANAGED = "dhcp_server.ipv6.enable yes\ndhcp_server.ipv6.mode managed,pd\n";
 
+/* netifd keeps the address of a lost line, deprecated */
+const std::string LOSE_LINE = "ip -6 addr change fd66::1/64 preferred_lft 0 valid_lft 3000 dev ";
+
 /* both sides can send once duplicate detection of their link local addresses is over */
 void WaitForLink(Lan &lan)
 {
@@ -996,7 +999,7 @@ TEST_F(DHCP, v6_repeats_the_advertisement_of_a_change)
 		setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
 		return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, lan.client_if.c_str(), lan.client_if.size() + 1) == 0;
 	}));
-	ASSERT_TRUE(Sh("ip -6 addr del fd66::1/64 dev " + lan.server_if));
+	ASSERT_TRUE(Sh(LOSE_LINE + lan.server_if));
 
 	/* at once, twice again after 10 seconds each, then every third of the lease */
 	int count = 0;
@@ -1028,7 +1031,7 @@ TEST_F(DHCP, v6_takes_addresses_back_when_no_prefix_is_left)
 	std::string address = Ask(client, 3, DUID).Current();
 	ASSERT_EQ(address.rfind("fd66::", 0), 0u) << address;
 
-	ASSERT_TRUE(Sh("ip -6 addr del fd66::1/64 dev " + lan.server_if));
+	ASSERT_TRUE(Sh(LOSE_LINE + lan.server_if));
 	usleep(500000);
 	Binding renewed = Ask(client, 5, DUID, false, address);
 	ASSERT_EQ(renewed.items.count(address), 1u) << "the old address is not taken back";

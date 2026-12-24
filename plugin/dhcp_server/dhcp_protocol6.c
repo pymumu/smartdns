@@ -417,11 +417,11 @@ static size_t dhcp_build_ra_packet(struct dhcp_server *srv, uint8_t *buf, size_t
 
 	for (int i = 0; i < srv->prefix_count; i++) {
 		const struct dhcp_prefix *prefix = &srv->prefixes[i];
-		/* preferred lifetime 0: hosts stop using the addresses; valid lifetime 0: DHCPv6 clients ask again */
-		uint32_t valid = dhcp_prefix_valid(srv, prefix);
 
-		if ((valid != 0 || prefix->gone) && ptr + 32 <= buf + buf_len) {
-			ptr = dhcp_ra_add_prefix_option(ptr, prefix, valid, dhcp_prefix_preferred(srv, prefix), autonomous);
+		/* a deprecated one has lifetimes 0: hosts stop using its addresses and DHCPv6 clients ask again */
+		if (ptr + 32 <= buf + buf_len) {
+			ptr = dhcp_ra_add_prefix_option(ptr, prefix, dhcp_prefix_valid(srv, prefix),
+											dhcp_prefix_preferred(srv, prefix), autonomous);
 		}
 	}
 

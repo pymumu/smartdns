@@ -124,11 +124,13 @@ uint32_t dhcp_prefix_preferred(const struct dhcp_server *srv, const struct dhcp_
 	return left < valid ? (uint32_t)left : valid;
 }
 
+/* A deprecated prefix is not valid either: netifd keeps the address of a lost line on the interface that way. */
 uint32_t dhcp_prefix_valid(const struct dhcp_server *srv, const struct dhcp_prefix *prefix)
 {
-	int64_t left = prefix->valid_until - _monotonic();
+	int64_t now = _monotonic();
+	int64_t left = prefix->valid_until - now;
 
-	if (left <= 0 || prefix->gone) {
+	if (left <= 0 || prefix->preferred_until <= now) {
 		return 0;
 	}
 	return left < srv->conf.lease_time ? (uint32_t)left : srv->conf.lease_time;
@@ -466,16 +468,11 @@ int dhcp_prefixes_refresh(struct dhcp_server *srv)
 			}
 		}
 
-		if (!found && old->valid_until > now && now_list->count < DHCP_MAX_PREFIXES) {
-			struct dhcp_prefix *item = &now_list->items[now_list->count++];
-			*item = *old;
-			if (!old->gone) {
-				item->gone = 1;
-				item->preferred_until = 0;
-				item->valid_until =
-					old->valid_until < now + DHCP_DEPRECATED_TIME ? old->valid_until : now + DHCP_DEPRECATED_TIME;
-				changed = 1;
-			}
+		if (!found && old->valid_until > now) {
+			int64_t until =
+				old->valid_until < now + DHCP_DEPRECATED_TIME ? old->valid_until : now + DHCP_DEPRECATED_TIME;
+			changed |= old->preferred_until != 0;
+			_add_prefix(now_list, &old->prefix, old->len, 0, old->preferred_until == 0 ? old->valid_until : until);
 		}
 	}
 	changed |= now_list->count != srv->prefix_count;

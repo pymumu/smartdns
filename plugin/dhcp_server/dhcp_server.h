@@ -130,8 +130,7 @@ struct dhcp_prefix {
 	struct in6_addr prefix;
 	int len;
 	int64_t preferred_until; /* 0: deprecated */
-	int64_t valid_until;     /* gone: when it is forgotten */
-	int gone;                /* no longer on the interface */
+	int64_t valid_until;
 };
 
 struct dhcp_ipv4_option {
