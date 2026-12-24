@@ -116,3 +116,37 @@ start_working() {
 	$INIT start
 	wait_state 20 working
 }
+
+# upstream <port> <address>: an upstream server that answers every name under "example" with the address
+upstream() {
+	printf 'bind 127.0.0.1:%s\ncache-size 0\nspeed-check-mode none\naddress /example/%s\n' "$1" "$2" > "/tmp/upstream$1.conf"
+	setsid /usr/sbin/smartdns -f -p "/tmp/upstream$1.pid" -c "/tmp/upstream$1.conf" > /dev/null 2>&1 &
+	wait_until 10 up "$1"
+}
+# add_server <port of upstream()> [server group]
+add_server() {
+	uci batch > /dev/null <<SERVER
+add smartdns server
+set smartdns.@server[-1].type='udp'
+set smartdns.@server[-1].ip='127.0.0.1'
+set smartdns.@server[-1].port='$1'
+SERVER
+	[ -z "${2:-}" ] || {
+		uci set "smartdns.@server[-1].server_group=$2"
+		uci set "smartdns.@server[-1].exclude_default_group=1"
+	}
+}
+# SmartDNS on port 5353 beside dnsmasq, every answer asked from upstream(): no cache, no speed test
+lists_setup() {
+	setup 5353
+	upstream 5601 10.0.0.1
+	sd_set auto_set_dnsmasq 0
+	sd_set speed_check_mode none
+	sd_set cache_size 0
+	: > /etc/smartdns/custom.conf
+	add_server 5601
+	uci commit smartdns
+}
+# gets <name> <address>: SmartDNS on port 5353 answers so within a few seconds
+gets_now() { [ "$(answers 5353 "$1")" = "$2" ]; }
+gets() { same "$1 -> ${2:-blocked}" "$2" "$(wait_until 5 gets_now "$1" "$2"; answers 5353 "$1")"; }
