@@ -494,24 +494,25 @@ load_domain_group()
 	conf_append "group-end"
 }
 
-# $2 = outside: only the groups for domains outside their list, they are written first so that every other group
-# that names a domain wins over them. Empty: all other groups.
+# $2 selects the groups to write: "client", "outside" (domains outside their list) or "domain".
 load_client_rules()
 {
 	local section="$1"
 	local pass="$2"
 	local client_set_name="$section"
-	local match scope this_pass=""
+	local match scope
 
 	config_get_bool enabled "$section" "enabled" "0"
 	[ "$enabled" != "1" ] && return
 
 	config_get match "$section" "match" "client"
-	config_get scope "$section" "domain_scope" "inside"
-	[ "$match" = "domain" ] && [ "$scope" = "outside" ] && this_pass="outside"
-	[ "$this_pass" = "$pass" ] || return
-
 	[ "$match" = "domain" ] && {
+		config_get scope "$section" "domain_scope" "inside"
+		[ "$scope" = "outside" ] && match="outside"
+	}
+	[ "$match" = "$pass" ] || return
+
+	[ "$match" = "client" ] || {
 		load_domain_group "$section" "$scope"
 		return
 	}
@@ -1073,8 +1074,7 @@ load_service()
 
 	config_list_foreach "$section" "hosts_files" conf_append_hosts_files
 
-	config_foreach load_client_rules "client-rule" "outside"
-	config_foreach load_client_rules "client-rule"
+	config_foreach load_client_rules "client-rule" "client"
 
 	config_foreach load_domain_rules "domain-rule"
 
@@ -1097,6 +1097,11 @@ load_service()
 		echo "conf-file $BLACKLIST_IP_CONF"
 		echo "conf-file $CUSTOM_CONF"
 	} >> $SMARTDNS_CONF_TMP
+
+	# A group only gets the rules written before it: the groups by domain come last, with the block lists and
+	# addresses. "outside" first, so that every group that names a domain wins over it.
+	config_foreach load_client_rules "client-rule" "outside"
+	config_foreach load_client_rules "client-rule" "domain"
 	mv $SMARTDNS_CONF_TMP $SMARTDNS_CONF
 
 	procd_open_instance "smartdns"

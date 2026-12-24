@@ -804,8 +804,7 @@ function addGroupMatchTab(s) {
 	o.default = 'client';
 
 	o = s.taboption('match', form.ListValue, 'domain_scope', _('Range'),
-		_('Outside the list: the listed domains use the default settings, every other domain uses this group. '
-			+ 'Groups by device then have no effect.'));
+		_('Outside the list: the listed domains use the default settings, every other domain uses this group.'));
 	o.widget = 'radio';
 	o.value('inside', _('Domains in the list'));
 	o.value('outside', _('Domains outside the list'));
@@ -854,9 +853,9 @@ function addGroupMatchTab(s) {
 function addGroups(ms, status, forwarding) {
 	var s = gridSection(ms, 'groups', '__groups__', 'client-rule', null,
 		_('Give some domains or devices their own upstream servers and settings. Everything else uses the default settings. '
-			+ 'When several groups match: of two groups with the same domain or device the lower one in the list wins, '
-			+ 'but a longer domain or a smaller subnet wins over a shorter or larger one; between a group by domain and '
-			+ 'a group by device the upper one wins.'));
+			+ 'When several groups match: a group by device wins over a group by domain; of two groups with the same domain '
+			+ 'or device the lower one in the list wins, but a longer domain or a smaller subnet wins over a shorter or larger one. '
+			+ 'Block lists and fixed addresses do not apply to the devices of a group by device.'));
 	var holds = function (section) {
 		return forwardingOptions.some(function (key) { return section[key] })
 			|| section.force_aaaa_soa === '1' || (section['.index'] != null && /^\s*[^#\s]/m.test(forwarding));

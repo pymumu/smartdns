@@ -904,8 +904,8 @@ msgstr "按设备"
 msgid "Range"
 msgstr "范围"
 
-msgid "Outside the list: the listed domains use the default settings, every other domain uses this group. Groups by device then have no effect."
-msgstr "“列表外的域名”表示：列表里的域名用默认设置，其余全部用本组；此时按设备匹配的组不再起作用。"
+msgid "Outside the list: the listed domains use the default settings, every other domain uses this group."
+msgstr "“列表外的域名”表示：列表里的域名用默认设置，其余全部用本组。"
 
 msgid "Domains in the list"
 msgstr "列表内的域名"
@@ -931,8 +931,8 @@ msgstr "订阅网址"
 msgid "Updated at the update time on the Ad Blocking tab."
 msgstr "按“广告屏蔽”页中的更新时间自动更新。"
 
-msgid "Give some domains or devices their own upstream servers and settings. Everything else uses the default settings. When several groups match: of two groups with the same domain or device the lower one in the list wins, but a longer domain or a smaller subnet wins over a shorter or larger one; between a group by domain and a group by device the upper one wins."
-msgstr "让一部分域名或设备使用单独的上游服务器和解析设置，其余请求使用默认设置。同时匹配多个组时：域名或设备相同的两个组，列表中靠下的生效，但更长的域名、更小的网段优先；按域名的组与按设备的组之间，靠上的生效。"
+msgid "Give some domains or devices their own upstream servers and settings. Everything else uses the default settings. When several groups match: a group by device wins over a group by domain; of two groups with the same domain or device the lower one in the list wins, but a longer domain or a smaller subnet wins over a shorter or larger one. Block lists and fixed addresses do not apply to the devices of a group by device."
+msgstr "让一部分域名或设备使用单独的上游服务器和解析设置，其余请求使用默认设置。同时匹配多个组时：按设备的组优先于按域名的组；域名或设备相同的两个组，列表中靠下的生效，但更长的域名、更小的网段优先。按设备的组里，屏蔽名单和固定地址不起作用。"
 
 msgid "Add Group"
 msgstr "添加解析组"

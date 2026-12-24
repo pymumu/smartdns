@@ -1,4 +1,5 @@
 # Resolution groups: matched by domain, by domains outside a list and by device; which one wins, with real answers.
+# The block lists, allowed domains and fixed addresses apply in the groups by domain.
 # A group writes only its own force-qtype-SOA and dual-stack choice.
 lists_setup
 upstream 5602 10.0.0.2
@@ -48,12 +49,7 @@ from_device() { nslookup -type=a "$1" 192.168.1.1:5353 2>/dev/null | sed -n '/^N
 gets a.in.example 10.0.0.2
 gets other.example 10.0.0.1
 same "device group" 10.0.0.3 "$(from_device other.example)"
-same "the upper of a domain and a device group wins: domain" 10.0.0.2 "$(from_device a.in.example)"
-uci reorder smartdns.kids=0
-uci commit smartdns
-$INIT reload
-wait_until 10 gets_now other.example 10.0.0.1
-same "the upper of a domain and a device group wins: device" 10.0.0.3 "$(from_device a.in.example)"
+same "a device group wins over a domain group" 10.0.0.3 "$(from_device a.in.example)"
 
 # outside the list: everything not listed, except what another group names
 upstream 5604 10.0.0.4
@@ -67,11 +63,22 @@ set smartdns.out.server_group='luci-out'
 add_list smartdns.out.domain='home.example'
 commit smartdns
 UCI
+printf 'ads.example\nads.in.example\nx.home.example\n' > /etc/smartdns/domain-block.list
+echo ok.ads.example > /etc/smartdns/domain-allow.list
+echo 'address /nas.example/10.7.7.7' >> /etc/smartdns/address.conf
+echo 'address /custom.example/10.8.8.8' >> /etc/smartdns/custom.conf
 $INIT reload
 wait_until 10 gets_now other.example 10.0.0.4
 gets other.example 10.0.0.4
 gets www.home.example 10.0.0.1
 gets a.in.example 10.0.0.2
+gets ads.example ""
+gets ads.in.example ""
+gets x.home.example ""
+gets ok.ads.example 10.0.0.4
+gets nas.example 10.7.7.7
+gets custom.example 10.8.8.8
+same "a device group wins over every domain outside a list" 10.0.0.3 "$(from_device other.example)"
 
 # the settings for domain forwarding of older versions still apply beside the groups
 uci batch <<'UCI'
@@ -79,7 +86,11 @@ set smartdns.@domain-rule[0].server_group='luci-kids'
 commit smartdns
 UCI
 echo fwd.example > /etc/smartdns/domain-forwarding.list
+$INIT reload
+wait_until 10 gets_now fwd.example 10.0.0.3
+gets fwd.example 10.0.0.3
 uci delete smartdns.out
 uci commit smartdns
 $INIT reload
+gets other.example 10.0.0.1
 gets fwd.example 10.0.0.3
