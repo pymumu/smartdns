@@ -820,6 +820,12 @@ msgstr "日志"
 msgid "Not answering"
 msgstr "未应答"
 
+msgid "dnsmasq has taken over"
+msgstr "dnsmasq 已接管"
+
+msgid "SmartDNS stopped answering, dnsmasq serves DNS again. SmartDNS is started again automatically."
+msgstr "SmartDNS 无应答，已由 dnsmasq 恢复 DNS 服务。SmartDNS 会自动重新启动。"
+
 msgid "Port %s answers"
 msgstr "端口 %s 应答正常"
 
@@ -844,8 +850,8 @@ msgstr "Web 界面日志目录"
 msgid "Directory of the query log database, for example on a USB disk. Empty means /var/lib/smartdns, in RAM and lost at a reboot. Changing it starts an empty log in the new place."
 msgstr "查询日志数据库所在目录，例如 USB 磁盘。留空表示 /var/lib/smartdns，在内存中，重启后丢失。更改后会在新位置重新开始记录。"
 
-msgid "With port 53 SmartDNS replaces the DNS of dnsmasq, with another port it is the upstream of dnsmasq."
-msgstr "端口为 53 时替代 dnsmasq 的 DNS；其他端口时作为 dnsmasq 的上游。"
+msgid "With port 53 SmartDNS replaces the DNS of dnsmasq, with another port it is the upstream of dnsmasq. When SmartDNS does not answer, dnsmasq is restored automatically."
+msgstr "端口为 53 时替代 dnsmasq 的 DNS；其他端口时作为 dnsmasq 的上游。SmartDNS 无应答时自动恢复 dnsmasq。"
 
 msgid "Working"
 msgstr "运行正常"

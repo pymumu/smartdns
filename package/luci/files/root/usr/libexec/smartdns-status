@@ -17,11 +17,13 @@
 
 # Status line for the LuCI page: "<state> <port> <Web UI address>", asks SmartDNS a real question on its port.
 #   disabled   not enabled in /etc/config/smartdns
+#   fallback   the health check of /etc/init.d/smartdns gave DNS back to dnsmasq
 #   working    SmartDNS answers
 #   starting   running for less than 60 seconds and not answering yet
 #   unchecked  running and bound to a device, loopback is not served so no answer can be expected
 #   silent     not running or not answering
 
+STATE_FILE="/var/run/smartdns.state"
 CONF_FILE="/var/etc/smartdns/smartdns.conf"
 
 get() {
@@ -52,6 +54,9 @@ port="$(get port)"
 port="${port:-53}"
 
 [ "$(get enabled)" = "1" ] || report disabled
+
+read -r word _ 2>/dev/null < "$STATE_FILE"
+[ "$word" != "fallback" ] || report fallback
 
 pid="$(ubus call service list '{"name":"smartdns"}' | jsonfilter -e '@.smartdns.instances.smartdns.pid')"
 [ -n "$pid" ] || report silent

@@ -18,6 +18,8 @@
 . ${IPKG_INSTROOT}/lib/functions.sh
 default_prerm $0 $@
 /etc/init.d/smartdns disable
+# apk calls this script by a name default_prerm has no file list for; the stop gives DNS back to dnsmasq
+/etc/init.d/smartdns stop
 rm /var/etc/smartdns.conf -f
 rm /var/etc/smartdns/smartdns.conf -f
 if [ "$1" = "remove" ]; then

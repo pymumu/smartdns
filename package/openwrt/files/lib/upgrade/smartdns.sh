@@ -10,11 +10,19 @@
 # out of that list, and a copy of the settings database is put in. The plugin
 # puts the copy in place at its next start. The database is not in WAL mode,
 # so the plain file holds everything, a password included.
+#
+# While SmartDNS takes over dnsmasq (/etc/smartdns/dnsmasq_original exists), the backup also holds a one-time
+# script. If the firmware is flashed and SmartDNS does not start with it, the script gives the options back at
+# the first boot, so the router has DNS.
 
 SMARTDNS_BACKUP_SKIP="smartdns.db smartdns.db-journal smartdns.db-wal smartdns.db-shm smartdns.db.new
 	smartdns-log.db smartdns-log.db-journal smartdns-log.db-wal smartdns-log.db-shm
 	smartdns.db.system-backup smartdns.db.system-backup.local smartdns.db.system-backup.unusable"
+SMARTDNS_BACKUP_DNSMASQ_SAVED="/etc/smartdns/dnsmasq_original"
+SMARTDNS_BACKUP_DNSMASQ_RESTORE="/usr/share/smartdns/dnsmasq-restore.sh"
+SMARTDNS_BACKUP_DNSMASQ_SCRIPT="/etc/uci-defaults/90-smartdns-dnsmasq"
 smartdns_backup_copies=""
+smartdns_backup_script_made=""
 
 # Copies and marks are deleted when sysupgrade ends, the copy first.
 smartdns_backup_cleanup() {
@@ -24,6 +32,24 @@ smartdns_backup_cleanup() {
 		rm -f "$copy"
 		rm -f "$copy.local"
 	done
+	[ -z "$smartdns_backup_script_made" ] || rm -f "$SMARTDNS_BACKUP_DNSMASQ_SCRIPT"
+}
+
+# smartdns_backup_dnsmasq <list>: add the one-time script to the list; it is made unless the backup only lists
+smartdns_backup_dnsmasq() {
+	local list="$1"
+
+	[ -e "$SMARTDNS_BACKUP_DNSMASQ_SAVED" ] || return 0
+	if [ "${CONF_BACKUP_LIST:-0}" != 1 ]; then
+		# one that waits for the next boot of this system stays when sysupgrade ends
+		[ -e "$SMARTDNS_BACKUP_DNSMASQ_SCRIPT" ] || smartdns_backup_script_made=1
+		(. "$SMARTDNS_BACKUP_DNSMASQ_RESTORE" && write_boot_restore) || {
+			# stdout may be the archive
+			echo "smartdns: cannot write $SMARTDNS_BACKUP_DNSMASQ_SCRIPT, it is left out of the backup" >&2
+			return 0
+		}
+	fi
+	echo "$SMARTDNS_BACKUP_DNSMASQ_SCRIPT" >> "$list"
 }
 
 # smartdns_backup_copy <database>: the mark exists while the copy is made
@@ -79,7 +105,7 @@ $ui_dir/smartdns.db"
 	rm -f "$list.smartdns"
 
 	# sysupgrade -l only lists, it makes no copy.
-	if [ "${CONF_BACKUP_LIST:-0}" != 1 ] && [ -n "$dbs" ]; then
+	if [ "${CONF_BACKUP_LIST:-0}" != 1 ] && { [ -n "$dbs" ] || [ -e "$SMARTDNS_BACKUP_DNSMASQ_SAVED" ]; }; then
 		trap smartdns_backup_cleanup EXIT
 		trap 'exit 1' HUP INT QUIT TERM
 	fi
@@ -94,6 +120,7 @@ $ui_dir/smartdns.db"
 			echo "smartdns: cannot copy $db, it is left out of the backup" >&2
 		fi
 	done
+	smartdns_backup_dnsmasq "$list"
 	return 0
 }
 

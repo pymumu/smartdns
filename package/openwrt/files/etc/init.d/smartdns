@@ -18,10 +18,11 @@ if [ ! -d "/run" ]; then
 	SERVICE_PID_FILE="/var/run/smartdns.pid"
 fi
 
+. "$IPKG_INSTROOT/usr/share/smartdns/dnsmasq-restore.sh"
+
 SMARTDNS_DOWNLOAD_TMP_DIR="/tmp/smartdns-download"
 SMARTDNS_DEFAULT_FORWARDING_FILE="/etc/smartdns/domain-forwarding.list"
 SMARTDNS_DEFAULT_DOMAIN_BLOCK_FILE="/etc/smartdns/domain-block.list"
-SMARTDNS_CONF_DIR="/etc/smartdns"
 SMARTDNS_CRONTAB="/etc/crontabs/root"
 SMARTDNS_CRON_ENTRY_FILE="$SMARTDNS_CONF_DIR/.auto-update-cron"
 SMARTDNS_CONF_DOWNLOAD_DIR="$SMARTDNS_CONF_DIR/conf.d"
@@ -34,7 +35,13 @@ ADDRESS_CONF="$SMARTDNS_CONF_DIR/address.conf"
 BLACKLIST_IP_CONF="$SMARTDNS_CONF_DIR/blacklist-ip.conf"
 CUSTOM_CONF="$SMARTDNS_CONF_DIR/custom.conf"
 SMARTDNS_CONF_TMP="${SMARTDNS_CONF}.tmp"
-EXTRA_COMMANDS="updatefiles"
+# One line written by the health check: "working <since>" or "fallback <since>".
+# working:  the takeover is active and SmartDNS has answered since its last start.
+# fallback: SmartDNS was stopped because it stopped answering, dnsmasq serves DNS again;
+#           the line stays until SmartDNS answers after a retry.
+# <since>:  seconds since the epoch (date +%s) of the change. No file: the service is stopped or has not answered yet.
+SMARTDNS_STATE_FILE="/var/run/smartdns.state"
+EXTRA_COMMANDS="updatefiles healthcheck"
 EXTRA_HELP="        updatefiles      Update files"
 COREDUMP="0"
 RESPAWN="1"
@@ -60,6 +67,39 @@ restart_pending_dnsmasq()
 	/etc/init.d/dnsmasq restart
 }
 
+# Without a start at boot nothing would undo the takeover after a reboot or a power cut.
+boot_restore_if_disabled()
+{
+	enabled || write_boot_restore || logger -t smartdns "cannot write $SMARTDNS_BOOT_RESTORE"
+}
+
+# As in rc.common, and the takeover of the running service ends with the next boot.
+disable()
+{
+	rm -f "$IPKG_INSTROOT"/etc/rc.d/[SK]??"$NAME"
+	[ -n "$IPKG_INSTROOT" ] || ! taken_over || boot_restore_if_disabled
+}
+
+# Save the dnsmasq options the takeover changes. The saved ones are never overwritten.
+save_dnsmasq()
+{
+	local opt v
+
+	[ -e "$SMARTDNS_ORIG" ] && return
+	touch "$SMARTDNS_ORIG"
+	orig_uci set "$SMARTDNS_ORIG_PKG.saved=saved"
+	for opt in port noresolv rebind_protection domainneeded; do
+		v="$(uci -q get "$DNSMASQ.$opt")" && orig_uci set "$SMARTDNS_ORIG_PKG.saved.$opt=$v"
+	done
+	# uci show quotes every value: the values may hold spaces or quotes
+	eval "set -- $(uci -q show "$DNSMASQ.server" | sed 's/^[^=]*=//')"
+	for v; do
+		orig_uci add_list "$SMARTDNS_ORIG_PKG.saved.server=$v"
+	done
+	orig_uci commit "$SMARTDNS_ORIG_PKG"
+	boot_restore_if_disabled
+}
+
 set_forward_dnsmasq()
 {
 	local PORT="$1"
@@ -71,6 +111,7 @@ set_forward_dnsmasq()
 		return
 	fi
 
+	save_dnsmasq
 	uci_batch=""
 	uci_batch="$uci_batch delete dhcp.@dnsmasq[0].server\n"
 	uci_batch="$uci_batch add_list dhcp.@dnsmasq[0].server=\"$addr\"\n"
@@ -80,27 +121,6 @@ set_forward_dnsmasq()
 	echo -e "$uci_batch" | uci batch -q -
 	uci commit dhcp
 	restart_dnsmasq "$defer_restart"
-}
-
-stop_forward_dnsmasq()
-{
-	local OLD_PORT="$1"
-	local norestart="$2"
-	local defer_restart="$3"
-	addr="127.0.0.1#$OLD_PORT"
-	OLD_SERVER="$(uci -q get dhcp.@dnsmasq[0].server) "
-	if ! echo "$OLD_SERVER" | grep "^$addr " >/dev/null 2>&1; then
-		return
-	fi
-	
-	uci_batch=""
-	uci_batch="$uci_batch delete dhcp.@dnsmasq[0].server\n"
-	uci_batch="$uci_batch delete dhcp.@dnsmasq[0].noresolv\n"
-	uci_batch="$uci_batch set dhcp.@dnsmasq[0].rebind_protection=1\n"
-	uci_batch="$uci_batch set dhcp.@dnsmasq[0].domainneeded=1\n"
-	echo -e "$uci_batch" | uci batch -q -
-	uci commit dhcp
-	[ "$norestart" != "1" ] && restart_dnsmasq "$defer_restart"
 }
 
 set_main_dns()
@@ -114,6 +134,7 @@ set_main_dns()
 
 	uci_batch=""
 	[ "$dnsmasq_port" = "53" ] && {
+		save_dnsmasq
 		uci_batch="$uci_batch set dhcp.@dnsmasq[0].port=0\n"
 		# add_list is not idempotent -- this function runs on every
 		# service start/restart/reload (not just once at install), so
@@ -121,6 +142,8 @@ set_main_dns()
 		# "6,$hostip" to dhcp.lan.dhcp_option every single time.
 		if ! uci -q get dhcp.lan.dhcp_option 2>/dev/null | tr ' ' '\n' | grep -Fqx "6,$hostip"; then
 			uci_batch="$uci_batch add_list dhcp.lan.dhcp_option=\"6,$hostip\"\n"
+			orig_uci set "$SMARTDNS_ORIG_PKG.saved.dhcp_option=6,$hostip"
+			orig_uci commit "$SMARTDNS_ORIG_PKG"
 		fi
 	}
 
@@ -138,26 +161,6 @@ set_main_dns()
 	echo -e "$uci_batch" | uci batch -q -
 	uci commit dhcp
 	/etc/init.d/dnsmasq restart
-}
-
-stop_main_dns()
-{
-	local norestart="$1"
-	hostip="$(uci -q get network.lan.ipaddr)"
-	dnsmasq_port="$(uci -q get dhcp.@dnsmasq[0].port)"
-	redir_dns="$(uci -q get dhcp.@dnsmasq[0].old_dns_redirect)"
-	[ "$dnsmasq_port" != "0" ] && return
-
-	uci_batch=""
-	[ "$redir_dns" = "1" ] && {
-		uci_batch="$uci_batch set dhcp.@dnsmasq[0].dns_redirect=1\n"
-		uci_batch="$uci_batch delete dhcp.@dnsmasq[0].old_dns_redirect\n"
-	}
-	uci_batch="$uci_batch delete dhcp.@dnsmasq[0].port\n"
-	uci_batch="$uci_batch del_list dhcp.lan.dhcp_option=\"6,$hostip\"\n"
-	echo -e "$uci_batch" | uci batch -q -
-	uci commit dhcp
-	[ "$norestart" != "1" ] && /etc/init.d/dnsmasq restart
 }
 
 clear_iptable()
@@ -1007,6 +1010,12 @@ load_service()
 	procd_set_param term_timeout 60
 	procd_close_instance
 
+	if [ "$auto_set_dnsmasq" = "1" ]; then
+		procd_open_instance "health"
+		procd_set_param command /etc/init.d/smartdns healthcheck "$port"
+		procd_close_instance
+	fi
+
 	restart_pending_dnsmasq
 }
 
@@ -1117,10 +1126,93 @@ updatefiles() {
 	reload_service
 }
 
+smartdns_pid()
+{
+	ubus call service list '{"name":"smartdns"}' | jsonfilter -e '@.smartdns.instances.smartdns.pid'
+}
+
+# Any DNS reply counts, SERVFAIL and NXDOMAIN too: only SmartDNS itself answers these queries, with no upstream.
+# The nslookup of OpenWrt 21.02 ($2 = 0) has no -type, so it asks for the address of "smartdns", and it takes the port
+# as address#port.
+dns_answers()
+{
+	local query="-type=soa local 127.0.0.1:$1"
+	[ "$2" = 1 ] || query="smartdns 127.0.0.1#$1"
+	! nslookup $query 2>&1 | grep -q "no servers could be reached"
+}
+
+set_state()
+{
+	echo "$1 $(date +%s)" > "$SMARTDNS_STATE_FILE"
+}
+
+# Runs as its own procd instance: every 5 seconds ask SmartDNS on the main port ($1).
+# After 3 misses in a row give DNS back to dnsmasq, then start again after 60 s, 120 s ... 10 minutes.
+# Counting begins with the first answer of a SmartDNS process; before that only a missing process is a miss.
+# Fallback and restart hold the service lock, so they cannot run after a stop (which ends this process),
+# and they check again under the lock that the process they judged is still the one running.
+healthcheck()
+{
+	local port="$1" down="0" answered="0" fails="0" backoff="60" retry_at="0" good_since="0" pid="" cur now typed="0"
+
+	nslookup 2>&1 | grep -q -- "-type=" && typed="1"
+
+	# procd.sh took the service lock when this command started
+	flock -u 1000
+	while :; do
+		sleep 5 &
+		read now _ < /proc/uptime
+		now="${now%.*}"
+		cur="$(smartdns_pid)"
+		[ "$cur" = "$pid" ] || { pid="$cur"; answered="0"; good_since="0"; }
+		if [ -n "$cur" ] && dns_answers "$port" "$typed"; then
+			fails="0"
+			down="0"
+			[ "$answered" = "1" ] || { answered="1"; set_state working; }
+			[ "$good_since" != "0" ] || good_since="$now"
+			[ $((now - good_since)) -lt 60 ] || backoff="60"
+		else
+			good_since="0"
+			if [ "$down" = "0" ]; then
+				if [ "$answered" = "1" ] || [ -z "$cur" ]; then
+					fails=$((fails + 1))
+				else
+					fails="0"
+				fi
+				[ "$fails" -lt 3 ] || {
+					flock 1000
+					# the wait for the lock may have been a reload that replaced the process
+					if [ "$(smartdns_pid)" = "$cur" ]; then
+						procd_kill smartdns smartdns
+						[ -z "$cur" ] || kill -9 "$cur"
+						service_stopped
+						set_state fallback
+						down="1"
+						retry_at=$((now + backoff))
+						backoff=$((backoff * 2))
+						[ "$backoff" -le 600 ] || backoff="600"
+					fi
+					flock -u 1000
+					fails="0"
+				}
+			elif [ "$now" -ge "$retry_at" ]; then
+				flock 1000
+				[ -n "$(smartdns_pid)" ] || start
+				flock -u 1000
+				down="0"
+				fails="0"
+			fi
+		fi
+		wait
+	done
+}
+
 service_stopped()
 {
+	rm -f "$SMARTDNS_STATE_FILE"
 	config_load "smartdns"
 	config_foreach unload_service "smartdns"
+	taken_over || rm -f "$SMARTDNS_BOOT_RESTORE"
 }
 
 start_service()
