@@ -304,7 +304,9 @@ static uint8_t *dhcp_ra_add_prefix_option(uint8_t *ptr, const struct dhcp_prefix
 {
 	*ptr++ = DHCP_ND_OPT_PI;
 	*ptr++ = 4;
-	*ptr++ = (uint8_t)prefix->len;
+	/* hosts only configure themselves in a /64 (RFC 4862). The LAN is the first one of a larger prefix, the
+	 * others are for delegation and not on this link. */
+	*ptr++ = 64;
 	*ptr++ = DHCP_ND_OPT_PI_FLAG_ONLINK | (autonomous ? DHCP_ND_OPT_PI_FLAG_AUTO : 0);
 	_put32(ptr, valid_lifetime);
 	ptr += 4;
@@ -419,8 +421,7 @@ static size_t dhcp_build_ra_packet(struct dhcp_server *srv, uint8_t *buf, size_t
 		uint32_t valid = dhcp_prefix_valid(srv, prefix);
 
 		if (valid != 0 && ptr + 32 <= buf + buf_len) {
-			ptr = dhcp_ra_add_prefix_option(ptr, prefix, valid, dhcp_prefix_preferred(srv, prefix),
-											autonomous && prefix->len == 64);
+			ptr = dhcp_ra_add_prefix_option(ptr, prefix, valid, dhcp_prefix_preferred(srv, prefix), autonomous);
 		}
 	}
 

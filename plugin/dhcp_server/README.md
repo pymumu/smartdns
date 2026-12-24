@@ -92,6 +92,9 @@ stays. A prefix that is gone is announced for up to two hours with preferred
 lifetime 0. Lifetimes follow those of the upstream prefix, capped by
 `lease-time`. Without a default route the router lifetime is 0.
 
+Hosts are told the /64 of the LAN, the first one of a larger prefix; the rest is
+for delegation.
+
 Delegated prefixes get a route (protocol number 212) over the client's link local
 address. It is removed with the lease, and routes left over from a crash are
 removed at the next start. Adding routes needs CAP_NET_ADMIN: when smartdns

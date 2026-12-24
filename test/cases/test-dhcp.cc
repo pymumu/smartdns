@@ -1004,6 +1004,25 @@ TEST_F(DHCP, v6_lifetimes_and_router_lifetime_follow_the_upstream)
 	EXPECT_EQ(advert[6] << 8 | advert[7], 0);
 }
 
+/* OpenWrt gives the LAN a /60: hosts configure themselves in the /64 of the LAN, the rest is not on this link */
+TEST_F(DHCP, v6_hosts_configure_themselves_with_a_larger_prefix)
+{
+	const std::string accept = "/proc/sys/net/ipv6/conf/" + lan.client_if;
+	ASSERT_TRUE(Sh("ip -6 addr add fd69::1/60 dev " + lan.server_if + " nodad"));
+	ASSERT_TRUE(server.Start(Config("dhcp_server.ipv6.enable yes\ndhcp_server.ipv6.mode hybrid,pd\n")));
+	WaitForLink(lan);
+	ASSERT_TRUE(
+		lan.InClient([&] { return Sh("echo 2 > " + accept + "/accept_ra && echo 1 > " + accept + "/autoconf"); }));
+
+	EXPECT_FALSE(Advertisement(lan).empty());
+	const std::string dev = " dev " + lan.client_if;
+	EXPECT_TRUE(WaitFor([&] {
+		return lan.InClient([&] { return Sh("ip -6 addr show" + dev + " to fd69::/64 | grep -q '/64 .*dynamic'"); });
+	})) << "no address configured from the advertisement";
+	EXPECT_TRUE(lan.InClient([&] { return Sh("ip -6 route show" + dev + " | grep -q '^fd69::/64 '"); }));
+	EXPECT_FALSE(lan.InClient([&] { return Sh("ip -6 route show" + dev + " | grep -q '^fd69::/60 '"); }));
+}
+
 TEST_F(DHCP, v6_delegated_prefixes_have_routes)
 {
 	ASSERT_TRUE(Sh("ip -6 addr add fd69::1/56 dev " + lan.server_if + " nodad"));
