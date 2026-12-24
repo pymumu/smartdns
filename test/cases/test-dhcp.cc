@@ -1153,6 +1153,38 @@ TEST_F(DHCP, v6_delegated_prefixes_have_routes)
 	EXPECT_TRUE(WaitFor([&] { return !Sh(routes + prefix); }));
 }
 
+/* prefixes of different lengths hold different parts of the subnet id */
+TEST_F(DHCP, v6_delegation_routes_survive_a_restart)
+{
+	const std::string dev = " dev " + lan.server_if;
+	ASSERT_TRUE(Sh("ip -6 addr add fd6a::1/60" + dev + " nodad && ip -6 addr add fd69:0:0:4::1/62" + dev + " nodad"));
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	WaitForLink(lan);
+	Dhcp6Client client(lan);
+
+	Binding first = Ask(client, 3, DUID, true);
+	ASSERT_EQ(first.items.size(), 2u);
+	auto routed = [&] {
+		for (const auto &item : first.items) {
+			if (!Sh("ip -6 route show" + dev + " proto 212 | grep -q '^" + item.first + " via'")) {
+				return false;
+			}
+		}
+		return true;
+	};
+	EXPECT_TRUE(WaitFor(routed));
+
+	server.Stop();
+	ASSERT_TRUE(server.Start(Config(MANAGED)));
+	usleep(1500000);
+	EXPECT_TRUE(routed());
+	Binding renewed = Ask(client, 5, DUID, true, first.items.begin()->first);
+	for (const auto &item : first.items) {
+		ASSERT_EQ(renewed.items.count(item.first), 1u) << item.first;
+		EXPECT_GT(renewed.items[item.first].second, 0u) << item.first;
+	}
+}
+
 TEST_F(DHCP, v6_delegated_prefixes_never_overlap)
 {
 	ASSERT_TRUE(Sh("ip -6 addr add fd69:0:12:ff00::1/56 dev " + lan.server_if + " nodad"));

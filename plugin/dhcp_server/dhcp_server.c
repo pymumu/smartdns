@@ -39,6 +39,9 @@
 #include <unistd.h>
 
 #define DHCP_RA_INTERVAL 300
+/* sleeping or wireless hosts miss a single multicast packet */
+#define DHCP_RA_REPEAT 2
+#define DHCP_RA_REPEAT_INTERVAL 10
 #define DHCP_OPEN_RETRY 5
 #define DHCP_PREFIX_REFRESH 10
 
@@ -434,6 +437,7 @@ static void _receive_netlink(struct dhcp_server *srv)
 	}
 	if (dhcp_prefixes_refresh(srv)) {
 		dhcp_send_ra(srv, NULL);
+		srv->ra_repeat = DHCP_RA_REPEAT;
 	}
 }
 
@@ -558,7 +562,9 @@ static void *_thread(void *arg)
 		if (srv->routes_dirty && srv->netlink_fd >= 0) {
 			dhcp_routes_sync(srv);
 		}
-		if (srv->ra_sock >= 0 && llabs((long long)(now - srv->last_ra_time)) >= DHCP_RA_INTERVAL) {
+		if (srv->ra_sock >= 0 && llabs((long long)(now - srv->last_ra_time)) >=
+									 (srv->ra_repeat > 0 ? DHCP_RA_REPEAT_INTERVAL : DHCP_RA_INTERVAL)) {
+			srv->ra_repeat -= srv->ra_repeat > 0;
 			dhcp_send_ra(srv, NULL);
 		}
 		dhcp_leases_flush(srv);

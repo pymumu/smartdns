@@ -397,6 +397,41 @@ void dhcp_routes_sync(struct dhcp_server *srv)
 }
 
 /*
+ * The prefix a delegation is written to the lease file with: the largest one,
+ * whose address holds the whole subnet id.
+ */
+static const struct dhcp_prefix *_delegation_parent(const struct dhcp_server *srv, const struct dhcp_lease *lease)
+{
+	const struct dhcp_prefix *parent = NULL;
+	struct in6_addr addr;
+
+	for (int i = 0; i < srv->prefix_count; i++) {
+		const struct dhcp_prefix *prefix = &srv->prefixes[i];
+		if (dhcp_prefix_preferred(srv, prefix) != 0 && dhcpv6_delegated(&addr, prefix, lease) == 0 &&
+			(parent == NULL || prefix->len < parent->len)) {
+			parent = prefix;
+		}
+	}
+
+	return parent;
+}
+
+/* The subnet id in the address of a delegation, without the bits of the prefix it is from. */
+static uint32_t _delegation_subnet(const struct dhcp_server *srv, const struct in6_addr *addr)
+{
+	uint32_t subnet = _subnet_of(addr);
+
+	for (int i = 0; i < srv->prefix_count; i++) {
+		const struct dhcp_prefix *prefix = &srv->prefixes[i];
+		if (prefix->len > 32 && dhcpv6_addr_in_prefix(addr, &prefix->prefix, prefix->len)) {
+			return subnet & ((1U << (64 - prefix->len)) - 1);
+		}
+	}
+
+	return subnet;
+}
+
+/*
  * Reads the prefixes of the link again. A prefix that is gone stays for a
  * while with preferred lifetime 0, so that hosts stop using it (RFC 7084).
  * Returns 1 when hosts have to be told.
@@ -814,6 +849,7 @@ void dhcpv6_write_leases(struct dhcp_server *srv, FILE *fp)
 	}
 
 	for (struct dhcp_lease *lease = srv->leases; lease != NULL; lease = lease->next) {
+		const struct dhcp_prefix *parent = lease->is_pd ? _delegation_parent(srv, lease) : NULL;
 		int written = 0;
 
 		if (!lease->is_ipv6 || !lease->active) {
@@ -832,7 +868,7 @@ void dhcpv6_write_leases(struct dhcp_server *srv, FILE *fp)
 			} else if (dhcp_prefix_preferred(srv, &srv->prefixes[i]) == 0) {
 				continue;
 			} else if (lease->is_pd) {
-				if (written || dhcpv6_delegated(&addr, &srv->prefixes[i], lease) != 0) {
+				if (&srv->prefixes[i] != parent || dhcpv6_delegated(&addr, parent, lease) != 0) {
 					continue;
 				}
 			} else {
@@ -920,7 +956,7 @@ void dhcpv6_load_line(struct dhcp_server *srv, time_t expires, const char *iaid,
 	}
 
 	item.suffix = item.is_pd ? 0 : dhcpv6_suffix(&item.ipv6);
-	item.subnet = item.is_pd ? _subnet_of(&item.ipv6) : 0;
+	item.subnet = item.is_pd ? _delegation_subnet(srv, &item.ipv6) : 0;
 	item.duid_len = dhcpv6_parse_duid(duid, item.duid, sizeof(item.duid));
 	_load_lease(srv, &item, name);
 }

@@ -270,6 +270,7 @@ struct dhcp_server {
 	uint32_t server_mask;
 	int64_t clock_offset; /* wall clock minus monotonic clock */
 	time_t last_ra_time;
+	int ra_repeat; /* further advertisements of a change, sent soon */
 	struct dhcpv6_reconf *reconfs;
 	uint64_t reconf_replay;
 };
