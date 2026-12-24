@@ -60,7 +60,7 @@ LDFLAGS += -Wl,--wrap=_dns_client_add_to_group,--wrap=tlog_exit,--wrap=http2_str
 LDFLAGS += -Wl,--wrap=waitpid,--wrap=mkstemp,--wrap=free,--wrap=socket
 LDFLAGS += $(EXTRA_LDFLAGS)
 
-.PHONY: all clean test $(SMARTDNS_TEST_LIB)
+.PHONY: all clean test test-openwrt $(SMARTDNS_TEST_LIB)
 
 all: $(BIN)
 
@@ -73,6 +73,11 @@ $(STARTUP_PLUGIN): cases/fixtures/startup-plugin.c
 
 test: $(BIN)
 	./$(BIN)
+
+# OpenWrt init script scenarios in a sandbox of the OpenWrt rootfs (aarch64 hosts), see e2e/openwrt-init/run.sh.
+test-openwrt:
+	$(MAKE) -C $(SMARTDNS_SRC_DIR) all
+	sh e2e/openwrt-init/run.sh
 
 $(SMARTDNS_TEST_LIB): 
 	$(MAKE) DEBUG=1 WITH_ZLIB=$(WITH_ZLIB) -C $(SMARTDNS_SRC_DIR) libsmartdns-test.a

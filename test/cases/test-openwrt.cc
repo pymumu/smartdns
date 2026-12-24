@@ -6,6 +6,7 @@ TEST(OpenWrt, AutoUpdateRemovesOnlyItsExactCronEntry)
 {
 	smartdns::TempFile script;
 	ASSERT_TRUE(script.Write(R"sh(
+IPKG_INSTROOT="${1%/etc/init.d/smartdns}"
 . "$1"
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
@@ -43,6 +44,7 @@ TEST(OpenWrt, AutoUpdateReplacesLegacyCronEntryWithoutMarker)
 {
 	smartdns::TempFile script;
 	ASSERT_TRUE(script.Write(R"sh(
+IPKG_INSTROOT="${1%/etc/init.d/smartdns}"
 . "$1"
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
