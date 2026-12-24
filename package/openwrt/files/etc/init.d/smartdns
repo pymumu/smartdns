@@ -1037,6 +1037,12 @@ load_service()
 	# before the user's files, so that their smartdns-ui settings win
 	config_get_bool ui "$section" "ui" '0'
 
+	[ "$ui" = "1" ] && ! [ -f /usr/lib/smartdns_ui.so ] && ! [ -f /usr/lib/smartdns/smartdns_ui.so ] &&
+		! [ -f /usr/lib64/smartdns/smartdns_ui.so ] && {
+		logger -t smartdns "Web UI is enabled but the smartdns-ui package is not installed, starting without it"
+		ui=0
+	}
+
 	[ "$ui" = "1" ] && {
 		config_get ui_port "$section" "ui_port" "6080"
 		config_get ui_data_dir "$section" "ui_data_dir"

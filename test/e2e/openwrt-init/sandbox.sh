@@ -54,6 +54,8 @@ cp "$here/../../../package/openwrt/files/usr/share/smartdns/dnsmasq-restore.sh" 
 cp "$here/../../../package/openwrt/files/usr/share/smartdns/subscription.sh" "$root/usr/share/smartdns/subscription.sh"
 cp "$here/../../../package/openwrt/files/lib/upgrade/smartdns.sh" "$root/lib/upgrade/smartdns.sh"
 cp "$here/../../../package/openwrt/files/lib/upgrade/keep.d/smartdns" "$root/lib/upgrade/keep.d/smartdns"
+# The Web UI plugin file, as the smartdns-ui package installs it: the scenarios that turn the UI on expect it.
+: > "$root/usr/lib/smartdns_ui.so"
 mkdir -p "$root/usr/libexec"
 cp "$here/../../../package/luci/files/root/usr/libexec/smartdns-status" "$root/usr/libexec/smartdns-status"
 mkdir -p "$root/etc/smartdns"
