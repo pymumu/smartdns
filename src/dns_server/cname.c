@@ -284,6 +284,22 @@ int _dns_server_process_cname(struct dns_request *request)
 		goto out;
 	}
 
+	/* multi-hop cname loop: target domain already appeared in ancestor chain */
+	for (struct dns_request *ancestor = request->parent_request; ancestor != NULL; ancestor = ancestor->parent_request) {
+		if (strncasecmp(child_request->domain, ancestor->domain, DNS_MAX_CNAME_LEN) == 0) {
+			tlog(TLOG_WARN, "cname loop detected, %s -> %s", request->domain, child_request->domain);
+			request->rcode = DNS_RC_SERVFAIL;
+			request->no_cache = 1;
+			child_request->child_callback = NULL;
+			child_request->parent_request = NULL;
+			request->child_request = NULL;
+			_dns_server_request_release_complete(child_request, 0);
+			_dns_server_request_release_complete(request, 0);
+			_dns_server_request_complete(request);
+			return 1;
+		}
+	}
+
 	child_group_name = _dns_server_get_request_server_groupname(child_request);
 	if (child_group_name) {
 		/* reset dns group and setup child request domain group again when do query.*/
