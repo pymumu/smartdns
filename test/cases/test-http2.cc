@@ -1542,7 +1542,7 @@ TEST(HTTP2, DownstreamDohServerMissingMethodEndStreamDoesNotSpin)
 		unlink("/tmp/smartdns-key.pem");
 	};
 
-	smartdns::Server server;
+	smartdns::Server server(smartdns::Server::CREATE_MODE_THREAD);
 	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
 address /example.com/1.2.3.4
 log-level error
@@ -1577,7 +1577,8 @@ log-level error
 	};
 	ASSERT_EQ(SSL_write(ssl, trigger, sizeof(trigger)), (int)sizeof(trigger));
 
-	SSL_shutdown(ssl);
+	/* Allow server to send its initial SETTINGS before closing so it hits EOF rather than EPIPE on write. */
+	usleep(50000);
 	SSL_free(ssl);
 	close(fd);
 	SSL_CTX_free(ssl_ctx);
