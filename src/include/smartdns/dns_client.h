@@ -194,6 +194,9 @@ int dns_client_add_server(const char *server_ip, int port, dns_server_type_t ser
 /* remove remote dns server */
 int dns_client_remove_server(const char *server_ip, int port, dns_server_type_t server_type);
 
+/* Close the upstream connections made from a local address that is gone. */
+void dns_client_close_local_addr(const unsigned char *addr, int addr_len);
+
 int dns_client_add_group(const char *group_name);
 
 int dns_client_add_to_group(const char *group_name, const char *server_ip, int port, dns_server_type_t server_type,

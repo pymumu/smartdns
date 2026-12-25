@@ -18,6 +18,7 @@
 
 #include "local_addr.h"
 #include "dns_server.h"
+#include "smartdns/dns_client.h"
 
 #include <errno.h>
 #include <linux/netlink.h>
@@ -161,8 +162,14 @@ void _dns_server_process_local_addr_cache(int fd_netlink, struct epoll_event *ev
 			struct ifaddrmsg *ifa = (struct ifaddrmsg *)NLMSG_DATA(nh);
 			struct rtattr *rth = IFA_RTA(ifa);
 			int rtl = IFA_PAYLOAD(nh);
+			struct rtattr *local = NULL;
 
 			while (rtl && RTA_OK(rth, rtl)) {
+				/* on a point-to-point line IFA_ADDRESS is the peer */
+				if (rth->rta_type == IFA_LOCAL || (rth->rta_type == IFA_ADDRESS && local == NULL)) {
+					local = rth;
+				}
+
 				if (rth->rta_type == IFA_ADDRESS) {
 					unsigned char *netaddr = RTA_DATA(rth);
 					int netaddr_len = 0;
@@ -184,6 +191,10 @@ void _dns_server_process_local_addr_cache(int fd_netlink, struct epoll_event *ev
 					}
 				}
 				rth = RTA_NEXT(rth, rtl);
+			}
+
+			if (nh->nlmsg_type == RTM_DELADDR && local != NULL) {
+				dns_client_close_local_addr(RTA_DATA(local), RTA_PAYLOAD(local));
 			}
 		}
 	}
@@ -232,10 +243,6 @@ int _dns_server_local_addr_cache_init(void)
 	struct sockaddr_nl sa;
 
 	_dns_server_local_addr_cache_destroy();
-
-	if (dns_conf.local_ptr_enable == 0) {
-		return 0;
-	}
 
 	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
 	if (fd < 0) {

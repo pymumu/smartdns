@@ -640,3 +640,41 @@ TEST_F(Server, name_compression_hash_collision)
 	/* "example.com" and the second "c0.example.com" are still compressed */
 	EXPECT_EQ(len, 65);
 }
+
+/* A line that reconnects gets another address: the TCP connection to the upstream has to be made again. */
+TEST_F(Server, upstream_tcp_after_local_address_change)
+{
+	if (system("ip link set lo up && ip addr add 10.199.9.1/32 dev lo && ip addr add 10.199.9.2/32 dev sdtest0 && "
+			   "ip route change table local local 10.199.9.1 dev lo src 10.199.9.2") != 0) {
+		GTEST_SKIP() << "needs the network namespace of run_isolated.sh";
+	}
+	Defer
+	{
+		EXPECT_EQ(system("ip addr del 10.199.9.1/32 dev lo"), 0);
+	};
+
+	for (const char *ptr : {"yes", "no"}) {
+		ASSERT_EQ(system("ip addr replace 10.199.9.2/32 dev sdtest0 && "
+						 "ip route change table local local 10.199.9.1 dev lo src 10.199.9.2"),
+				  0);
+		smartdns::Server upstream;
+		smartdns::Server server;
+		ASSERT_TRUE(upstream.Start("bind-tcp [::]:61053\naddress 1.2.3.4\n"));
+		ASSERT_TRUE(server.Start(std::string("local-ptr-enable ") + ptr + R"""(
+bind [::]:60053
+server-tcp 10.199.9.1:61053
+speed-check-mode none
+)"""));
+		smartdns::Client client;
+		ASSERT_TRUE(client.Query("before.example", 60053));
+		ASSERT_EQ(client.GetAnswerNum(), 1);
+
+		ASSERT_EQ(system("ip addr del 10.199.9.2/32 dev sdtest0 && "
+						 "ip route change table local local 10.199.9.1 dev lo src 10.199.9.1"),
+				  0);
+		usleep(200 * 1000);
+		ASSERT_TRUE(client.Query("after.example", 60053));
+		ASSERT_EQ(client.GetAnswerNum(), 1) << "local-ptr-enable " << ptr;
+		EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+	}
+}

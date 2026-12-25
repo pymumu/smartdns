@@ -636,6 +636,39 @@ int dns_client_add_server(const char *server_ip, int port, dns_server_type_t ser
 	return _dns_client_add_server_pending(server_ip, NULL, port, server_type, flags, 1);
 }
 
+/* TCP would retransmit on such a connection for many minutes and never get an answer. */
+void dns_client_close_local_addr(const unsigned char *addr, int addr_len)
+{
+	struct dns_server_info *server_info = NULL;
+
+	pthread_mutex_lock(&client.server_list_lock);
+	list_for_each_entry(server_info, &client.dns_server_list, list)
+	{
+		struct sockaddr_storage local = {0};
+		socklen_t local_len = sizeof(local);
+		const void *local_addr = NULL;
+
+		pthread_mutex_lock(&server_info->lock);
+		int ret = getsockname(server_info->fd, (struct sockaddr *)&local, &local_len);
+		pthread_mutex_unlock(&server_info->lock);
+		if (ret != 0) {
+			continue;
+		}
+
+		if (local.ss_family == AF_INET && addr_len == DNS_RR_A_LEN) {
+			local_addr = &((struct sockaddr_in *)&local)->sin_addr;
+		} else if (local.ss_family == AF_INET6 && addr_len == DNS_RR_AAAA_LEN) {
+			local_addr = &((struct sockaddr_in6 *)&local)->sin6_addr;
+		}
+
+		if (local_addr != NULL && memcmp(local_addr, addr, addr_len) == 0) {
+			tlog(TLOG_INFO, "local address of the connection to server %s is gone, close it.", server_info->ip);
+			_dns_client_close_socket(server_info);
+		}
+	}
+	pthread_mutex_unlock(&client.server_list_lock);
+}
+
 int dns_client_remove_server(const char *server_ip, int port, dns_server_type_t server_type)
 {
 	if (server_ip == NULL) {
