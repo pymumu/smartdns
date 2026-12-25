@@ -257,6 +257,7 @@ int _dns_server_passthrough_rule_check(struct dns_request *request, const char *
 	int j = 0;
 	struct dns_rrs *rrs = NULL;
 	int ip_check_result = 0;
+	int https_num = 0;
 	struct dns_iplist_ip_addresses *alias = NULL;
 
 	if (packet->head.rcode != DNS_RC_NOERROR && packet->head.rcode != DNS_RC_NXDOMAIN) {
@@ -381,6 +382,16 @@ int _dns_server_passthrough_rule_check(struct dns_request *request, const char *
 						/* Need to filter, do not passthrough */
 						return 1;
 					}
+				}
+
+				struct dns_svcparam *param = NULL;
+				char target[DNS_MAX_CNAME_LEN];
+				int priority = 0;
+				int ttl_tmp = 0;
+				if (dns_svcparm_start(rrs, &param, name, DNS_MAX_CNAME_LEN, &ttl_tmp, &priority, target,
+									  DNS_MAX_CNAME_LEN) == 0) {
+					ttl_tmp = _dns_server_get_conf_ttl(request, ttl_tmp);
+					ttl = https_num++ == 0 || ttl_tmp < ttl ? ttl_tmp : ttl;
 				}
 			} break;
 			default:

@@ -810,7 +810,6 @@ cache-persist no)""");
 TEST_F(HTTPS, MinimumTtlWithHintlessRecordInEitherOrder)
 {
 	smartdns::MockServer upstream;
-	smartdns::Server server;
 	ASSERT_TRUE(upstream.Start("udp://127.0.0.1:61053", [](struct smartdns::ServerRequestContext *request) {
 		if (request->qtype != DNS_T_HTTPS) {
 			return smartdns::SERVER_REQUEST_SOA;
@@ -831,19 +830,23 @@ TEST_F(HTTPS, MinimumTtlWithHintlessRecordInEitherOrder)
 		}
 		return smartdns::SERVER_REQUEST_OK;
 	}));
-	ASSERT_TRUE(server.Start(R"""(bind [::]:60053
+	for (const char *mode : {"first-ping", "fastest-response"}) {
+		smartdns::Server server;
+		ASSERT_TRUE(server.Start(std::string("response-mode ") + mode + R"""(
+bind [::]:60053
 server 127.0.0.1:61053
 speed-check-mode none
 rr-ttl-min 0
 )"""));
 
-	smartdns::Client client;
-	for (const auto &[query, ttl] : std::vector<std::pair<const char *, int>>{
-			 {"short-first.example HTTPS", 30}, {"long-first.example HTTPS", 30}, {"zero-first.example HTTPS", 0}}) {
-		ASSERT_TRUE(client.Query(query, 60053));
-		ASSERT_EQ(client.GetAnswerNum(), 2);
-		for (auto &answer : client.GetAnswer()) {
-			EXPECT_EQ(answer.GetTTL(), ttl) << query;
+		smartdns::Client client;
+		for (const auto &[query, ttl] : std::vector<std::pair<const char *, int>>{
+				 {"short-first.example HTTPS", 30}, {"long-first.example HTTPS", 30}, {"zero-first.example HTTPS", 0}}) {
+			ASSERT_TRUE(client.Query(query, 60053));
+			ASSERT_EQ(client.GetAnswerNum(), 2);
+			for (auto &answer : client.GetAnswer()) {
+				EXPECT_EQ(answer.GetTTL(), ttl) << mode << " " << query;
+			}
 		}
 	}
 }

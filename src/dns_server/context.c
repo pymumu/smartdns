@@ -595,7 +595,8 @@ static int _dns_server_setup_ipset_nftset_packet(struct dns_server_post_context 
 		return 0;
 	}
 
-	if (context->ip_num <= 0) {
+	/* the hint addresses of HTTPS records are not counted */
+	if (context->ip_num <= 0 && context->qtype != DNS_T_HTTPS) {
 		return 0;
 	}
 

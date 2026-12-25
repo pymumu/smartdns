@@ -251,7 +251,6 @@ TEST_F(NftSet, HttpsHintTimeoutUsesConfiguredTtl)
 {
 	ASSERT_EQ(system("ip link set lo up"), 0);
 	smartdns::MockServer server_upstream;
-	smartdns::Server server;
 
 	/* two HTTPS records, as Cloudflare-hosted names have: the second one used to put the raw TTL back */
 	server_upstream.Start("udp://0.0.0.0:61053", [](struct smartdns::ServerRequestContext *request) {
@@ -270,7 +269,11 @@ TEST_F(NftSet, HttpsHintTimeoutUsesConfiguredTtl)
 		return smartdns::SERVER_REQUEST_OK;
 	});
 
-	ASSERT_TRUE(server.Start(R"""(bind [::]:60053
+	for (const char *mode : {"first-ping", "fastest-response"}) {
+		ASSERT_EQ(system("nft flush set inet smartdns_test s"), 0);
+		smartdns::Server server;
+		ASSERT_TRUE(server.Start(std::string("response-mode ") + mode + R"""(
+bind [::]:60053
 server 127.0.0.1:61053
 speed-check-mode none
 nftset-timeout yes
@@ -279,19 +282,20 @@ rr-ttl-min 100
 nftset /a.com/#4:inet#smartdns_test#s
 )"""));
 
-	smartdns::Client client;
-	ASSERT_TRUE(client.Query("a.com HTTPS", 60053));
-	std::string elements;
-	for (int i = 0; i < 20; i++) {
-		elements = Elements();
-		if (elements.find("10.0.4.2") != std::string::npos) {
-			break;
+		smartdns::Client client;
+		ASSERT_TRUE(client.Query("a.com HTTPS", 60053));
+		std::string elements;
+		for (int i = 0; i < 20; i++) {
+			elements = Elements();
+			if (elements.find("10.0.4.2") != std::string::npos) {
+				break;
+			}
+			usleep(100 * 1000);
 		}
-		usleep(100 * 1000);
+		/* 3 * 100s, the cached answer's TTL, not 3 * 5s */
+		EXPECT_NE(elements.find("10.0.4.1 timeout 5m"), std::string::npos) << mode << elements;
+		EXPECT_NE(elements.find("10.0.4.2 timeout 5m"), std::string::npos) << mode << elements;
 	}
-	/* 3 * 100s, the cached answer's TTL, not 3 * 5s */
-	EXPECT_NE(elements.find("10.0.4.1 timeout 5m"), std::string::npos) << elements;
-	EXPECT_NE(elements.find("10.0.4.2 timeout 5m"), std::string::npos) << elements;
 }
 
 namespace
