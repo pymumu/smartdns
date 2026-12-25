@@ -405,10 +405,6 @@ static int _dns_add_rrs(struct dns_server_post_context *context)
 		ret |= dns_add_OPT_ECS(context->packet, &request->ecs);
 	}
 
-	if (request->has_tcp_keepalive) {
-		ret |= dns_add_OPT_TCP_KEEPALIVE(context->packet, request->tcp_keepalive_timeout);
-	}
-
 	if (!list_empty(&request->srv_list)) {
 		ret |= _dns_server_add_srv(context);
 	}
@@ -849,6 +845,29 @@ static int _dns_request_update_id_ttl_domain(struct dns_server_post_context *con
 	return 0;
 }
 
+/* The option belongs to this client's connection, so it goes into a copy: the cache and merged queries keep the
+ * answer without it. */
+static int _dns_server_reply_with_tcp_keepalive(struct dns_server_post_context *context)
+{
+	struct dns_request *request = context->request;
+	unsigned char packet_buff[DNS_PACKSIZE];
+	unsigned char wire[DNS_PACKSIZE];
+	struct dns_packet *packet = (struct dns_packet *)packet_buff;
+
+	if (dns_decode(packet, sizeof(packet_buff), context->inpacket, context->inpacket_len) == 0) {
+		/* decoding leaves no room for more records */
+		packet->size = sizeof(packet_buff);
+		if (dns_add_OPT_TCP_KEEPALIVE(packet, request->tcp_keepalive_timeout) == 0) {
+			int len = dns_encode(wire, sizeof(wire), packet);
+			if (len > 0) {
+				return _dns_reply_inpacket(request, wire, len);
+			}
+		}
+	}
+
+	return _dns_reply_inpacket(request, context->inpacket, context->inpacket_len);
+}
+
 int _dns_request_post(struct dns_server_post_context *context)
 {
 	struct dns_request *request = context->request;
@@ -915,7 +934,8 @@ int _dns_request_post(struct dns_server_post_context *context)
 		 request->dns_group_name[0] != '\0' ? request->dns_group_name : DNS_SERVER_GROUP_DEFAULT,
 		 get_tick_count() - request->send_tick);
 
-	ret = _dns_reply_inpacket(request, context->inpacket, context->inpacket_len);
+	ret = request->has_tcp_keepalive ? _dns_server_reply_with_tcp_keepalive(context)
+									 : _dns_reply_inpacket(request, context->inpacket, context->inpacket_len);
 	if (ret != 0) {
 		tlog(TLOG_DEBUG, "reply raw packet to client failed.");
 		return -1;
