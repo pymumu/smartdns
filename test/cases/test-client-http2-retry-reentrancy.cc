@@ -454,6 +454,7 @@ TEST(NativeHttp2Server, FailedTlsAcceptClosesAcceptedDescriptor)
 		server.epoll_fd = previous_epoll;
 	};
 
+	INIT_LIST_HEAD(&server.conn_list);
 	struct dns_server_conn_tls_server listener = {};
 	listener.head.fd = -1;
 	listener.head.type = DNS_CONN_TYPE_HTTPS_SERVER;
