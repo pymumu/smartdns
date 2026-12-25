@@ -20,8 +20,10 @@ same "forward: saved rebind_protection" 1 "$(saved rebind_protection)"
 same "forward: no dhcp option added" "" "$(uci -q get dhcp.lan.dhcp_option)"
 
 cp "$ORIG" /tmp/orig.first
+restarts=$(dnsmasq_restarts)
 $INIT restart
 $INIT restart
+same "forward: a restart does not restart dnsmasq" "$restarts" "$(dnsmasq_restarts)"
 check "forward: saved options survive two restarts" cmp -s "$ORIG" /tmp/orig.first
 same "forward: still forwarding after two restarts" 127.0.0.1#5353 "$(dm server)"
 

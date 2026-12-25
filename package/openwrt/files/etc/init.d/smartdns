@@ -1155,7 +1155,8 @@ unload_service()
 {
 	local section="$1"
 
-	[ "$DO_RELOAD" = "1" ] && return 0
+	# dnsmasq keeps its settings across a restart and a reload; load_service applies what changed
+	[ "$DO_RELOAD" = "1" ] || [ "$action" = "restart" ] && return 0
 
 	config_get_bool enabled "$section" "enabled" '0'
 	dnsmasq_port="$(uci -q get dhcp.@dnsmasq[0].port)"

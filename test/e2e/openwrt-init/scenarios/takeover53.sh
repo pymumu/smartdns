@@ -22,8 +22,10 @@ same "main: no option for all networks with only a LAN" "" "$(dm dhcp_option)"
 check "main: /etc/config/smartdns holds no saved dnsmasq options" test -z "$(grep -l 'corp.example' /etc/config/smartdns)"
 
 cp "$ORIG" /tmp/orig.first
+restarts=$(dnsmasq_restarts)
 $INIT restart
 $INIT restart
+same "main: a restart does not restart dnsmasq" "$restarts" "$(dnsmasq_restarts)"
 check "main: saved options survive two restarts" cmp -s "$ORIG" /tmp/orig.first
 same "main: still one dhcp option after two restarts" 6,192.168.1.1 "$(uci -q get dhcp.lan.dhcp_option)"
 same "main: still port 0" 0 "$(dm port)"
