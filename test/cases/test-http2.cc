@@ -694,7 +694,13 @@ class HTTP2DoHClient
 				return false;
 			}
 		}
-		return StartQuery(request, &pending[index]);
+		/* a closed stream keeps its slot until the rest of its request is sent */
+		while (!StartQuery(request, &pending[index])) {
+			if (errno != ENOSPC || std::chrono::steady_clock::now() >= deadline || !PumpPending(&pending, 1)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	bool PumpPending(std::vector<PendingResponse> *pending_responses, int poll_timeout_ms)
