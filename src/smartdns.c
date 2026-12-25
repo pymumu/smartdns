@@ -61,6 +61,7 @@ typedef enum {
 static int verbose_screen;
 static int exit_status;
 static int exit_restart;
+static volatile sig_atomic_t exit_signal;
 
 static void _help(void)
 {
@@ -755,7 +756,8 @@ static void _smartdns_exit(void)
 
 static void _sig_exit(int signo)
 {
-	tlog(TLOG_INFO, "stop smartdns by signal %d", signo);
+	/* No log here: the signal may have interrupted one. */
+	exit_signal = signo;
 	dns_server_stop();
 }
 
@@ -1322,6 +1324,9 @@ int smartdns_main(int argc, char *argv[])
 
 	smartdns_test_notify(1);
 	ret = _smartdns_run();
+	if (exit_signal != 0) {
+		tlog(TLOG_INFO, "stop smartdns by signal %d", (int)exit_signal);
+	}
 	if (ret == 0 && exit_status != 0) {
 		ret = exit_status;
 	}
