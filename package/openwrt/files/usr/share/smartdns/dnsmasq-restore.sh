@@ -71,13 +71,14 @@ stop_forward_dnsmasq()
 stop_main_dns()
 {
 	local norestart="$1"
-	local dhcp_option
+	local dhcp_option dhcp_option_all
 	dnsmasq_port="$(uci -q get dhcp.@dnsmasq[0].port)"
 	redir_dns="$(uci -q get dhcp.@dnsmasq[0].old_dns_redirect)"
 	[ -e "$SMARTDNS_ORIG" ] || [ "$dnsmasq_port" = "0" ] || return
 
 	if [ -e "$SMARTDNS_ORIG" ]; then
 		dhcp_option="$(orig_uci get "$SMARTDNS_ORIG_PKG.saved.dhcp_option")"
+		dhcp_option_all="$(orig_uci get "$SMARTDNS_ORIG_PKG.saved.dhcp_option_all")"
 	else
 		dhcp_option="6,$(uci -q get network.lan.ipaddr | sed 's/\/.*//g')"
 	fi
@@ -88,6 +89,7 @@ stop_main_dns()
 		uci_batch="$uci_batch delete dhcp.@dnsmasq[0].old_dns_redirect\n"
 	}
 	[ -z "$dhcp_option" ] || uci_batch="$uci_batch del_list dhcp.lan.dhcp_option=\"$dhcp_option\"\n"
+	[ -z "$dhcp_option_all" ] || uci_batch="$uci_batch del_list $DNSMASQ.dhcp_option=\"$dhcp_option_all\"\n"
 	echo -e "$uci_batch" | uci batch -q -
 	restore_dnsmasq port 0
 	commit_restored "$SMARTDNS_ORIG"

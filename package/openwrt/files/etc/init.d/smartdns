@@ -126,6 +126,20 @@ set_forward_dnsmasq()
 	restart_dnsmasq "$defer_restart"
 }
 
+# dnsmasq gives out addresses on another network than the LAN
+has_other_dhcp()
+{
+	local section
+
+	for section in $(uci -q show dhcp | sed -n 's/^dhcp\.\([^.=]*\)=dhcp$/\1/p'); do
+		[ "$section" != lan ] || continue
+		[ "$(uci -q get "dhcp.$section.ignore")" != 1 ] || continue
+		[ "$(uci -q get "dhcp.$section.dhcpv4")" != disabled ] || continue
+		return 0
+	done
+	return 1
+}
+
 set_main_dns()
 {
 	local hostip
@@ -148,6 +162,15 @@ set_main_dns()
 			orig_uci set "$SMARTDNS_ORIG_PKG.saved.dhcp_option=6,$hostip"
 			orig_uci commit "$SMARTDNS_ORIG_PKG"
 		fi
+	}
+
+	# Without its DNS port dnsmasq names no DNS server to clients. 0.0.0.0 is the address of the router on the
+	# network of the client; an option of the network itself wins.
+	[ -e "$SMARTDNS_ORIG" ] && has_other_dhcp &&
+		! uci -q get "$DNSMASQ.dhcp_option" | tr ' ' '\n' | grep -Fqx "6,0.0.0.0" && {
+		uci_batch="$uci_batch add_list $DNSMASQ.dhcp_option=\"6,0.0.0.0\"\n"
+		orig_uci set "$SMARTDNS_ORIG_PKG.saved.dhcp_option_all=6,0.0.0.0"
+		orig_uci commit "$SMARTDNS_ORIG_PKG"
 	}
 
 	# for some third-party firmware
