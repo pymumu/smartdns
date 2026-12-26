@@ -78,6 +78,8 @@ int _dns_create_socket(const char *host_ip, int type)
 	const int priority = SOCKET_PRIORITY;
 	const int ip_tos = SOCKET_IP_TOS;
 	const char *ifname = NULL;
+	tlog_level log_level = TLOG_ERROR;
+	int err = 0;
 
 	safe_strncpy(host_ip_device, host_ip, sizeof(host_ip_device));
 	ifname = strstr(host_ip_device, "@");
@@ -139,7 +141,11 @@ int _dns_create_socket(const char *host_ip, int type)
 	}
 
 	if (bind(fd, gai->ai_addr, gai->ai_addrlen) != 0) {
-		tlog(TLOG_ERROR, "bind service %s failed, %s\n", host_ip, strerror(errno));
+		/* An interface still without the address is tried again on every address change. */
+		if (ifname != NULL && errno == EADDRNOTAVAIL) {
+			log_level = TLOG_DEBUG;
+		}
+		tlog(log_level, "bind service %s failed, %s\n", host_ip, strerror(errno));
 		goto errout;
 	}
 
@@ -156,6 +162,7 @@ int _dns_create_socket(const char *host_ip, int type)
 
 	return fd;
 errout:
+	err = errno;
 	if (fd > 0) {
 		close(fd);
 	}
@@ -164,6 +171,7 @@ errout:
 		freeaddrinfo(gai);
 	}
 
-	tlog(TLOG_ERROR, "add server failed, host-ip: %s, type: %d", host_ip, type);
+	tlog(log_level, "add server failed, host-ip: %s, type: %d", host_ip, type);
+	errno = err;
 	return -1;
 }

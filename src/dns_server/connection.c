@@ -22,6 +22,7 @@
 
 #include "smartdns/http2.h"
 
+#include <net/if.h>
 #include <openssl/ssl.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -232,6 +233,8 @@ int _dns_server_set_flags(struct dns_server_conn_head *head, struct dns_bind_ip 
 	head->server_flags = bind_ip->flags;
 	head->dns_group = bind_ip->group;
 	head->ipset_nftset_rule = &bind_ip->nftset_ipset_rule;
+	const char *ifname = strchr(bind_ip->ip, '@');
+	head->ifindex = ifname != NULL ? if_nametoindex(ifname + 1) : 0;
 	atomic_set(&head->refcnt, 0);
 	list_add(&head->list, &server.conn_list);
 

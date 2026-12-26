@@ -158,6 +158,7 @@ void _dns_server_process_local_addr_cache(int fd_netlink, struct epoll_event *ev
 			if (nh->nlmsg_type != RTM_NEWADDR && nh->nlmsg_type != RTM_DELADDR) {
 				continue;
 			}
+			server.local_addr_cache.changed = 1;
 
 			struct ifaddrmsg *ifa = (struct ifaddrmsg *)NLMSG_DATA(nh);
 			struct rtattr *rth = IFA_RTA(ifa);

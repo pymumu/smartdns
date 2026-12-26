@@ -74,6 +74,11 @@ $(STARTUP_PLUGIN): cases/fixtures/startup-plugin.c
 test: $(BIN)
 	./$(BIN)
 
+# Listeners bound to an interface that appears late or is created again (needs unprivileged user namespaces).
+.PHONY: e2e-interface-bind
+e2e-interface-bind:
+	bash e2e/interface-bind/run.sh
+
 # OpenWrt init script scenarios in a sandbox of the OpenWrt rootfs (aarch64 hosts), see e2e/openwrt-init/run.sh.
 test-openwrt:
 	$(MAKE) -C $(SMARTDNS_SRC_DIR) all
