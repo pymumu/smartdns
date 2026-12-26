@@ -71,6 +71,7 @@ static void _help(void)
 		"Start smartdns server.\n"
 		"  -f            run foreground.\n"
 		"  -c [conf]     config file.\n"
+		"  -t, --check-config  check config file and exit.\n"
 		"  -p [pid]      pid file path, '-' means don't create pid file.\n"
 		"  -R            restart smartdns when crash.\n"
 		"  -S            ignore segment fault signal.\n"
@@ -1127,12 +1128,14 @@ int smartdns_main(int argc, char *argv[])
 	char pid_file[MAX_LINE_LEN];
 	int is_pid_file_set = 0;
 	int signal_ignore = 0;
+	int check_config = 0;
 	int restart_when_crash = getpid() == 1 ? 1 : 0;
 	sigset_t empty_sigblock;
 	struct stat sb;
 
 	static struct option long_options[] = {{"cache-print", required_argument, NULL, 256},
 										   {"is-quic-supported", no_argument, NULL, 257},
+										   {"check-config", no_argument, NULL, 't'},
 										   {"help", no_argument, NULL, 'h'},
 										   {NULL, 0, NULL, 0}};
 
@@ -1153,8 +1156,11 @@ int smartdns_main(int argc, char *argv[])
 	sigprocmask(SIG_SETMASK, &empty_sigblock, NULL);
 	smartdns_close_allfds();
 
-	while ((opt = getopt_long(argc, argv, "fhc:p:SvxN:R", long_options, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "tfhc:p:SvxN:R", long_options, NULL)) != -1) {
 		switch (opt) {
+		case 't':
+			check_config = 1;
+			break;
 		case 'f':
 			is_run_as_daemon = 0;
 			break;
@@ -1207,6 +1213,19 @@ int smartdns_main(int argc, char *argv[])
 			fprintf(stderr, "unknown option, please run %s -h for help.\n", argv[0]);
 			return 1;
 		}
+	}
+
+	if (check_config) {
+		tlog_set_early_printf(1, 1, 1);
+		ret = dns_server_load_conf(config_file);
+		if (ret != 0) {
+			fprintf(stderr, "configuration check failed.\n");
+			return 1;
+		}
+
+		printf("configuration file %s is valid.\n", config_file);
+		dns_server_load_exit();
+		return 0;
 	}
 
 	if (getenv("SMARTDNS_RESTART_ON_CRASH") != NULL) {

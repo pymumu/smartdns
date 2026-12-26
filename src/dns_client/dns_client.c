@@ -66,6 +66,39 @@ static int _dns_client_server_package_address_match(struct dns_server_info *serv
 	return 0;
 }
 
+static int _dns_client_query_server_group_match(struct dns_query_struct *query, struct dns_server_info *server_info)
+{
+	struct dns_server_group *group = NULL;
+	struct dns_server_group_member *member = NULL;
+	int matched = 0;
+
+	pthread_mutex_lock(&client.server_list_lock);
+	group = _dns_client_get_dnsserver_group(query->server_group_name);
+	if (group != NULL) {
+		list_for_each_entry(member, &group->head, list) {
+			if (member->server == server_info) {
+				matched = 1;
+				break;
+			}
+		}
+	}
+
+	if (matched == 0 && atomic_read(&query->fallback_sent)) {
+		group = _dns_client_get_group("fallback");
+		if (group != NULL) {
+			list_for_each_entry(member, &group->head, list) {
+				if (member->server == server_info) {
+					matched = 1;
+					break;
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&client.server_list_lock);
+
+	return matched;
+}
+
 int _dns_client_recv(struct dns_server_info *server_info, unsigned char *inpacket, int inpacket_len,
 					 struct sockaddr *from, socklen_t from_len)
 {
@@ -138,6 +171,13 @@ int _dns_client_recv(struct dns_server_info *server_info, unsigned char *inpacke
 	/* get query reference */
 	query = _dns_client_get_request(domain, qtype, packet->head.id);
 	if (query == NULL) {
+		return 0;
+	}
+
+	if (_dns_client_query_server_group_match(query, server_info) == 0) {
+		tlog(TLOG_DEBUG, "ignore response from server %s outside query group %s", server_info->ip,
+			 query->server_group_name);
+		_dns_client_query_release(query);
 		return 0;
 	}
 
@@ -398,6 +438,9 @@ int _dns_client_send_packet(struct dns_query_struct *query, void *packet, int le
 			pthread_mutex_unlock(&client.server_list_lock);
 			break;
 		}
+		if (group == _dns_client_get_group("fallback")) {
+			atomic_set(&query->fallback_sent, 1);
+		}
 		list_for_each_entry_safe(group_member, tmp, &group->head, list)
 		{
 			server_info = group_member->server;
@@ -485,6 +528,7 @@ int dns_client_query(const char *domain, int qtype, dns_client_callback callback
 	atomic_set(&query->refcnt, 0);
 	atomic_set(&query->dns_request_sent, 0);
 	atomic_set(&query->retry_count, DNS_QUERY_RETRY);
+	atomic_set(&query->fallback_sent, 0);
 	hash_init(query->replied_map);
 	safe_strncpy(query->domain, domain, DNS_MAX_CNAME_LEN);
 	query->user_ptr = user_ptr;
