@@ -34,6 +34,7 @@ void _dns_client_query_release(struct dns_query_struct *query)
 	int refcnt = atomic_dec_return(&query->refcnt);
 	unsigned long bucket = 0;
 	struct dns_query_replied *replied_map = NULL;
+	struct dns_query_sent_server *sent_server = NULL;
 	struct hlist_node *tmp = NULL;
 	struct dns_conn_stream *stream = NULL;
 	struct dns_conn_stream *stream_tmp = NULL;
@@ -77,6 +78,12 @@ void _dns_client_query_release(struct dns_query_struct *query)
 	{
 		hash_del(&replied_map->node);
 		free(replied_map);
+	}
+
+	hash_for_each_safe(query->sent_server_map, bucket, tmp, sent_server, node)
+	{
+		hash_del(&sent_server->node);
+		free(sent_server);
 	}
 	memset(query, 0, sizeof(*query));
 	free(query);
@@ -246,6 +253,137 @@ void _dns_replied_check_remove(struct dns_query_struct *dns_query, struct dns_se
 		}
 	}
 }
+
+static int _dns_client_query_sent_server_check_unlocked(struct dns_query_struct *query, struct dns_server_info *server)
+{
+	uint32_t key = jhash((const void *)&server, sizeof(server), 0);
+	struct dns_query_sent_server *sent_server = NULL;
+
+	hash_for_each_possible(query->sent_server_map, sent_server, node, key)
+	{
+		if (sent_server->server == server) {
+			return 0;
+		}
+	}
+
+	return -1;
+}
+
+int _dns_client_query_sent_server_add(struct dns_query_struct *query, struct dns_server_info *server)
+{
+	uint32_t key = jhash((const void *)&server, sizeof(server), 0);
+	struct dns_query_sent_server *sent_server = NULL;
+
+	pthread_mutex_lock(&query->lock);
+	if (_dns_client_query_sent_server_check_unlocked(query, server) == 0) {
+		pthread_mutex_unlock(&query->lock);
+		return 0;
+	}
+
+	sent_server = zalloc(1, sizeof(*sent_server));
+	if (sent_server == NULL) {
+		pthread_mutex_unlock(&query->lock);
+		tlog(TLOG_ERROR, "malloc failed");
+		return -1;
+	}
+
+	sent_server->server = server;
+	hash_add(query->sent_server_map, &sent_server->node, key);
+	pthread_mutex_unlock(&query->lock);
+	return 0;
+}
+
+int _dns_client_query_sent_server_check(struct dns_query_struct *query, struct dns_server_info *server)
+{
+	int ret = 0;
+
+	pthread_mutex_lock(&query->lock);
+	ret = _dns_client_query_sent_server_check_unlocked(query, server);
+	pthread_mutex_unlock(&query->lock);
+	return ret;
+}
+
+/*
+ * A response without a question carries no domain/qtype that can be used for
+ * lookup. Only accept it when there is exactly one pending transaction with
+ * this ID on this server, so an attacker cannot choose which query it matches.
+ */
+struct dns_query_struct *_dns_client_get_request_by_server(unsigned short sid, struct dns_server_info *server)
+{
+	struct dns_query_struct *query = NULL;
+	struct dns_query_struct *result = NULL;
+	struct hlist_node *tmp = NULL;
+	unsigned int bucket = 0;
+
+	pthread_mutex_lock(&client.domain_map_lock);
+	hash_for_each_safe(client.domain_map, bucket, tmp, query, domain_node)
+	{
+		if (query->sid != sid) {
+			continue;
+		}
+
+		pthread_mutex_lock(&query->lock);
+		int matched = (_dns_client_query_sent_server_check_unlocked(query, server) == 0);
+		pthread_mutex_unlock(&query->lock);
+		if (!matched) {
+			continue;
+		}
+
+		if (result != NULL) {
+			/* more than one candidate on this server: ambiguous response */
+			_dns_client_query_release(result);
+			result = NULL;
+			break;
+		}
+
+		_dns_client_query_get(query);
+		result = query;
+	}
+	pthread_mutex_unlock(&client.domain_map_lock);
+
+	return result;
+}
+
+#ifdef TEST
+void _dns_client_test_query_setup(struct dns_query_struct *query, unsigned short sid, struct dns_server_info *server)
+{
+	pthread_mutex_init(&query->lock, NULL);
+	INIT_LIST_HEAD(&query->dns_request_list);
+	INIT_LIST_HEAD(&query->conn_stream_list);
+	INIT_HLIST_NODE(&query->domain_node);
+	hash_init(query->sent_server_map);
+	atomic_set(&query->refcnt, 1);
+	query->sid = sid;
+	query->qtype = DNS_T_A;
+	safe_strncpy(query->domain, "test.com", DNS_MAX_CNAME_LEN);
+
+	if (_dns_client_query_sent_server_add(query, server) != 0) {
+		tlog(TLOG_ERROR, "test: add sent server failed.");
+	}
+
+	pthread_mutex_lock(&client.domain_map_lock);
+	hash_add(client.domain_map, &query->domain_node, 0);
+	pthread_mutex_unlock(&client.domain_map_lock);
+}
+
+void _dns_client_test_query_teardown(struct dns_query_struct *query)
+{
+	unsigned long bucket = 0;
+	struct hlist_node *tmp = NULL;
+	struct dns_query_sent_server *sent_server = NULL;
+
+	pthread_mutex_lock(&client.domain_map_lock);
+	hash_del(&query->domain_node);
+	pthread_mutex_unlock(&client.domain_map_lock);
+
+	hash_for_each_safe(query->sent_server_map, bucket, tmp, sent_server, node)
+	{
+		hash_del(&sent_server->node);
+		free(sent_server);
+	}
+	pthread_mutex_destroy(&query->lock);
+}
+#endif
 
 int _dns_client_query_parser_options(struct dns_query_struct *query, struct dns_query_options *options)
 {

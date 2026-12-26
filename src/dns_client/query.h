@@ -42,11 +42,20 @@ struct dns_query_struct *_dns_client_get_request(char *domain, int qtype, unsign
 int _dns_replied_check_add(struct dns_query_struct *dns_query, struct dns_server_info *server);
 void _dns_replied_check_remove(struct dns_query_struct *dns_query, struct dns_server_info *server);
 
+int _dns_client_query_sent_server_add(struct dns_query_struct *query, struct dns_server_info *server);
+int _dns_client_query_sent_server_check(struct dns_query_struct *query, struct dns_server_info *server);
+struct dns_query_struct *_dns_client_get_request_by_server(unsigned short sid, struct dns_server_info *server);
+
 int _dns_client_query_parser_options(struct dns_query_struct *query, struct dns_query_options *options);
 
 void _dns_client_retry_dns_query(struct dns_query_struct *query);
 
 int _dns_client_add_hashmap(struct dns_query_struct *query);
+
+#ifdef TEST
+void _dns_client_test_query_setup(struct dns_query_struct *query, unsigned short sid, struct dns_server_info *server);
+void _dns_client_test_query_teardown(struct dns_query_struct *query);
+#endif
 
 #ifdef __cplusplus
 }
