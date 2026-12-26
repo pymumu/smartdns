@@ -4,7 +4,7 @@ Release:        2235%{?dist}
 Summary:        smartdns
 
 License:        GPL 3.0
-URL:            https://github.com/pymumu/smartdns
+URL:            https://github.com/smartdns/smartdns
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  glibc

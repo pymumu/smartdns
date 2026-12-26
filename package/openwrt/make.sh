@@ -129,7 +129,7 @@ build()
 			--info "description:A smartdns Server" \
 			--info "arch:$ARCH" \
 			--info "license:GPL" \
-			--info "origin: https://github.com/pymumu/smartdns.git" \
+			--info "origin: https://github.com/smartdns/smartdns.git" \
 			--info "depends:libc libpthread" \
 			--script "post-install:$ROOT/control/postinst" \
 			--script "post-upgrade:$ROOT/control/postinst" \

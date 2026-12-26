@@ -1191,7 +1191,7 @@ o.title = translate("SmartDNS official website")
 o.inputtitle = translate("open website")
 o.inputstyle = "apply"
 o.write = function()
-	luci.http.redirect("https://pymumu.github.io/smartdns")
+	luci.http.redirect("https://smartdns.github.io/smartdns")
 end
 
 o = s:option(Button, "report")
@@ -1199,7 +1199,7 @@ o.title = translate("Report bugs")
 o.inputtitle = translate("Report bugs")
 o.inputstyle = "apply"
 o.write = function()
-	luci.http.redirect("https://github.com/pymumu/smartdns/issues")
+	luci.http.redirect("https://github.com/smartdns/smartdns/issues")
 end
 
 o = s:option(Button, "Donate")
@@ -1207,7 +1207,7 @@ o.title = translate("Donate to smartdns")
 o.inputtitle = translate("Donate")
 o.inputstyle = "apply"
 o.write = function()
-	luci.http.redirect("https://pymumu.github.io/smartdns/#donate")
+	luci.http.redirect("https://smartdns.github.io/smartdns/#donate")
 end
 
 o = s:option(Button, "Restart")

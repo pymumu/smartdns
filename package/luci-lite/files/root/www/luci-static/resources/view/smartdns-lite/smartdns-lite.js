@@ -422,7 +422,7 @@ return view.extend({
 		o.inputtitle = _("open website");
 		o.inputstyle = "apply";
 		o.onclick = function () {
-			window.open("https://pymumu.github.io/smartdns", '_blank');
+			window.open("https://smartdns.github.io/smartdns", '_blank');
 		};
 
 		o = s.taboption("custom", form.DummyValue, "_restart", _("Restart Service"));

@@ -86,7 +86,7 @@ static void _help(void)
 		"  --is-quic-supported   is quic http3 supported.\n"
 		""
 
-		"Online help: https://pymumu.github.io/smartdns\n"
+		"Online help: https://smartdns.github.io/smartdns\n"
 		"Copyright (C) Nick Peng <pymumu@gmail.com>\n"
 		;
 	/* clang-format on */

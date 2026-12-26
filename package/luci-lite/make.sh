@@ -98,7 +98,7 @@ build()
 			--info "description:smartdns luci lite" \
 			--info "arch:$ARCH" \
 			--info "license:GPL" \
-			--info "origin: https://github.com/pymumu/smartdns.git" \
+			--info "origin: https://github.com/smartdns/smartdns.git" \
 			--info "depends:libc smartdns" \
 			--script "post-install:$ROOT/control/postinst" \
 			--script "pre-deinstall:$ROOT/control/prerm" \

@@ -1,6 +1,6 @@
 Format: http://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: smartdns
-Source: http://github.com/pymumu/smartdns
+Source: http://github.com/smartdns/smartdns
 
 Files: *
 Copyright: 2018-2025 Nick peng

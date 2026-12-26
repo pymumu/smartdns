@@ -10,7 +10,7 @@ Support Raspberry Pi, openwrt, ASUS router, Windows and other devices.
 
 ## Usage
 
-Please visit website: [https://pymumu.github.io/smartdns](https://pymumu.github.io/smartdns/en)
+Please visit website: [https://smartdns.github.io/smartdns](https://smartdns.github.io/smartdns/en)
 
 ## Software Show
 

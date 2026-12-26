@@ -12,7 +12,7 @@ SmartDNS 同时支持指定特定域名 IP 地址，并高性匹配，可达到�
 
 ## 使用指导
 
-SmartDNS官网：[https://pymumu.github.io/smartdns](https://pymumu.github.io/smartdns)
+SmartDNS官网：[https://smartdns.github.io/smartdns](https://smartdns.github.io/smartdns)
 
 ## 软件效果展示
 
