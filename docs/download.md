@@ -46,7 +46,7 @@ docker|docker pull pymumu/smartdns | docker镜像：<https://hub.docker.com/r/py
 | Windows | smartdns-rs [https://github.com/mokeyish/smartdns-rs](https://github.com/mokeyish/smartdns-rs) | Rust版本SmartDNS | [Rust版本SmartDNS](https://github.com/mokeyish/smartdns-rs) |
 | MacOS | smartdns-rs [https://github.com/mokeyish/smartdns-rs](https://github.com/mokeyish/smartdns-rs) | Rust版本SmartDNS |
 
-**[前往 Release 页面下载](https://github.com/pymumu/smartdns/releases)。**  
+**[前往 Release 页面下载](https://github.com/smartdns/smartdns/releases)。**  
 
 **请注意：**
 

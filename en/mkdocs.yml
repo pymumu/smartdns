@@ -1,8 +1,8 @@
 site_name: SmartDNS
 site_description: SmartDNS
 site_author: pymumu
-repo_name: 'pymumu/smartdns'
-repo_url: 'https://github.com/pymumu/smartdns'
+repo_name: 'smartdns/smartdns'
+repo_url: 'https://github.com/smartdns/smartdns'
 
 # Copyright
 copyright: "Copyright &copy; Nick Peng"

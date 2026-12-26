@@ -8,7 +8,7 @@ SmartDNS文档仓库，采用mkdocs生成，代码仓包含中文，英文两个
 1. 下载文档代码
 
     ```shell
-    git clone -b doc https://github.com/pymumu/smartdns.git
+    git clone -b doc https://github.com/smartdns/smartdns.git
     ```
 
 1. 安装mkdocs工具：

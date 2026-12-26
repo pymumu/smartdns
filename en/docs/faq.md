@@ -242,4 +242,4 @@ For upstream servers with domain name, smartdns will use servers with IP address
 
 ## More questions
 
-More questions, please read issue: [https://github.com/pymumu/smartdns/issues](https://github.com/pymumu/smartdns/issues)
+More questions, please read issue: [https://github.com/smartdns/smartdns/issues](https://github.com/smartdns/smartdns/issues)

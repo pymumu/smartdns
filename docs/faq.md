@@ -132,4 +132,4 @@ address /ddns.com/192.168.1.1
 
 ## 更多问题
 
-如有更多问题，请查阅或提交issue: [https://github.com/pymumu/smartdns/issues](https://github.com/pymumu/smartdns/issues)
+如有更多问题，请查阅或提交issue: [https://github.com/smartdns/smartdns/issues](https://github.com/smartdns/smartdns/issues)
