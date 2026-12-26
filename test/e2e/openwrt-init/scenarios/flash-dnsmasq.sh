@@ -2,7 +2,7 @@
 # options back at the first boot when SmartDNS is not installed again. sysupgrade makes the real backup; the script is run with
 # the real uci_apply_defaults of /etc/init.d/boot.
 SCRIPT=/etc/uci-defaults/90-smartdns-dnsmasq
-RESTORE=/usr/share/smartdns/dnsmasq-restore.sh
+SHARE=/usr/share/smartdns
 # the first boot's shell does not stop on unset variables
 uci_apply_defaults() { sh -c "$(sed -n '/^uci_apply_defaults()/,/^}/p' /etc/init.d/boot); uci_apply_defaults"; }
 
@@ -17,8 +17,8 @@ no_smartdns() {
 	ubus call service delete '{"name":"smartdns"}' > /dev/null
 	wait_until 10 test -z "$(sd_pid)"
 }
-installed() { cp /tmp/init.saved "$INIT"; mkdir -p "${RESTORE%/*}"; cp /tmp/restore.saved "$RESTORE"; }
-removed() { cp "$INIT" /tmp/init.saved; cp "$RESTORE" /tmp/restore.saved; rm -f "$INIT" "$RESTORE"; }
+installed() { mv /tmp/init.saved "$INIT"; mv /tmp/share.saved "$SHARE"; }
+removed() { mv "$INIT" /tmp/init.saved; mv "$SHARE" /tmp/share.saved; }
 
 # flash <what>: back up in the takeover state, then boot with the archive restored over the new firmware
 flash() {

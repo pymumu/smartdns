@@ -50,7 +50,6 @@ EOF
 cp "$here/../../../package/openwrt/files/etc/init.d/smartdns" "$root/etc/init.d/smartdns"
 chmod 755 "$root/etc/init.d/smartdns"
 mkdir -p "$root/usr/share/smartdns"
-cp "$here/../../../package/openwrt/files/usr/share/smartdns/dnsmasq-restore.sh" "$root/usr/share/smartdns/dnsmasq-restore.sh"
 cp "$here/../../../package/openwrt/files/usr/share/smartdns/subscription.sh" "$root/usr/share/smartdns/subscription.sh"
 cp "$here/../../../package/openwrt/files/lib/upgrade/smartdns.sh" "$root/lib/upgrade/smartdns.sh"
 cp "$here/../../../package/openwrt/files/lib/upgrade/keep.d/smartdns" "$root/lib/upgrade/keep.d/smartdns"

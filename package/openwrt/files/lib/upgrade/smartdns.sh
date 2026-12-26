@@ -19,7 +19,7 @@ SMARTDNS_BACKUP_SKIP="smartdns.db smartdns.db-journal smartdns.db-wal smartdns.d
 	smartdns-log.db smartdns-log.db-journal smartdns-log.db-wal smartdns-log.db-shm
 	smartdns.db.system-backup smartdns.db.system-backup.local smartdns.db.system-backup.unusable"
 SMARTDNS_BACKUP_DNSMASQ_SAVED="/etc/smartdns/dnsmasq_original"
-SMARTDNS_BACKUP_DNSMASQ_RESTORE="/usr/share/smartdns/dnsmasq-restore.sh"
+SMARTDNS_BACKUP_INIT="/etc/init.d/smartdns"
 SMARTDNS_BACKUP_DNSMASQ_SCRIPT="/etc/uci-defaults/90-smartdns-dnsmasq"
 smartdns_backup_copies=""
 smartdns_backup_script_made=""
@@ -43,7 +43,7 @@ smartdns_backup_dnsmasq() {
 	if [ "${CONF_BACKUP_LIST:-0}" != 1 ]; then
 		# one that waits for the next boot of this system stays when sysupgrade ends
 		[ -e "$SMARTDNS_BACKUP_DNSMASQ_SCRIPT" ] || smartdns_backup_script_made=1
-		(. "$SMARTDNS_BACKUP_DNSMASQ_RESTORE" && write_boot_restore) || {
+		(. "$SMARTDNS_BACKUP_INIT" && write_boot_restore) || {
 			# stdout may be the archive
 			echo "smartdns: cannot write $SMARTDNS_BACKUP_DNSMASQ_SCRIPT, it is left out of the backup" >&2
 			return 0
